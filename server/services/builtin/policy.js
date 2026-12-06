@@ -229,6 +229,25 @@ export function toolNeedsApproval(tool) {
   return tool.annotations?.readOnlyHint !== true;
 }
 
+/** One-line param summary for the qwen_image approval prompt (size/guidance/strength/loras). */
+function imageCallExtra(a) {
+  const parts = [];
+  const size = (a.size || a.ratio || '').toString().trim();
+  if (size) parts.push(`size ${size}`);
+  if (a.guidance !== undefined && a.guidance !== null) parts.push(`guidance ${a.guidance}`);
+  if (a.strength !== undefined && a.strength !== null && Number(a.strength) !== 1) parts.push(`strength ${a.strength}`);
+  if (Array.isArray(a.loras) && a.loras.length) {
+    const names = a.loras.map((l) => {
+      const p = typeof l === 'string' ? l : String(l?.path ?? '');
+      const scale = typeof l === 'object' && l !== null && l.scale !== undefined ? ` @${l.scale}` : '';
+      const base = p.split(/[\\/]/).pop().replace(/\.(safetensors|ckpt|pt|bin|gguf)$/i, '');
+      return `${base}${scale}`;
+    });
+    parts.push(`${names.length} LoRA(s): ${names.join(', ')}`);
+  }
+  return parts.join(' · ');
+}
+
 /** Human-readable summary shown in the approval prompt. */
 export function describeCall(qualifiedName, args) {
   const a = args || {};
@@ -303,14 +322,18 @@ export function describeCall(qualifiedName, args) {
     case 'edge__close_page':
       return { kind: 'browser', title: 'Close a tab', detail: str(a.page_id) || '(current tab)' };
     case 'qwen_image__generate_image':
-      return { kind: 'file', title: 'Generate an image (Qwen-Image-2.1)', detail: str(a.prompt).slice(0, 300), extra: a.ratio ? `ratio ${a.ratio}` : '' };
-    case 'qwen_image__edit_image':
+      return { kind: 'file', title: 'Generate an image (Qwen-Image-2.1)', detail: str(a.prompt).slice(0, 300), extra: imageCallExtra(a) };
+    case 'qwen_image__edit_image': {
+      const parts = [imageCallExtra(a)];
+      if (Array.isArray(a.images)) parts.push(`${a.images.length} input image(s)`);
+      const extra = parts.filter(Boolean).join(' · ');
       return {
         kind: 'file',
         title: 'Edit an image (Qwen-Image-2.1)',
         detail: str(a.prompt).slice(0, 300),
-        extra: Array.isArray(a.images) ? `${a.images.length} input image(s)` : ''
+        extra
       };
+    }
     default:
       return { kind: 'tool', title: `Run ${qualifiedName}`, detail: JSON.stringify(a, null, 2).slice(0, 2000) };
   }

@@ -1166,6 +1166,61 @@ removed. Regression suites against a scratch auth-disabled instance: e2e all
 checks passed, `builtin-tools` 59/59, `tool-cancel` 7/7. Scratch servers/DBs/logs
 deleted; **static-only change, so a page reload is enough** (no restart needed).
 
+### 2026-12-06 — qwen_image: lora, guidance, strength, 512×512 default
+
+> "add support for lora, guidance and strength. default resolution to be 512x512."
+
+Status: **done**. Both `generate_image` and `edit_image` gained:
+
+- **`guidance`** (number 0–100) → request field `guidance_scale`; omitted keeps
+  the checkpoint default.
+- **`strength`** (number 0.01–1) → request field `strength` on **both** tools.
+  For edits, `< 1` makes the first image the init image (img2img), as gufo does.
+- **`loras`** — **raw file path per request, nothing pre-registered** (user
+  decision). Each entry is a path (absolute, or relative to the chat's file
+  root — *not* `resolvePath`, because LoRA files like
+  `C:\AI\gufo-image-models-int8\loras\...` live outside the chat folder and
+  restricted mode would reject them) with an optional `scale` (default 1,
+  magnitude ≤ 10). `loraSpecs()` requires the file to exist, derives the
+  adapter name from the basename, **sanitises it to `[A-Za-z0-9._-]` ≤ 64 chars**
+  (gufo rejects names with spaces — the very first live test died on
+  `LoRA name 'NSFW Qwen Lora' must be 1-64`), dedupes by name (first wins),
+  caps at 16, and hands the spawn-args form `name=path` back via
+  `commonArgs()` → handlers pass them to `startImageServer(loraArgs)`, which
+  appends `--lora name=path` (gufo splits at the **first** `=`, so paths with
+  `=` are safe). The request body carries `{name, scale}` referencing that name.
+- **Default resolution 512×512** on both tools: when neither `size` nor `ratio`
+  is given, `out.size = DEFAULT_SIZE` (`512x512`). Small square default on
+  purpose — generations are far faster at 512 px (verify: 30 s vs 146 s at 1024²).
+- Bounded numerics go through one helper `num(args, key, low, high)` →
+  `PolicyError` on out-of-range.
+- `describeCall()` (`policy.js`) now summarises size/guidance/strength/LoRA
+  names in the approval prompt (`imageCallExtra()`): e.g.
+  `size 512x512 · guidance 3.5 · 1 LoRA(s): My Lora @0.9`.
+
+- **Live verify** (`scratch/verify-image-server.mjs`, six sections against real
+  gufo): [1] one-shot generate 1024×1024 → 1966 KB PNG in 146 s; [2] edit
+  feeding that PNG back → 516 KB in 57 s; [3] error paths (empty prompt,
+  unknown ratio, missing input image); [4] fast validations (guidance/strength
+  out of range, missing LoRA file, schemas expose the new params); [5]
+  default-resolution generate → **512×512** PNG in 30 s; [6] LoRA generation
+  with a real adapter file (`NSFW Qwen Lora.safetensors`, scale 0.9, guidance
+  3.5) → **512×512** in 52 s (`scratch/verify-lora-only.mjs` re-run: PASS).
+  Sections now run through a `section()` wrapper so one throw FAILs its own
+  section instead of killing the rest.
+
+Two bugs found and fixed while verifying:
+
+1. Both handlers discarded the response — `postJson`/`postMultipart` return the
+   parsed body in `out`, but `saveImages()` was reading `body.data` (the
+   *request*), so every run "Generated 0 image(s)". Fixed to `out.data`.
+2. LoRA names with spaces reached gufo un-sanitised → spawn exit code 2
+   (`LoRA name 'NSFW Qwen Lora' must be 1-64 of [A-Za-z0-9._-]`). Fixed by
+   sanitising in `loraSpecs()`.
+
+- Scratch test servers/DBs removed after the runs; the **port-3000 instance
+  needs a restart** (server-side change).
+
 ---
 
 ## Open watch list

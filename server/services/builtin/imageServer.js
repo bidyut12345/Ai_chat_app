@@ -21,7 +21,7 @@ import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { resolvePath, PolicyError } from './policy.js';
+import { resolvePath, fileRoot, PolicyError } from './policy.js';
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -69,11 +69,16 @@ function freePort(start = 8090) {
 /** The child of the currently running image call, for shutdown cleanup. */
 let activeChild = null;
 
+/** Default output size when neither `size` nor `ratio` is given (both tools). */
+export const DEFAULT_SIZE = '512x512';
+
 /**
  * Start gufo serve image and wait until /ready answers. Returns { child, port }.
+ * `loraArgs` registers the LoRA adapters this request may use, as
+ * `["name=path", ...]`; gufo resolves request `loras` entries by that name.
  * The child is killed by the caller once the image call is done.
  */
-async function startImageServer(timeoutMs = 300000) {
+async function startImageServer(loraArgs = [], timeoutMs = 300000) {
   if (!fs.existsSync(GUFO_EXE)) {
     throw new PolicyError(`gufo image server not found at "${GUFO_EXE}" (set RISRIGPT_IMAGE_EXE).`);
   }
@@ -89,6 +94,7 @@ async function startImageServer(timeoutMs = 300000) {
     '--served-model-name', 'qwen-image-2.1',
     '--no-webui'
   ];
+  for (const entry of loraArgs) args.push('--lora', entry);
   const child = spawn(GUFO_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   activeChild = child;
   let stderrTail = '';
@@ -220,6 +226,65 @@ function killChild(child) {
   } catch {}
 }
 
+/** Parse an optional numeric parameter with inclusive bounds. */
+function num(args, key, low, high) {
+  if (args[key] === undefined || args[key] === null || args[key] === '') return undefined;
+  const v = Number(args[key]);
+  if (!Number.isFinite(v) || v < low || v > high) {
+    throw new PolicyError(`${key} must be a number from ${low} to ${high}.`);
+  }
+  return v;
+}
+
+/**
+ * Normalise the `loras` argument: raw paths per request, nothing pre-registered.
+ * Accepts `["path.png", ...]`, `[{path, scale}]` or a single entry. Each path
+ * must exist; the gufo CLI registers it as `--lora <name>=<path>` (name = file
+ * basename without extension) and the request references it by that name.
+ * Returns `[{ name, path, scale }]`.
+ */
+function loraSpecs(args) {
+  const raw = args.loras;
+  let list = [];
+  if (Array.isArray(raw)) list = raw;
+  else if (raw !== undefined && raw !== null && raw !== '') list = [raw];
+  const specs = list.map((entry) => {
+    let p;
+    let scale = 1;
+    if (typeof entry === 'string') p = entry.trim();
+    else if (entry && typeof entry === 'object') {
+      p = str(entry.path || entry.lora || '').trim();
+      if (entry.scale !== undefined && entry.scale !== null && entry.scale !== '') {
+        scale = Number(entry.scale);
+        if (!Number.isFinite(scale) || Math.abs(scale) > 10) {
+          throw new PolicyError('LoRA scale must be a number with magnitude at most 10.');
+        }
+      }
+    }
+    if (!p) throw new PolicyError('Each LoRA entry needs a "path" to a .safetensors file.');
+    // LoRA files usually live outside the chat folder, so resolve relative
+    // paths against the file root without the restricted-mode sandbox.
+    const abs = path.isAbsolute(p) ? p : path.resolve(fileRoot(), p);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      throw new PolicyError(`LoRA file not found: "${p}".`);
+    }
+    const file = path.basename(abs);
+    // gufo validates adapter names against [A-Za-z0-9._-] (1-64 chars), so
+    // sanitise the basename — "My Lora.safetensors" would be rejected.
+    const name = file
+      .replace(/\.(safetensors|ckpt|pt|bin|gguf)$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .slice(0, 64);
+    if (!name) throw new PolicyError(`LoRA file "${p}" has no usable name.`);
+    return { name, path: abs, scale };
+  });
+  if (specs.length > 16) throw new PolicyError('At most 16 LoRAs can be applied per request.');
+  // gufo rejects duplicate adapter names both at spawn and per request; if the
+  // model passed two files sharing a basename, keep the first.
+  const seen = new Set();
+  return specs.filter((s) => (seen.has(s.name) ? false : (seen.add(s.name), true)));
+}
+
 /** Shared parameter handling for both tools. */
 function commonArgs(args) {
   const prompt = str(args.prompt).trim();
@@ -235,10 +300,20 @@ function commonArgs(args) {
     const key = ratio.replace(/\s/g, '');
     if (RATIOS[key]) out.size = RATIOS[key];
     else throw new PolicyError(`Unknown ratio "${ratio}". Use one of: ${Object.keys(RATIOS).join(', ')}.`);
+  } else {
+    // Small square default: generations and edits are far faster at 512 px.
+    out.size = DEFAULT_SIZE;
   }
 
   const neg = str(args.negative_prompt);
   if (neg.trim()) out.negative_prompt = neg;
+  const guidance = num(args, 'guidance', 0, 100);
+  if (guidance !== undefined) out.guidance_scale = guidance;
+  const strength = num(args, 'strength', 0.01, 1);
+  if (strength !== undefined) out.strength = strength;
+  const loras = loraSpecs(args);
+  if (loras.length) out.loras = loras.map((l) => ({ name: l.name, scale: l.scale }));
+
   if (args.seed !== undefined && args.seed !== null && args.seed !== '') {
     const seed = Number(args.seed);
     if (!Number.isFinite(seed) || seed < 0) throw new PolicyError('seed must be a non-negative number.');
@@ -261,7 +336,10 @@ function commonArgs(args) {
     }
     out.background = bg;
   }
-  return out;
+  // LoRA adapters are registered at spawn (nothing is pre-registered), so the
+  // handler needs the file paths, not just the request names: return them
+  // alongside the request body.
+  return { body: out, loraArgs: loras.map((l) => `${l.name}=${l.path}`) };
 }
 
 const PROMPT_RULES =
@@ -283,8 +361,15 @@ export const imageTools = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'Natural-language description of the image. Front-load the subject; quote in-image text verbatim.' },
-        ratio: { type: 'string', enum: ['1:1', '4:3', '3:2', '16:9', '3:4', '2:3', '9:16'], description: 'Aspect ratio (native 2K output). Default: no size hint, model picks ~1024px.' },
-        size: { type: 'string', description: 'Explicit pixel size WIDTHxHEIGHT (overrides ratio). E.g. "2048x2048".' },
+        ratio: { type: 'string', enum: ['1:1', '4:3', '3:2', '16:9', '3:4', '2:3', '9:16'], description: 'Aspect ratio (native 2K output). Only sent when a ratio or size is given; otherwise the output is 512x512.' },
+        size: { type: 'string', description: 'Explicit pixel size WIDTHxHEIGHT (overrides ratio). Default when omitted: 512x512.' },
+        guidance: { type: 'number', description: 'Classifier-free guidance (0-100). Higher follows the prompt harder but can look oversaturated; Qwen-Image checkpoints are tuned around 2.5-5.' },
+        strength: { type: 'number', description: 'Image strength 0.01-1 for img2img-style generation. Default 1 (pure text-to-image).' },
+        loras: {
+          type: 'array',
+          items: { type: 'object', properties: { path: { type: 'string', description: 'Path to a .safetensors LoRA adapter file (absolute or relative to the chat folder).' }, scale: { type: 'number', description: 'LoRA strength, default 1.' } }, required: ['path'] },
+          description: 'Optional LoRA adapters to apply to this generation. Each entry is { path, scale? }. Paths are registered with the one-shot server and selected by name; pass as many as needed (max 16).'
+        },
         negative_prompt: { type: 'string', description: 'What to avoid, e.g. "extra fingers, deformed hands" or "misspelled text, garbled letters".' },
         seed: { type: 'number', description: 'Fix the seed to keep a product/character series consistent.' },
         steps: { type: 'number', description: 'Sampling steps (2-100). Checkpoint default is 40; raise to 50 when in-image text garbles.' },
@@ -295,14 +380,14 @@ export const imageTools = [
       required: ['prompt']
     },
     async handler(args) {
-      const out = commonArgs(args);
+      const { body, loraArgs } = commonArgs(args);
       const baseName = str(args.path).trim() || `generated-image-${stamp()}.png`;
       const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
       return withImageServer(async () => {
-        const { child, port } = await startImageServer();
+        const { child, port } = await startImageServer(loraArgs);
         try {
-          const body = await postJson(port, '/v1/images/generations', { ...out, response_format: 'b64_json' });
-          const saved = saveImages(rel, body.data || []);
+          const out = await postJson(port, '/v1/images/generations', { ...body, response_format: 'b64_json' });
+          const saved = saveImages(rel, out.data || []);
           const lines = saved.map((s) => `${s.rel} (${Math.round(s.bytes / 1024)} KB)`);
           return `Generated ${saved.length} image(s) with Qwen-Image-2.1:\n` + lines.join('\n') +
             `\nThe image server was stopped after the call. The PNG is visible to you and saved in the chat folder.`;
@@ -326,8 +411,14 @@ export const imageTools = [
         prompt: { type: 'string', description: 'Short imperative edit instruction plus a preserve clause. With 2+ images use <image1>/<image2> tags.' },
         images: { type: 'array', items: { type: 'string' }, description: 'Paths of the input images (1-10), relative to the chat folder or absolute. First image is the canvas when strength < 1.' },
         strength: { type: 'number', description: 'Edit strength 0.01-1. Below 1 the first image is the start image (img2img); 1 = full reference edit. Default 1.' },
-        ratio: { type: 'string', enum: ['1:1', '4:3', '3:2', '16:9', '3:4', '2:3', '9:16'], description: 'Aspect ratio for the output. Default: follow the input image ratio.' },
-        size: { type: 'string', description: 'Explicit pixel size WIDTHxHEIGHT (overrides ratio).' },
+        ratio: { type: 'string', enum: ['1:1', '4:3', '3:2', '16:9', '3:4', '2:3', '9:16'], description: 'Aspect ratio for the output (native 2K). Only sent when a ratio or size is given; otherwise the output is 512x512.' },
+        size: { type: 'string', description: 'Explicit pixel size WIDTHxHEIGHT (overrides ratio). Default when omitted: 512x512.' },
+        guidance: { type: 'number', description: 'Classifier-free guidance (0-100). Qwen-Image checkpoints are tuned around 2.5-5; omit to use the checkpoint default.' },
+        loras: {
+          type: 'array',
+          items: { type: 'object', properties: { path: { type: 'string', description: 'Path to a .safetensors LoRA adapter file (absolute or relative to the chat folder).' }, scale: { type: 'number', description: 'LoRA strength, default 1.' } }, required: ['path'] },
+          description: 'Optional LoRA adapters to apply to this edit. Each entry is { path, scale? }. Paths are registered with the one-shot server and selected by name; pass as many as needed (max 16).'
+        },
         negative_prompt: { type: 'string', description: 'What to avoid, e.g. "misspelled text, garbled letters".' },
         seed: { type: 'number', description: 'Fix the seed for a consistent series.' },
         steps: { type: 'number', description: 'Sampling steps (2-100). Default: checkpoint default (40); 50 for text-heavy edits.' },
@@ -337,7 +428,7 @@ export const imageTools = [
       required: ['prompt', 'images']
     },
     async handler(args) {
-      const out = commonArgs(args);
+      const { body, loraArgs } = commonArgs(args);
       const rawImages = Array.isArray(args.images) ? args.images : (args.images ? [args.images] : []);
       if (!rawImages.length) throw new PolicyError('At least one input image is required.');
       if (rawImages.length > 10) throw new PolicyError('At most 10 reference images are supported.');
@@ -345,18 +436,13 @@ export const imageTools = [
         const abs = resolvePath(str(p).trim(), { mustExist: true });
         return fs.readFileSync(abs);
       });
-      if (args.strength !== undefined && args.strength !== null && args.strength !== '') {
-        const s = Number(args.strength);
-        if (!Number.isFinite(s) || s < 0.01 || s > 1) throw new PolicyError('strength must be a number from 0.01 to 1.');
-        out.strength = s;
-      }
       const baseName = str(args.path).trim() || `edited-image-${stamp()}.png`;
       const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
       return withImageServer(async () => {
-        const { child, port } = await startImageServer();
+        const { child, port } = await startImageServer(loraArgs);
         try {
-          const body = await postMultipart(port, '/v1/images/edits', out, images.map((buf, i) => [`image${i > 0 ? `[]` : ''}`, buf]));
-          const saved = saveImages(rel, body.data || []);
+          const out = await postMultipart(port, '/v1/images/edits', body, images.map((buf, i) => [`image${i > 0 ? `[]` : ''}`, buf]));
+          const saved = saveImages(rel, out.data || []);
           const lines = saved.map((s) => `${s.rel} (${Math.round(s.bytes / 1024)} KB)`);
           return `Edited image(s) with Qwen-Image-2.1:\n` + lines.join('\n') +
             `\nThe image server was stopped after the call.`;
