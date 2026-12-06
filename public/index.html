@@ -337,11 +337,13 @@
         <section id="tools-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-tools">
           <h3>Built-in tools</h3>
           <p class="muted">
-            The app ships five MCP servers of its own: <code>files</code>, <code>shell</code>,
-            <code>windows</code>, <code>chrome</code> and <code>edge</code>.
+            The app ships six MCP servers of its own: <code>files</code>, <code>shell</code>,
+            <code>windows</code>, <code>chrome</code>, <code>edge</code> and <code>qwen_image</code>.
             <code>windows</code> drives the desktop (windows, typing, clicking, screenshots);
             <code>chrome</code> / <code>edge</code> drive a browser in its own profile, so your normal
-            browsing profile is never touched. Every chat has its own <strong>working folder</strong>,
+            browsing profile is never touched; <code>qwen_image</code> generates and edits images with
+            Qwen-Image-2.1 (it starts the gufo image server one-shot per call, then closes it).
+            Every chat has its own <strong>working folder</strong>,
             <strong>approval mode</strong> and <strong>file / shell access</strong> — open the
             <strong>+</strong> menu next to the message box to switch each server on or off for that chat.
             A new chat starts in your home folder with <em>Ask me first</em>, access restricted to that

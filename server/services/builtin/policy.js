@@ -302,6 +302,15 @@ export function describeCall(qualifiedName, args) {
     case 'chrome__close_page':
     case 'edge__close_page':
       return { kind: 'browser', title: 'Close a tab', detail: str(a.page_id) || '(current tab)' };
+    case 'qwen_image__generate_image':
+      return { kind: 'file', title: 'Generate an image (Qwen-Image-2.1)', detail: str(a.prompt).slice(0, 300), extra: a.ratio ? `ratio ${a.ratio}` : '' };
+    case 'qwen_image__edit_image':
+      return {
+        kind: 'file',
+        title: 'Edit an image (Qwen-Image-2.1)',
+        detail: str(a.prompt).slice(0, 300),
+        extra: Array.isArray(a.images) ? `${a.images.length} input image(s)` : ''
+      };
     default:
       return { kind: 'tool', title: `Run ${qualifiedName}`, detail: JSON.stringify(a, null, 2).slice(0, 2000) };
   }

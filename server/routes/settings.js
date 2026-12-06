@@ -32,8 +32,8 @@ function maskSettings(all) {
   if (masked.api_key) {
     const k = masked.api_key;
     masked.api_key_masked = k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : '••••';
-    delete masked.api_key;
   }
+  delete masked.api_key;
   return masked;
 }
 

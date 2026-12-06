@@ -13,6 +13,7 @@ import { windowsTools } from './windowsServer.js';
 import { browserTools } from './browserServer.js';
 import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
+import { imageTools, stopImageServer } from './imageServer.js';
 import { backgroundTasks } from '../backgroundTasks.js';
 import { stopBrowsers } from './cdp.js';
 
@@ -58,6 +59,12 @@ export const BUILTIN_SERVERS = {
     version: '1.0.0',
     description: 'Run background tasks with tool calls, set timers to check back results, list running tasks, and terminate them.',
     tools: backgroundTools
+  },
+  qwen_image: {
+    label: 'Built-in Qwen-Image-2.1 generation',
+    version: '1.0.0',
+    description: 'Generate and edit images with Qwen-Image-2.1. Starts the gufo image server one-shot (load model, generate, close) and saves the PNG into the chat folder.',
+    tools: imageTools
   }
 };
 
@@ -78,4 +85,5 @@ export function stopAllBuiltin() {
   stopAllJobs();
   backgroundTasks.stopAllTasks();
   stopBrowsers();
+  stopImageServer();
 }

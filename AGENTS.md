@@ -1001,6 +1001,139 @@ Status: **done**.
 - Token-speed estimate must not spike after a refresh (exclude replayed
   backlog; server `hello` event). **done**
 
+### 2026-11-19 — retry upstream server errors 5 times with growing backoff
+
+> "on server error retry 5 times with increasing interval after every try."
+> "backoff schedule start from 10s ."
+
+Status: **done**.
+- **Retry wrapper in the single upstream path (`server/services/openai.js`)**:
+  every chat, sub-agent, compression and titling call goes through
+  `chatCompletion()`, so the retry loop lives there once. Up to 5 retries
+  (6 attempts) with backoff 10 → 20 → 30 → 40 → 60 s, overridable via
+  `RISRIGPT_RETRY_DELAYS` (CSV ms) — tests use short values.
+- Only transient failures retry: connection errors (`TypeError` from fetch,
+  `ECONNREFUSED/RESET/ABORTED`, `ENOTFOUND`, `EAI_AGAIN`, `EPIPE`, `ETIMEDOUT`,
+  `UND_ERR_*`) and HTTP 408/425/429/500/502/503/504/529. Never retried: user
+  Stop (`AbortError`), the 600 s hang timeout (`TimeoutError`), and other 4xx
+  (deterministic client errors). Only the *request* phase retries — once a
+  stream has emitted deltas, a mid-stream failure still goes to the persisted
+  error row + ▶ Resume (no duplicated output).
+- The original fetch plus the two pre-existing 400-compat reformulations
+  (array tool-content flattening, `stream_options` removal) moved into
+  `requestOnce()` unchanged; `payload` mutations persist across retries
+  deliberately. Backoff sleeps are abortable (`sleepAbortable`) — Stop cuts a
+  wait instantly. Giving up throws `"<msg> (gave up after 5 retries)"` keeping
+  `.status`, so the existing error-row + Resume behavior is unchanged.
+- **UI notices**: `chatCompletion(..., { onRetry })` fires
+  `onRetry({ attempt, max_retries, delay_ms, reason })`; the main chat emits a
+  `notice` SSE event ("Server error — retrying in 10s (1/5): …") which
+  `public/app.js` already folds into the live line; sub-agents emit the same
+  info as a `subagent_thought`. `formatRetryDelay()` renders sub-second waits.
+- **Mock triggers (`test/mock-openai-server.js`)**: a user message containing
+  `RETRY_FLAKY <n>` makes the first n chat requests of that prompt answer 500
+  `mock upstream is down`, then recover; `RETRY_ALWAYS` fails every request.
+  The auto-title request is excluded (it echoes the prompt).
+- Also fixed a latent leak found by the auth suite: `maskSettings()` in
+  `server/routes/settings.js` only deleted `api_key` from the PUT echo when
+  the key was non-empty, so an empty `api_key: ""` was echoed back; the key
+  field is now always removed.
+- New suite `test/upstream-retry.mjs` (16 checks): flaky turn recovers with
+  exactly 2 notices showing growing delays and the upstream reason, then a
+  normal reply; dead upstream ends after exactly 5 notices with
+  "gave up after 5 retries" and a persisted error row; `POST /api/chat/stop`
+  during a 60 s backoff wait aborts the turn in <15 s and is not persisted as
+  an error.
+
+Verified: `node --check` clean on all modified files. `test/upstream-retry.mjs`
+16/16. Full suites: e2e all passed, builtin-tools 59, auth 38, context-compress
+34, automation 55 (0 skipped), ask-question 16, background-tasks 10, subagent
+19. Scratch servers/DBs cleaned up; the port-3000 instance needs a restart.
+
+### 2026-12-06 — qwen_image MCP tool: generate/edit images with Qwen-Image-2.1
+
+> "create a mcp tool to generate/ edit image using qwen image 2.1
+> it will start gufo load model and generate the image and close. (sample
+> "C:\AI\gufo\run-qwen-image-int8.cmd"). do not serve.
+> using the skill in
+> [kjranyone/qwen-image-2.1-prompt-guide: Agent Skills for Qwen-Image-2.1](https://github.com/kjranyone/qwen-image-2.1-prompt-guide)"
+>
+> "this model is running the same computer. so use small image size to test it
+> and you need to stop yourself from running. you are also running in gufo."
+>
+> "You killed yourself. I said do not kill the exisitng gufo. just stop yourself
+> from generating when image genertion task in running. after image generation
+> task is compllete i will tell you that it is done. you can continue then."
+>
+> "continue"
+
+Status: **done**. A new built-in MCP server `qwen_image`
+(`server/services/builtin/imageServer.js`) is registered in `BUILTIN_SERVERS`
+and exposes exactly two tools:
+
+- `generate_image` — text → PNG
+- `edit_image` — PNG (+ an image to edit) → PNG, `strength < 1` makes the first
+  image the starting image (img2img style)
+
+**One-shot lifecycle — it must never serve.** `withImageServer()` spawns
+`gufo.exe serve image --host 127.0.0.1 --port <free port> --model <model dir>
+--served-model-name qwen-image-2.1 --no-webui`, waits for `GET /ready`
+(1.5 s poll, 300 s cap), POSTs the one request, saves the PNG(s), then kills the
+child in a `finally`. Kills use `taskkill /pid X /T /F` (gufo ignores SIGTERM)
+like `cdp.js` does. A `busy` promise serialises calls: the GPU loads the weights
+per call, so two concurrent generations would load them twice for nothing.
+
+- Overrides: `RISRIGPT_IMAGE_EXE` (default `C:\AI\gufo\build\windows-release\gufo.exe`)
+  and `RISRIGPT_IMAGE_MODEL_DIR` (default
+  `C:\AI\gufo-image-models-int8\qwen-image-2.1`), both `fs.existsSync`-checked
+  (+ `model_index.json`) so a bad path gives a readable `PolicyError`, not a
+  spawn error.
+- **Use `node:http`, not `fetch`, for these POSTs.** undici's default 300 s
+  headers timeout kills the request before a cold generation finishes; on this
+  machine load + native-2K generation took ~1061 s in the first live run.
+- `child.stdout` is drained — otherwise the pipe fills and stalls the child.
+- `stopImageServer()` is wired into `stopAllBuiltin()` so shutdown/close does
+  not leave an image server behind.
+
+**Prompt rules from the skill are baked in.** `generate_image`'s description
+carries `PROMPT_RULES` (natural sentences not tag soup, front-load the subject,
+verbatim double-quoted text for anything that must appear inside the image, aspect
+ratio as a *parameter* not prompt text, no "masterpiece/8K/bokeh" boosters) and
+`edit_image`'s documents imperative phrasing + a preserve clause + `<image1>`
+tags for two or more reference images. The same rules are in the file header
+comment. Native-2K ratio → pixel table comes from the skill's `capabilities.md`:
+1:1 → 2048x2048, 4:3 → 2400x1792, 3:2 → 2528x1696, 16:9 → 2752x1536,
+3:4 → 1792x2400, 2:3 → 1696x2528, 9:16 → 1536x2752. An explicit `size`
+(`WIDTHxHEIGHT`) overrides `ratio`; omitting both lets gufo default (~1024).
+Both tools are `destructive: true` so *Ask me first* prompts, with approval
+summaries in `describeCall()` (`policy.js`).
+
+- `extractToolImage()` (`chatService.js`) recognises `qwen_image__*` results,
+  parsing `^(.+\.png) \(\d+ KB\)` so a generated PNG is handed to the
+  multimodal model as a follow-up user message — the same path screenshots use,
+  which is what avoids the Qwen tool-message token-boundary 500.
+- `subagentService.js` `SERVER_ALIASES` maps `image` / `qwen_image` so a sub-agent
+  can be given the image tools. Settings copy in `public/index.html` now says
+  six built-in servers and describes `qwen_image`.
+
+**Host constraint.** I run *inside* gufo on this computer: never `Stop-Process`
+my own host PID (that killed the session once), start long verify scripts with
+`mode: "async"` and end the turn, and test at small sizes (1024x1024 ≈ 150 s,
+edit ≈ 188 s; native 2K is far slower).
+
+Verified: `node --check` clean on every modified file. `test/automation.mjs` and
+the full suites re-run green after the final edits (stdout drain, `activeChild`,
+`stopAllBuiltin` wiring): e2e all checks passed, builtin-tools 59, auth 38,
+context-compress 34, automation 55, ask-question 16, subagent 19,
+background-tasks 10, upstream-retry 16, gui-agent-fix 13.
+`scratch/verify-image-server.mjs` against real gufo: **9 passed, 0 failed**
+(one-shot 1024x1024 generation returned a 1780 KB PNG in 151 s, an edit returned
+1947 KB in 188 s, plus the error paths). `scratch/verify-image-wiring.mjs`:
+**10 passed, 0 failed** both before and after the final edits — server listed and
+marked builtin, both tools exposed with their prompt rules, per-chat `mcp_disabled`
+round-trip. Logs showed `qwen_image: connected — 2 tools`. Scratch test
+servers/DBs removed; the **port-3000 instance needs a restart**.
+
 ---
 
 ## Open watch list
@@ -1042,3 +1175,9 @@ Status: **done**.
 - `test/automation.mjs` must stay runnable on a locked desktop: the screen
   screenshot is skipped when the desktop has no foreground window, and the
   Chrome / Edge checks are skipped when a browser is not installed.
+- `qwen_image` must stay one-shot: spawn → `/ready` → one POST → kill child in a
+  `finally`. Never add a persistent serve mode, and never POST with `fetch`
+  (undici's 300 s headers timeout kills a cold generation). Calls stay serialised
+  behind the `busy` promise because each call reloads the weights. If a new
+  built-in server ever needs a child process, drain its `stdout` and register a
+  stop hook in `stopAllBuiltin()`.

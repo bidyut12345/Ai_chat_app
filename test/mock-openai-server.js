@@ -13,6 +13,9 @@ const PORT = Number(process.env.MOCK_PORT || 8899);
 // Last /v1/chat/completions body, exposed on GET /v1/__last-chat-request so tests
 // can assert stable per-conversation cache fields (user / prompt_cache_key).
 let lastChatRequest = null;
+// Counts 500s per distinct flaky prompt, so each test turn gets its own budget.
+let flakyKey = '';
+let flaky500Count = 0;
 
 function sse(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
@@ -164,6 +167,32 @@ const server = http.createServer(async (req, res) => {
           ]
         })
       );
+    }
+
+    // Upstream-retry behaviour for the retry test:
+    //   "RETRY_FLAKY <n>" -> answer with HTTP 500 for the first <n> chat
+    //                        requests of the turn, then behave normally
+    //                        (proves the turn recovers transparently).
+    //   "RETRY_ALWAYS"    -> every chat request gets HTTP 500
+    //                        (proves a clean failure after all retries).
+    // Auto-titling echoes the user text, so skip it here (it is best-effort).
+    const isTitleReq = (body.messages || []).some((m) => m.role === 'system' && /name conversations/i.test(m.content || ''));
+    const flakyMatch = /RETRY_(?:FLAKY(?:\s+\d+)?|ALWAYS)/i.exec(lastUser?.content || '');
+    if (flakyMatch) {
+      const key = String(lastUser?.content || '');
+      if (key !== flakyKey) { flakyKey = key; flaky500Count = 0; }
+    }
+    if (!isTitleReq && flakyMatch) {
+      if (/RETRY_ALWAYS/i.test(lastUser?.content || '')) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'mock upstream is down' } }));
+      }
+      const m = /RETRY_FLAKY\s+(\d+)/i.exec(lastUser?.content || '');
+      flaky500Count += 1;
+      if (flaky500Count <= parseInt(m[1], 10)) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'mock upstream is down' } }));
+      }
     }
 
     // Title-generation request (system prompt says "You name conversations").

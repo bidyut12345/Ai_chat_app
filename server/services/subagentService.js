@@ -11,7 +11,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { db } from '../db.js';
-import { chatCompletion, consumeChatStream, mcpToolsToOpenAi } from './openai.js';
+import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, formatRetryDelay } from './openai.js';
 import { allTools, callTool } from './mcpManager.js';
 import { runWithPolicy, normalizePolicy, fileRoot, resolvePath, toolNeedsApproval } from './builtin/policy.js';
 import { runWithFileChanges } from './fileChanges.js';
@@ -40,7 +40,9 @@ const SERVER_ALIASES = {
   browser: 'chrome',
   edge: 'edge',
   background: 'background',
-  tasks: 'background'
+  tasks: 'background',
+  image: 'qwen_image',
+  qwen_image: 'qwen_image'
 };
 
 /**
@@ -242,7 +244,11 @@ export async function executeSubagentTask({
 
           const upstream = await chatCompletion(cfg, reqBody, {
             stream: true,
-            signal: roundSignal
+            signal: roundSignal,
+            onRetry: (info) => emit('subagent_thought', {
+              call_id: callId,
+              text: `\n[server error — retrying in ${formatRetryDelay(info.delay_ms)} (${info.attempt}/${info.max_retries}): ${info.reason}]\n`
+            })
           });
 
           let roundText = '';

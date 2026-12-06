@@ -7,7 +7,7 @@ import { db } from '../db.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, unavailableToolResult } from './openai.js';
+import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, unavailableToolResult, formatRetryDelay } from './openai.js';
 import { allTools, callTool } from './mcpManager.js';
 import { isPreApproved, requestApproval, denialResult } from './approvals.js';
 import { getInteractiveTools, handleQuestionTool } from './questions.js';
@@ -153,6 +153,17 @@ function describeProducedFile(qualifiedName, args) {
 /** Extract an image produced by screenshot tools so multimodal models can see it. */
 function extractToolImage(name, args, resultText) {
   let imgPath = null;
+  if (name && name.startsWith('qwen_image__') && typeof resultText === 'string') {
+    // The image tools report "saved-image.png (123 KB)" lines; feed the first
+    // saved PNG back to the multimodal model so it can see what it generated.
+    const m = /^([^\n]+\.png) \(\d+ KB\)/m.exec(resultText);
+    if (m) {
+      try {
+        const p = resolvePath(m[1].trim(), { mustExist: false });
+        if (fs.existsSync(p)) imgPath = p;
+      } catch {}
+    }
+  }
   if (name && name.endsWith('__screenshot')) {
     if (args?.path && typeof args.path === 'string') {
       try {
@@ -609,7 +620,13 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     if (cfg.reasoningEffort && cfg.reasoningEffort !== 'auto') body.reasoning_effort = cfg.reasoningEffort;
     if (cfg.maxTokens != null) body.max_tokens = cfg.maxTokens;
 
-    const upstream = await chatCompletion(cfg, body, { stream: true, signal: abortSignal });
+    const upstream = await chatCompletion(cfg, body, {
+      stream: true,
+      signal: abortSignal,
+      onRetry: (info) => emit('notice', {
+        message: `Server error — retrying in ${formatRetryDelay(info.delay_ms)} (${info.attempt}/${info.max_retries}): ${info.reason}`
+      })
+    });
     if (round > 0) emit('notice', { message: 'Model is continuing after the tool results…' });
 
     let roundReasoning = '';

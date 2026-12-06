@@ -82,14 +82,90 @@ export async function listModels(cfg) {
  *    onDelta(text) is invoked for each content delta; tool_calls are
  *    accumulated and returned via the promise from consumeChatStream().
  */
-export async function chatCompletion(cfg, body, { stream = false, signal } = {}) {
-  const payload = { ...body, model: body.model || cfg.model, stream: !!stream };
-  // Streaming responses only include token counters in a final usage chunk if
-  // the client asks for it. Without this, prompt/completion tokens stay 0.
-  if (stream && payload.stream_options == null) {
-    payload.stream_options = { include_usage: true };
+/**
+ * Upstream retry policy. A model server that is briefly down or overloaded
+ * (connection refused/reset, 5xx, 429) is retried up to RETRY_MAX times with a
+ * growing wait before every try: 10s, 20s, 30s, 40s, 60s. Override the schedule
+ * with RISRIGPT_RETRY_DELAYS="10000,20000,..." (use short values in tests).
+ *
+ * Never retried: a user Stop, the 600s hang timeout and 4xx client errors —
+ * those fail identically on every attempt, so retrying only wastes time.
+ * Only the request phase is retried; a stream that already started producing
+ * text is never replayed (that would duplicate the answer) — such failures
+ * still surface as an error row with the Resume button.
+ */
+export const RETRY_MAX = 5;
+/** Human delay for notices: "10s", "1.5s", "0.1s". */
+export function formatRetryDelay(ms) {
+  const s = ms / 1000;
+  return `${Number.isInteger(s) ? s : s.toFixed(1)}s`;
+}
+const RETRY_BACKOFF_MS = String(process.env.RISRIGPT_RETRY_DELAYS || '10000,20000,30000,40000,60000')
+  .split(',')
+  .map((s) => parseInt(s.trim(), 10))
+  .filter((n) => Number.isFinite(n) && n >= 0);
+const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529]);
+const RETRY_NET_CODES = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN',
+  'EPIPE', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT'
+]);
+
+function backoffDelay(attempt) {
+  if (!RETRY_BACKOFF_MS.length) return 10000;
+  return RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
+}
+
+function upstreamError(status, msg, statusText) {
+  const e = new Error(`Upstream error ${status}: ${msg || statusText}`);
+  e.status = status;
+  return e;
+}
+
+function parseUpstreamMsg(text) {
+  try {
+    const j = JSON.parse(text);
+    return j?.error?.message || j?.message || text;
+  } catch {
+    return text;
   }
-  let res = await fetch(chatUrl(cfg.baseUrl), {
+}
+
+function isRetryableUpstreamError(err) {
+  if (!err) return false;
+  // User Stop (AbortError) or the 600s hang cap (TimeoutError): retrying would
+  // ignore the user or just hang again.
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
+  if (typeof err.status === 'number') return RETRY_STATUS.has(err.status);
+  // fetch() rejects with a TypeError when the connection itself fails.
+  if (err instanceof TypeError) return true;
+  return RETRY_NET_CODES.has(err.cause?.code || err.code);
+}
+
+function abortError() {
+  const e = new Error('Aborted');
+  e.name = 'AbortError';
+  return e;
+}
+
+/** Sleep that resolves early-as-rejected the moment the caller's Stop fires. */
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortError());
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** One upstream request, including the two 400-compatibility reformulations. */
+async function requestOnce(cfg, payload, stream, signal) {
+  const doFetch = () => fetch(chatUrl(cfg.baseUrl), {
     method: 'POST',
     headers: { ...headers(cfg.apiKey), Accept: stream ? 'text/event-stream' : 'application/json' },
     body: JSON.stringify(payload),
@@ -97,60 +173,75 @@ export async function chatCompletion(cfg, body, { stream = false, signal } = {})
     // both so a hung model server eventually fails instead of hanging forever.
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(600000)]) : AbortSignal.timeout(600000)
   });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    let msg = text;
-    try {
-      const j = JSON.parse(text);
-      msg = j?.error?.message || j?.message || text;
-    } catch {
-      /* keep raw */
-    }
-    // Some OpenAI-compatible servers reject array content in tool messages. Retry once with flattened strings.
-    if (res.status === 400 && payload.messages?.some((m) => m.role === 'tool' && Array.isArray(m.content))) {
-      payload.messages = payload.messages.map((m) => {
-        if (m.role === 'tool' && Array.isArray(m.content)) {
-          const txt = m.content.find((p) => p.type === 'text')?.text || '';
-          return { ...m, content: txt };
-        }
-        return m;
-      });
-      res = await fetch(chatUrl(cfg.baseUrl), {
-        method: 'POST',
-        headers: { ...headers(cfg.apiKey), Accept: stream ? 'text/event-stream' : 'application/json' },
-        body: JSON.stringify(payload),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(600000)]) : AbortSignal.timeout(600000)
-      });
-      if (res.ok) {
-        if (stream) return res;
-        return res.json();
+  const finish = (res) => {
+    if (stream) return res;
+    return res.json();
+  };
+  let res = await doFetch();
+  if (res.ok) return finish(res);
+  const text = await res.text().catch(() => '');
+  let msg = parseUpstreamMsg(text);
+  // Some OpenAI-compatible servers reject array content in tool messages. Retry once with flattened strings.
+  if (res.status === 400 && payload.messages?.some((m) => m.role === 'tool' && Array.isArray(m.content))) {
+    payload.messages = payload.messages.map((m) => {
+      if (m.role === 'tool' && Array.isArray(m.content)) {
+        const txt = m.content.find((p) => p.type === 'text')?.text || '';
+        return { ...m, content: txt };
       }
-      const t2 = await res.text().catch(() => '');
-      try { msg = JSON.parse(t2)?.error?.message || t2; } catch { msg = t2; }
-      throw new Error(`Upstream error ${res.status}: ${msg || res.statusText}`);
-    }
-    // Some OpenAI-compatible servers reject the stream_options field. Retry once
-    // without it so streaming still works (token counts then fall back to 0).
-    if (payload.stream_options && res.status === 400 && /stream_options/i.test(msg)) {
-      delete payload.stream_options;
-      res = await fetch(chatUrl(cfg.baseUrl), {
-        method: 'POST',
-        headers: { ...headers(cfg.apiKey), Accept: stream ? 'text/event-stream' : 'application/json' },
-        body: JSON.stringify(payload),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(600000)]) : AbortSignal.timeout(600000)
-      });
-      if (res.ok) {
-        if (stream) return res;
-        return res.json();
-      }
-      const t2 = await res.text().catch(() => '');
-      try { msg = JSON.parse(t2)?.error?.message || t2; } catch { msg = t2; }
-      throw new Error(`Upstream error ${res.status}: ${msg || res.statusText}`);
-    }
-    throw new Error(`Upstream error ${res.status}: ${msg || res.statusText}`);
+      return m;
+    });
+    res = await doFetch();
+    if (res.ok) return finish(res);
+    const t2 = await res.text().catch(() => '');
+    throw upstreamError(res.status, parseUpstreamMsg(t2), res.statusText);
   }
-  if (stream) return res;
-  return res.json();
+  // Some OpenAI-compatible servers reject the stream_options field. Retry once
+  // without it so streaming still works (token counts then fall back to 0).
+  if (payload.stream_options && res.status === 400 && /stream_options/i.test(msg)) {
+    delete payload.stream_options;
+    res = await doFetch();
+    if (res.ok) return finish(res);
+    const t2 = await res.text().catch(() => '');
+    throw upstreamError(res.status, parseUpstreamMsg(t2), res.statusText);
+  }
+  throw upstreamError(res.status, msg, res.statusText);
+}
+
+/**
+ * Call /chat/completions.
+ *  - stream: false -> returns parsed JSON body
+ *  - stream: true  -> returns the raw Response; caller consumes the body.
+ *    onDelta(text) is invoked for each content delta; tool_calls are
+ *    accumulated and returned via the promise from consumeChatStream().
+ * Server-side failures are retried per RETRY_MAX/backoff above; onRetry(info)
+ * is notified before each wait so the UI can show what is happening.
+ */
+export async function chatCompletion(cfg, body, { stream = false, signal, onRetry } = {}) {
+  const payload = { ...body, model: body.model || cfg.model, stream: !!stream };
+  // Streaming responses only include token counters in a final usage chunk if
+  // the client asks for it. Without this, prompt/completion tokens stay 0.
+  if (stream && payload.stream_options == null) {
+    payload.stream_options = { include_usage: true };
+  }
+  let attempt = 0;
+  while (true) {
+    try {
+      return await requestOnce(cfg, payload, stream, signal);
+    } catch (err) {
+      if (!isRetryableUpstreamError(err)) throw err;
+      if (attempt >= RETRY_MAX) {
+        const e = new Error(`${err.message} (gave up after ${attempt} retries)`);
+        e.status = err.status;
+        throw e;
+      }
+      const delayMs = backoffDelay(attempt);
+      attempt++;
+      if (onRetry) {
+        try { onRetry({ attempt, max_retries: RETRY_MAX, delay_ms: delayMs, reason: err.message }); } catch { /* UI hook is best-effort */ }
+      }
+      await sleepAbortable(delayMs, signal);
+    }
+  }
 }
 
 /**
