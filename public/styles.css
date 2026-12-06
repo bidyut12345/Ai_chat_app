@@ -1731,6 +1731,15 @@ select:focus-visible,
   color: var(--dimmer);
 }
 
+/* Live elapsed counter shown beside a running tool call. */
+.tool-chip .tool-elapsed {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--info);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .tool-chip.is-running .tool-status {
   color: var(--info);
 }

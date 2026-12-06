@@ -1595,6 +1595,8 @@ function setStepSubagentStart(card, d) {
   step.classList.remove('is-done', 'is-cancelled');
   step.classList.add('is-running');
   step.open = true;
+  step.dataset.startedAt = String(Date.now());
+  bumpElapsedTicker();
 
   const statusBadge = step.querySelector('.trc-step-status');
   if (statusBadge) {
@@ -1699,6 +1701,7 @@ function setStepSubagentDone(card, d) {
   if (!step) return;
 
   step.classList.remove('is-running');
+  delete step.dataset.startedAt;
   const isCancelled = !!d.cancelled;
   if (isCancelled) {
     step.classList.add('is-cancelled');
@@ -2036,6 +2039,7 @@ function buildToolChip(o) {
     el('span', { class: 'tool-ico' }, '🔌'),
     el('span', { class: 'tool-name' }, o.name || 'tool'),
     status,
+    el('span', { class: 'tool-elapsed hidden' }),
     cancel
   );
   const argsBlock = o.argsText ? el('div', { class: 'tool-args' }, el('pre', {}, o.argsText)) : null;
@@ -2059,23 +2063,32 @@ function applyToolState(chip, o) {
     chip.classList.add('is-running');
     status.textContent = 'running…';
     if (cancel) cancel.classList.remove('hidden');
-  } else if (o.status === 'cancelled') {
-    chip.classList.add('is-cancelled');
-    status.textContent = `cancelled${o.durationMs != null ? ` in ${fmtToolDuration(o.durationMs)}` : ''}`;
-    if (cancel) cancel.classList.add('hidden');
-  } else if (o.status === 'denied') {
-    chip.classList.add('is-denied');
-    status.textContent = 'denied by you';
-    if (cancel) cancel.classList.add('hidden');
-  } else if (o.status === 'unavailable') {
-    chip.classList.add('is-unavailable');
-    status.textContent = 'not available — skipped';
-    if (cancel) cancel.classList.add('hidden');
+    // Live elapsed: stamp the start time so the ticker can count it up beside
+    // the card until the result arrives.
+    chip.dataset.startedAt = String(Date.now());
+    bumpElapsedTicker();
   } else {
-    // done
-    chip.classList.add('is-done');
-    status.textContent = o.durationMs != null ? `done in ${fmtToolDuration(o.durationMs)}` : 'done';
-    if (cancel) cancel.classList.add('hidden');
+    delete chip.dataset.startedAt;
+    const elapsedEl = chip.querySelector('.tool-elapsed');
+    if (elapsedEl) { elapsedEl.textContent = ''; elapsedEl.classList.add('hidden'); }
+    if (o.status === 'cancelled') {
+      chip.classList.add('is-cancelled');
+      status.textContent = `cancelled${o.durationMs != null ? ` in ${fmtToolDuration(o.durationMs)}` : ''}`;
+      if (cancel) cancel.classList.add('hidden');
+    } else if (o.status === 'denied') {
+      chip.classList.add('is-denied');
+      status.textContent = 'denied by you';
+      if (cancel) cancel.classList.add('hidden');
+    } else if (o.status === 'unavailable') {
+      chip.classList.add('is-unavailable');
+      status.textContent = 'not available — skipped';
+      if (cancel) cancel.classList.add('hidden');
+    } else {
+      // done
+      chip.classList.add('is-done');
+      status.textContent = o.durationMs != null ? `done in ${fmtToolDuration(o.durationMs)}` : 'done';
+      if (cancel) cancel.classList.add('hidden');
+    }
   }
   if (out) {
     if (o.resultText != null && o.resultText !== '') {
@@ -2087,6 +2100,39 @@ function applyToolState(chip, o) {
     } else if (o.status === 'running') {
       out.classList.add('hidden');
     }
+  }
+}
+
+/**
+ * One shared interval ticks the live elapsed time of every running tool call
+ * (chip `.tool-elapsed` span + running sub-agent step badge). Chips/steps
+ * carry `data-started-at` while running; the ticker stops itself as soon as
+ * nothing is running, so it costs nothing while the chat is idle.
+ */
+let elapsedTicker = null;
+function bumpElapsedTicker() {
+  if (elapsedTicker) return;
+  elapsedTicker = setInterval(tickElapsed, 250);
+  tickElapsed();
+}
+function tickElapsed() {
+  const box = $('#messages');
+  const chips = box ? [...box.querySelectorAll('.tool-chip[data-started-at]')] : [];
+  const steps = box ? [...box.querySelectorAll('.trc-step-item[data-started-at]')] : [];
+  for (const chip of chips) {
+    const elapsedEl = chip.querySelector('.tool-elapsed');
+    if (!elapsedEl) continue;
+    elapsedEl.textContent = fmtToolDuration(Date.now() - Number(chip.dataset.startedAt));
+    elapsedEl.classList.remove('hidden');
+  }
+  for (const step of steps) {
+    const badge = step.querySelector('.trc-step-status');
+    if (!badge) continue;
+    badge.textContent = `⏳ running ${fmtToolDuration(Date.now() - Number(step.dataset.startedAt))}`;
+  }
+  if (!chips.length && !steps.length && elapsedTicker) {
+    clearInterval(elapsedTicker);
+    elapsedTicker = null;
   }
 }
 

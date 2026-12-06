@@ -1134,6 +1134,38 @@ marked builtin, both tools exposed with their prompt rules, per-chat `mcp_disabl
 round-trip. Logs showed `qwen_image: connected — 2 tools`. Scratch test
 servers/DBs removed; the **port-3000 instance needs a restart**.
 
+### 2026-12-06 — live elapsed time beside the tool call card
+
+> "when tools are called show the elapsed time beside tool call card."
+
+Status: **done**. While a tool is running, its chip now counts elapsed time live
+(`.tool-elapsed` span between the status text and the cancel button) instead of
+showing the duration only after completion.
+
+- Client-only (`public/app.js`, `public/styles.css`); the server already emitted
+  `tool_result { duration_ms }` and persisted `tool_duration_ms`, so no server
+  change was needed. `toolChip()` reads the persisted duration on reload.
+- `buildToolChip()` adds `el('span', { class: 'tool-elapsed hidden' })`.
+  `applyToolState()` stamps `chip.dataset.startedAt` while running and deletes it
+  on terminal states (done / cancelled / denied / unavailable), then hides and
+  clears the span. `setStepSubagentStart()` / `setStepSubagentDone()` do the same
+  for `.trc-step-item` badges (`⏳ running Ns`).
+- One **shared self-stopping interval** (`bumpElapsedTicker()` / `tickElapsed()`,
+  250 ms) paints every `.tool-chip[data-started-at]` and `.trc-step-item[data-started-at]`
+  in `#messages`; it clears itself when none remain, so it costs nothing while idle.
+  Replayed history chips never carry `data-started-at`, so they are ignored.
+- Formatting reuses `fmtToolDuration()` (`400ms`, `12.3s`) which delegates
+  ≥60 s to `fmtDuration()` (`1m 05s`). CSS uses `var(--info)`, `tabular-nums`
+  (no digit jitter) and `flex: none`.
+
+Verified: `node --check public/app.js` clean. Headless-Chrome run
+(`scratch/verify-elapsed-ui.mjs`, now removed) drove a slow `shell__run_command`
+turn: **6 passed, 0 failed** — running chip showed a plausible live counter,
+finished chip showed `done in …`, the span was hidden, cleared, and `data-started-at`
+removed. Regression suites against a scratch auth-disabled instance: e2e all
+checks passed, `builtin-tools` 59/59, `tool-cancel` 7/7. Scratch servers/DBs/logs
+deleted; **static-only change, so a page reload is enough** (no restart needed).
+
 ---
 
 ## Open watch list
