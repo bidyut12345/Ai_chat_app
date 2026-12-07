@@ -1287,6 +1287,335 @@ Verified:
 - Scratch servers/DBs removed. **Server-side change → the port-3000 instance
   needs a restart** (the ⬆ buttons themselves only need a page reload).
 
+### 2026-12-07 — attached image feeds edit_image
+
+> "when an image is attached with the chat, it is not able to pass it to qwen
+> image editor for editing. fix it."
+
+Status: **done**. An attached photo is now reachable by
+`qwen_image__edit_image` both ways:
+
+- **Client** ([app.js](public/app.js)): `sendMessage` saves **every**
+  attachment into the chat's working folder (images included — the old rule
+  kept them out because the model "can already see" them) and the sent content
+  lists each path, labelling images `(image — passable to edit_image)`. The
+  first image still also goes to the model as a vision input
+  (`pendingImage()`). `uploadAttachments()` uploads all attachments; URL images
+  are downloaded in the browser first (`fetchImageAsBase64()`, skipped when the
+  fetch fails), and `commitImageUrl()` derives a saveable file name from the
+  URL's last path segment (fallback: `image-url-<timestamp>.<ext>`).
+- **Server** ([imageServer.js](server/services/builtin/imageServer.js)):
+  `edit_image`'s `images` argument is now optional. When omitted,
+  `conversationImageBuffer()` looks up the newest user row's `image_url` of the
+  turn's conversation and decodes it: `data:` inline, `http(s):` via
+  `node:http` GET (no undici timeout issue), or a chat-folder path. It must
+  stay **lazy** (`await import('../chatService.js')`) — a static import of
+  `currentTurnContext` re-enters `builtin/index.js` while `imageTools` is in
+  TDZ and throws `ReferenceError`. No turn context and no attachment → readable
+  PolicyError ("pass images, or attach one to this chat first").
+- **gufo multipart trap**: `buildMultipart` fields must never include a part
+  **named `image`** — gufo's `DecodeImage` (image.cpp:322) decodes it before
+  the real file part and 400s on anything that isn't PNG/JPEG/WebP bytes
+  (the old fallback put the text 'attached image' there). Approval/result text
+  only.
+- `describeCall()` ([policy.js](server/services/builtin/policy.js)) says
+  `image attached to this chat` when no `images` array is given.
+
+Verified:
+- Live verify (`scratch/verify-edit-attached.mjs`, real gufo): **6 passed, 0
+  failed** — data-URL attachment edited (275 KB PNG in 55 s), http-URL
+  attachment edited (200 KB), missing image → PolicyError, no turn context →
+  PolicyError.
+- Headless Chrome (`scratch/verify-attach-upload-ui.mjs`): **11 passed, 0
+  failed** — image chip + path labelling + on-disk save, URL image
+  downloaded/saved/chip-labelled, direct `uploadAttachments` probe, screenshot
+  `scratch/attach-upload-ui.png`. Harness notes: the mock must get its port via
+  the `MOCK_PORT` **env** (argv is ignored — a CLI-arg mock silently listened
+  on 8899 while the app pointed at 4522, so every run died in retry backoff
+  with `state.streaming` stuck true), and the chip-label check must run
+  *before* `sendMessage` clears `state.attachments`.
+- Full suites: e2e all passed, builtin-tools 59, auth 38, context-compress 34,
+  ask-question 16, background-tasks 10, tool-cancel 7, upstream-retry 16,
+  subagent 19, automation & gui-agent-fix green (see below).
+
+### 2026-12-07 — image byte budget 400 and edit_image attachment bugs
+
+> "find and fix the issues in it .
+> also fix this error \"Generation failed: Upstream error 400: request image byte budget exceeded\""
+
+Status: **done**.
+
+- **Server image budget** ([openai.js](server/services/openai.js)):
+  - Added `fitImageBudget(messages, { maxBytes, maxImages })` (pure, non-mutating)
+    walking newest → oldest to keep at most `RISRIGPT_MAX_REQUEST_IMAGES`
+    (default 4) and `RISRIGPT_MAX_REQUEST_IMAGE_BYTES` (default 8 MB) of
+    `image_url` parts, replacing omitted parts with `[earlier image omitted to
+    fit the upstream image budget]` and collapsing text-only content arrays back
+    to strings.
+  - `chatCompletion()` enforces the budget proactively before sending;
+    `requestOnce()` adds a reactive 400 fallback for image-budget/size errors
+    that retries with `maxImages: 1` and then `maxImages: 0` while leaving DB
+    history intact.
+- **Lower tool-image inline cap** ([chatService.js](server/services/chatService.js)):
+  - Lowered `extractToolImage()` inline base64 cap from 15 MB to 4 MB; larger
+    generated/screenshot PNGs still return `{ path, dataUrl: null }` so file
+    chips and gallery previews keep working without inflating upstream payloads.
+- **Client vision downscale & attachment fixes** ([app.js](public/app.js)):
+  - Added `visionDataUrl()` and made `pendingImage()` async: images larger than
+    2048 px on the long side or 2,500,000 base64 chars are scaled on canvas to
+    at most 2048 px (`image/jpeg` 0.9, or `image/png` if transparent).
+    `uploadAttachments()` still writes the full-resolution original file to the
+    working folder for `edit_image`.
+  - Fixed `uploadAttachments()` silently swallowing failures (now collects
+    failed names and CORS-blocked URLs and shows a toast) and fixed
+    `sendMessage()` appending `"I attached 0 file(s)"` when all uploads failed
+    (now skips the line and aborts with a toast if no text or image remains).
+- **URL fetch hardening** ([imageServer.js](server/services/builtin/imageServer.js)):
+  - Fixed `fetchUrlBuffer()` returning non-2xx error pages as image bytes,
+    failing on relative `Location` redirects, recursing endlessly on redirect
+    loops (capped at 5 hops), and buffering unbounded responses (capped at 50 MB).
+
+Verified:
+- `node --check` clean on `openai.js`, `chatService.js`, `imageServer.js`,
+  `public/app.js`.
+- New `test/image-budget.mjs`: **8 passed, 0 failed**.
+- Standard suites: `test/builtin-tools.mjs` (59/0), `test/auth.mjs` (38/0),
+  `test/context-compress.mjs` (34/0), `test/upstream-retry.mjs` (16/0),
+  `test/tool-cancel.mjs` (7/0), `test/e2e.mjs` (all checks passed against a
+  scratch port-3105 server + mock).
+- Headless Chrome (`verify-vision-downscale.mjs`): **8 passed, 0 failed** —
+  4000×3000 PNG downscaled to 2048×1536 JPEG for `/api/chat` `image_url`, while
+  the working folder kept the exact original 4000×3000 PNG bytes. Screenshot
+  verified.
+- **Server-side change → the port-3000 instance must be restarted.**
+
+### 2026-12-07 — minimax_video MCP server, SeedVR2 video upscale, LLM suspend/restart
+
+> "add video generation mcp along with lora , cfg, ref images, first frame , last last frame.
+> and video edit.
+> and video upscale using seedvr2.
+> \"C:\\AI\\gufo\\run-minimax-h3-ref2va-int8.cmd\"
+>
+> when image_gen or video_gen, close/kill the llm server entire and after image gen or video gen is complete , restart the llm server from \"C:\\AI\\gufo-build-start.cmd\""
+
+Status: **done**.
+
+- **Shared GPU media lock & LLM suspend/restart** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [imageServer.js](server/services/builtin/imageServer.js)):
+  - `withGpuExclusive()` serialises all `qwen_image`, `minimax_video`, and
+    SeedVR2 workloads behind one exclusive queue, kills `gufo.exe` via
+    `taskkill /F /IM gufo.exe /T` (+ `RISRIGPT_LLM_KILL_WAIT_MS` settle pause)
+    before loading image/video weights, and restarts the LLM server via
+    `C:\AI\gufo-build-start.cmd` (`RISRIGPT_LLM_START_CMD`, detached) in
+    `finally`, waiting until `/ready` or `/v1/models` returns 200 before
+    returning. (`RISRIGPT_LLM_MANAGE=0` disables LLM kill/restart for tests.)
+  - Wired `qwen_image__generate_image`, `qwen_image__edit_image`, and
+    `upscaleImage()` through `withGpuExclusive()`, awaiting `killChild(child)`
+    before `restartLlmServer()`.
+- **MiniMax H3 Ref2VA + SeedVR2 video MCP server** ([videoServer.js](server/services/builtin/videoServer.js), [index.js](server/services/builtin/index.js), [policy.js](server/services/builtin/policy.js), [subagentService.js](server/services/subagentService.js)):
+  - Registered `minimax_video` in `BUILTIN_SERVERS` with 4 tools:
+    - `list_loras` (`readOnly`): recursively lists `*.safetensors` from
+      `C:\AI\gufo-video-ref2va-models-int8\loras`.
+    - `generate_video`: spawns `gufo.exe serve video` with Ref2VA defaults from
+      `run-minimax-h3-ref2va-int8.cmd` (`s3` default / `original` variant),
+      supporting `loras`, `cfg_scale`, `negative_prompt`, `reference_images`
+      (`reference_0..7`), `first_frame`, `last_frame`, `size`, `seconds`,
+      `steps`, `preset`, `seed`, and `decode_audio`. Submits via `node:http`
+      (multipart when files attached, JSON otherwise), polls `/v1/videos/{id}`,
+      and downloads `/v1/videos/{id}/content` to the chat folder.
+    - `edit_video`: edits/restyles/character-swaps an existing video via Ref2VA
+      `reference_video_0` plus optional `reference_images`, `first_frame`,
+      `last_frame`, `loras`, and `cfg_scale`.
+    - `upscale_video` & exported `upscaleVideo()`: one-shot SeedVR2 (`3b`/`7b`,
+      `2x`/`4x`, optional `target_height`/`steps`/`seed`) via `gufo.exe video`.
+  - `envWithFfmpeg()` ensures WinGet `ffmpeg.exe` is on `PATH` for MP4 muxing.
+- **Video streaming, detection, and UI** ([files.js](server/routes/files.js), [chatService.js](server/services/chatService.js), [app.js](public/app.js), [styles.css](public/styles.css), [index.html](public/index.html)):
+  - `GET /fs/raw` streams `.mp4`/`.webm`/`.mov` inline with `Accept-Ranges: bytes`
+    and `206 Partial Content` range support; `POST /fs/upscale` routes video
+    paths to `upscaleVideo()`.
+  - `findNewImages()` also picks up new `.mp4`/`.webm`/`.mov` files created
+    during a turn.
+  - Chat replies render `.file-chip-video` and the file explorer previews videos
+    with `<video controls>` plus `⬆ 3b` / `⬆ 7b` SeedVR2 upscale buttons.
+
+Verified:
+- `node --check` clean on all 9 modified/created JS files plus
+  `test/video-and-llm-lifecycle.mjs`.
+- New `test/video-and-llm-lifecycle.mjs`: **25 passed, 0 failed** (MCP
+  registration & `describeCall`, LoRA discovery & request validation,
+  `withGpuExclusive` `.cmd` restart + `/ready` polling including throw recovery,
+  and HTTP `200`/`206` Range streaming for `.mp4`).
+- Existing suites: `test/image-budget.mjs` (8/0), `test/builtin-tools.mjs`
+  (59/0), `test/auth.mjs` (38/0), `test/upstream-retry.mjs` (16/0),
+  `test/tool-cancel.mjs` (7/0), `test/context-compress.mjs` (34/0 assertions
+  before Node v24 libuv teardown assertion), `test/e2e.mjs` (all checks passed
+  against scratch port-3106 server).
+- Headless Chrome (`verify-video-ui.mjs`): **4 passed, 0 failed** —
+  `minimax_video` visible in Built-in MCP panel, `.mp4` previews in file
+  explorer with `<video controls>` and `⬆ 3b` / `⬆ 7b` buttons. Screenshot
+  verified.
+- **Server-side change → the port-3000 instance must be restarted.**
+
+### 2026-12-07 — UI/UX polish and multi-step agent grouping
+
+> "fix the UI/UX"
+
+Status: **done**.
+
+- **Collapsible multi-step agent tool rounds** ([app.js](public/app.js), [styles.css](public/styles.css)):
+  - Added `isIntermediateToolTurn()` and `appendMessagesGrouped()` inside
+    `renderMessages()`: consecutive runs of intermediate tool-calling assistant
+    rows (2+) are grouped into `<details class="agent-steps">` (collapsed by
+    default once a final assistant reply follows, open while streaming or at
+    the end of an unfinished run), showing `⚡ N steps · M tool calls · K files`.
+  - Intermediate step rows receive `.msg-step` (hiding stray `.msg-head` and
+    `.msg-avatar` and rendering a subtle left timeline rail inside
+    `.agent-steps-body`).
+  - `renderPillRail()` and `syncActivePill()` share `topLevelRailNodes()`,
+    filtering out `.msg-step` / `.agent-steps` rows so the right-edge minimap
+    shows top-level turns only (`opacity: .45` at rest, `1` on hover).
+- **Non-overlapping `#scroll-latest` button** ([index.html](public/index.html), [styles.css](public/styles.css)):
+  - Moved `#scroll-latest` (`↓`) inside `.messages-wrap` and anchored it to
+    `right: 26px; bottom: 14px` with `backdrop-filter: blur(8px)`, so it no
+    longer floats over centered message text.
+- **Single-line `.composer-hint` status bar** ([index.html](public/index.html), [app.js](public/app.js), [styles.css](public/styles.css)):
+  - Split `.composer-hint` into `.composer-hint-left` (`#composer-folder`,
+    `#hint-tools`) and `.composer-hint-right` (`#hint-tokens`,
+    `.ctx-compact-group`) on one line on desktop (wrapping below `720px`).
+  - Shortened `updateToolsHint()` visible label (`67 tools · ask` / `39 tools ·
+    3 off`) while keeping the full breakdown in `title`.
+- **Sidebar polish** ([app.js](public/app.js), [styles.css](public/styles.css)):
+  - Extracted `shortPath(p)` (reused by `renderComposerFolder()` and
+    `renderConversations()`) to show the last two path segments in `.conv-path`
+    with the full path in `title`.
+  - Updated `.conv-item` padding to `7px 10px` and toned down `.conv-pin`
+    (`11px`, `grayscale(.85)`, `.65` opacity when pinned, full color on hover).
+
+Verified:
+- `node --check public/app.js` clean.
+- Suites (`RISRIGPT_LLM_MANAGE=0` for server tests): `test/image-budget.mjs`
+  (8/0), `test/video-and-llm-lifecycle.mjs` (25/0), `test/builtin-tools.mjs`
+  (59/0), `test/auth.mjs` (38/0), `test/context-compress.mjs` (34/0 assertions),
+  `test/e2e.mjs` (all checks passed on scratch port 3107).
+- Headless Chrome (`verify-uiux.mjs`): **8 passed, 0 failed** — multi-step
+  drawer collapses/expands with zero stray `.msg-head`, `#pill-rail` shows 4
+  top-level pills, `.conv-path` shortened with full `title`, `.composer-hint`
+  single-line (`19px`), `#scroll-latest` bottom-right without overlap.
+  Screenshots verified for 1400px dark, 1400px light, and 390px mobile.
+- **Static-only UI/UX change → page reload** (remember a server restart is still
+  needed if not already restarted after the earlier server-side changes).
+
+### 2026-12-07 — Settings for LLM, image, and video model scripts
+
+> "allow in setting to change the location of ll, image and video model script"
+
+Status: **done**.
+
+- **Settings API & validation** ([settings.js](server/routes/settings.js)):
+  - Added `'llm_model_script'`, `'image_model_script'`, and
+    `'video_model_script'` to `EDITABLE_KEYS` with absolute-path validation
+    (blank clears back to default).
+  - Updated `POST /api/settings/restart-ai-server` to read
+    `getSetting('llm_model_script')` first before falling back to
+    `RISRIGPT_AI_RESTART_SCRIPT` / `C:\AI\gufo-build-start.cmd`.
+- **Dynamic script/model resolution** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [imageServer.js](server/services/builtin/imageServer.js), [videoServer.js](server/services/builtin/videoServer.js)):
+  - Added `resolveLlmStartCmd()` (called dynamically in `restartLlmServer()`)
+    and `parseScriptVars(scriptPath)` (parses `.cmd`/`.ps1` `set KEY=VAL`,
+    `-ModelLocation`, `-ModelDir`, `-JobsRoot`, `-ManifestPath`, `--model`, and
+    sibling `gufo.exe`).
+  - Added `resolveImageConfig()` in `imageServer.js` (accepts a launcher
+    script or direct model folder, wired into `startImageServer()`).
+  - Added `resolveVideoConfig()` in `videoServer.js` (accepts a launcher
+    script or direct model folder, resolving `gufoExe`, `modelDir`, `jobsRoot`,
+    `manifestS3`, `manifestOrig`, and sibling `loraDir`; wired into
+    `startVideoServer()` and `discoverVideoLoras()`).
+- **Settings UI** ([index.html](public/index.html), [app.js](public/app.js)):
+  - Added **Model script locations** (`#set-llm_model_script`,
+    `#set-image_model_script`, `#set-video_model_script`) under Settings →
+    Built-in Tools, wired in `loadSettings()` and `saveSettings()`.
+
+Verified:
+- `node --check` clean on `settings.js`, `gpuMedia.js`, `imageServer.js`,
+  `videoServer.js`, `public/app.js`, and `test/video-and-llm-lifecycle.mjs`.
+- Suites: `test/video-and-llm-lifecycle.mjs` (**31 passed, 0 failed** — includes
+  Settings API validation/persistence + `resolveLlmStartCmd`,
+  `resolveVideoConfig`, `resolveImageConfig`), `test/auth.mjs` (38/0),
+  `test/builtin-tools.mjs` (59/0), `test/image-budget.mjs` (8/0), and
+  `test/e2e.mjs` (all checks passed on scratch port 3108).
+- Headless Chrome (`verify-script-settings.mjs`): **5 passed, 0 failed** —
+  verified all three model script fields save, survive reload, and display in
+  Settings → Built-in Tools; screenshot verified.
+- **Server-side change → the port-3000 instance must be restarted.**
+
+### 2026-12-07 — Restructure and declutter Settings dialog
+
+> "resturcture the setiings dialog and declutter it."
+
+Status: **done**.
+
+- **Two-pane grouped Settings layout** ([index.html](public/index.html), [styles.css](public/styles.css), [app.js](public/app.js)):
+  - Rebuilt `#dlg-settings` (`860×660` desktop, fullscreen on mobile `<=680px`)
+    with `.settings-shell`: a left vertical tab rail (`.settings-tabs`) across
+    5 focused tabs (`AI Server`, `Model Scripts`, `Tools & Workspace`,
+    `MCP Servers`, `Accounts`) and a scrollable right `.modal-body` with
+    `.settings-card` groups and concise 1-line hints.
+  - Separated `Model Scripts` into `#scripts-section` (`#tab-btn-scripts`),
+    trimmed the Built-in Tools essay down to a concise card in
+    `#tools-section`, and wrapped the MCP server editor in a collapsible
+    `<details id="mcp-editor-drawer">` drawer (opened automatically when
+    clicking Edit via `editMcp()`).
+  - Preserved all `#set-*`, `#m-*`, `#btn-*` IDs, admin gates, and form
+    validation bindings.
+
+Verified:
+- `node --check public/app.js` clean.
+- Suites (`RISRIGPT_LLM_MANAGE=0`): `test/video-and-llm-lifecycle.mjs` (31/0),
+  `test/auth.mjs` (38/0), `test/builtin-tools.mjs` (59/0), `test/e2e.mjs` (all
+  checks passed on scratch port 3109).
+- Headless Chrome (`verify-settings-redesign.mjs`): **7 passed, 0 failed** —
+  all 5 tabs switch cleanly, Model Scripts persists across reload,
+  `#mcp-editor-drawer` starts collapsed and opens on click. Screenshots verified
+  for AI Server (dark 1400px), Model Scripts (light 1400px), MCP Servers (dark
+  1400px), and mobile (390px).
+- **Static-only UI change → page reload** (remember a server restart is still
+  needed if not already restarted after the earlier server-side changes).
+
+### 2026-12-07 — Center modal close button
+
+> "the close button is off center."
+
+Status: **done**.
+
+- **CSS specificity fix** ([styles.css](public/styles.css)): `.btn`
+  (`padding: 7px 14px`) came after `.icon-btn` (`padding: 0`) and pushed the
+  `✕` glyph off center inside `.modal-head .btn.btn-ghost.icon-btn`. Added
+  `.btn.icon-btn { padding: 0; display: grid; place-items: center; line-height:
+  1; }` and sized `.modal-head .btn-ghost` cleanly to `32×32` (`border-radius:
+  8px`, `padding: 0`, `display: grid; place-items: center; line-height: 1;`).
+- Verified via `verify-settings-redesign.mjs` (**7 passed, 0 failed**) and
+  screenshots (`settings-ai-dark.png`, `settings-mobile-390.png`).
+- **Static-only UI change → page reload** (remember a server restart is still
+  needed if not already restarted after the earlier server-side changes).
+
+### 2026-12-07 — Center + and Send/Stop composer buttons
+
+> "the + and send message button off center"
+
+Status: **done**.
+
+- **Centered SVG icons & exact composer line height** ([index.html](public/index.html), [styles.css](public/styles.css)):
+  - Replaced font-dependent `+`, `↑`, `■` text glyphs inside `#btn-plus`,
+    `#btn-send`, and `#btn-stop` with symmetric `16×16` inline SVGs (`display:
+    block`).
+  - Added `padding: 0;` to `.send-btn`, removed `#btn-send, #btn-stop {
+    transform: translateY(0.5px); }`, and set `#input` `line-height: 22px;
+    padding: 6px 4px;` so a single-line textarea is `34px` tall, matching the
+    `34×34` buttons inside `.composer`.
+- Verified via `verify-uiux.mjs` (**9 passed, 0 failed** — `#btn-plus` and
+  `#btn-send` buttons and SVGs centered within `0.5px`) and inspected
+  `uiux-dark-1400.png` and `uiux-mobile-390.png`.
+- **Static-only UI change → page reload** (remember a server restart is still
+  needed if not already restarted after the earlier server-side changes).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has
@@ -1338,3 +1667,24 @@ Verified:
   adding an image-size reader, compare the **full 8-byte** PNG signature —
   a 4-byte slice silently returns null and every upscale falls back to
   512×512.
+- `edit_image`'s input image is the newest user-row `image_url` of the turn's
+  conversation, resolved through lazily-imported `currentTurnContext` (keep it
+  lazy — a static import cycles into `builtin/index.js` while `imageTools` is
+  in TDZ). `conversationImageBuffer()` must keep degrading to a PolicyError
+  without turn context. Never add a text multipart field **named `image`**:
+  gufo decodes it as image bytes and 400s.
+- Upstream image budget ([openai.js](server/services/openai.js)):
+  `fitImageBudget()` keeps newest images within `RISRIGPT_MAX_REQUEST_IMAGES`
+  (4) and `RISRIGPT_MAX_REQUEST_IMAGE_BYTES` (8 MB) without mutating
+  `chatService`'s messages or DB rows; `requestOnce()` falls back to `maxImages:
+  1` then `0` on image-budget 400s. Client `visionDataUrl()` downscales vision
+  copies to <=2048 px while keeping full-resolution working-folder uploads for
+  `edit_image`.
+- `minimax_video` + `gpuMedia` ([gpuMedia.js](server/services/builtin/gpuMedia.js),
+  [videoServer.js](server/services/builtin/videoServer.js)): all GPU media tools
+  (`qwen_image`, `minimax_video`, SeedVR2 image/video upscale) must go through
+  `withGpuExclusive()`, drain child `stdout`, `await killChild(child)` before
+  returning so `gufo-build-start.cmd` never collides with an exiting child, and
+  use `node:http` (never undici `fetch`) for video POST/download. Keep
+  `RISRIGPT_LLM_MANAGE=0` (or `RISRIGPT_LLM_PROCESS_NAME`) in automated tests so
+  tests never kill a live `gufo.exe` LLM server.

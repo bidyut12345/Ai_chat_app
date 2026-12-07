@@ -42,7 +42,9 @@ const SERVER_ALIASES = {
   background: 'background',
   tasks: 'background',
   image: 'qwen_image',
-  qwen_image: 'qwen_image'
+  qwen_image: 'qwen_image',
+  video: 'minimax_video',
+  minimax_video: 'minimax_video'
 };
 
 /**

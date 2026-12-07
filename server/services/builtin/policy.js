@@ -229,6 +229,17 @@ export function toolNeedsApproval(tool) {
   return tool.annotations?.readOnlyHint !== true;
 }
 
+function formatLorasExtra(loras) {
+  if (!Array.isArray(loras) || !loras.length) return '';
+  const names = loras.map((l) => {
+    const p = typeof l === 'string' ? l : String(l?.name || l?.path || '');
+    const scale = typeof l === 'object' && l !== null && l.scale !== undefined ? ` @${l.scale}` : '';
+    const base = p.split(/[\\/]/).pop().replace(/\.(safetensors|ckpt|pt|bin|gguf)$/i, '');
+    return `${base}${scale}`;
+  });
+  return `${names.length} LoRA(s): ${names.join(', ')}`;
+}
+
 /** One-line param summary for the qwen_image approval prompt (size/guidance/strength/loras). */
 function imageCallExtra(a) {
   const parts = [];
@@ -236,15 +247,27 @@ function imageCallExtra(a) {
   if (size) parts.push(`size ${size}`);
   if (a.guidance !== undefined && a.guidance !== null) parts.push(`guidance ${a.guidance}`);
   if (a.strength !== undefined && a.strength !== null && Number(a.strength) !== 1) parts.push(`strength ${a.strength}`);
-  if (Array.isArray(a.loras) && a.loras.length) {
-    const names = a.loras.map((l) => {
-      const p = typeof l === 'string' ? l : String(l?.path ?? '');
-      const scale = typeof l === 'object' && l !== null && l.scale !== undefined ? ` @${l.scale}` : '';
-      const base = p.split(/[\\/]/).pop().replace(/\.(safetensors|ckpt|pt|bin|gguf)$/i, '');
-      return `${base}${scale}`;
-    });
-    parts.push(`${names.length} LoRA(s): ${names.join(', ')}`);
+  const loras = formatLorasExtra(a.loras);
+  if (loras) parts.push(loras);
+  return parts.join(' · ');
+}
+
+/** One-line param summary for minimax_video approval prompts. */
+function videoCallExtra(a) {
+  const parts = [];
+  const size = (a.size || '').toString().trim();
+  if (size) parts.push(`size ${size}`);
+  if (a.seconds !== undefined && a.seconds !== null) parts.push(`${a.seconds}s`);
+  const cfg = a.cfg_scale ?? a.cfg;
+  if (cfg !== undefined && cfg !== null) parts.push(`CFG ${cfg}`);
+  if (a.preset) parts.push(`preset ${a.preset}`);
+  if (a.first_frame) parts.push('first_frame');
+  if (a.last_frame) parts.push('last_frame');
+  if (Array.isArray(a.reference_images) && a.reference_images.length) {
+    parts.push(`${a.reference_images.length} ref image(s)`);
   }
+  const loras = formatLorasExtra(a.loras);
+  if (loras) parts.push(loras);
   return parts.join(' · ');
 }
 
@@ -326,12 +349,43 @@ export function describeCall(qualifiedName, args) {
     case 'qwen_image__edit_image': {
       const parts = [imageCallExtra(a)];
       if (Array.isArray(a.images)) parts.push(`${a.images.length} input image(s)`);
+      else parts.push('image attached to this chat');
       const extra = parts.filter(Boolean).join(' · ');
       return {
         kind: 'file',
         title: 'Edit an image (Qwen-Image-2.1)',
         detail: str(a.prompt).slice(0, 300),
         extra
+      };
+    }
+    case 'minimax_video__list_loras':
+      return { kind: 'file', title: 'List MiniMax H3 video LoRAs', detail: '' };
+    case 'minimax_video__generate_video':
+      return {
+        kind: 'file',
+        title: 'Generate a video (MiniMax H3 Ref2VA)',
+        detail: str(a.prompt).slice(0, 300),
+        extra: videoCallExtra(a)
+      };
+    case 'minimax_video__edit_video': {
+      const extra = [a.video ? `source ${a.video}` : '', videoCallExtra(a)].filter(Boolean).join(' · ');
+      return {
+        kind: 'file',
+        title: 'Edit a video (MiniMax H3 Ref2VA)',
+        detail: str(a.prompt).slice(0, 300),
+        extra
+      };
+    }
+    case 'minimax_video__upscale_video': {
+      const parts = [];
+      if (a.model) parts.push(`SeedVR2 ${a.model}`);
+      if (a.scale) parts.push(`${a.scale}x`);
+      if (a.target_height) parts.push(`${a.target_height}p`);
+      return {
+        kind: 'file',
+        title: 'Upscale a video (SeedVR2)',
+        detail: str(a.video),
+        extra: parts.join(' · ')
       };
     }
     default:

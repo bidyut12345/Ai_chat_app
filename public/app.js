@@ -185,6 +185,9 @@ async function loadSettings() {
   $('#key-hint').textContent = s.api_key_masked ? `Saved key: ${s.api_key_masked} (type to replace)` : 'No key saved';
   $('#set-builtin_shell_timeout').value = s.builtin_shell_timeout ?? '';
   $('#set-aitemp_root').value = s.aitemp_root ?? '';
+  $('#set-llm_model_script').value = s.llm_model_script ?? '';
+  $('#set-image_model_script').value = s.image_model_script ?? '';
+  $('#set-video_model_script').value = s.video_model_script ?? '';
   const reg = $('#set-allow_registration');
   if (reg) reg.checked = String(s.allow_registration || '0') === '1';
   if (s.models) fillModelOptions(s.models);
@@ -290,7 +293,7 @@ function renderConvList() {
       el('div', { class: 'conv-title' },
         el('span', { class: 'conv-title-text', title }, title),
         running ? el('span', { class: 'conv-spinner', title: 'Generating…', 'aria-label': 'Generating…' }) : null),
-      c.workdir ? el('div', { class: 'conv-path', title: c.workdir }, `📂 ${c.workdir}`) : null,
+      c.workdir ? el('div', { class: 'conv-path', title: c.workdir }, `📂 ${shortPath(c.workdir)}`) : null,
       el('button', {
         class: `conv-pin${c.pinned ? ' on' : ''}`,
         title: c.pinned ? 'Unpin conversation' : 'Pin to top',
@@ -470,6 +473,12 @@ function updateChatSub() {
   renderComposerFolder();
 }
 
+function shortPath(p) {
+  if (!p) return '';
+  const segs = String(p).split(/[\\/]+/).filter(Boolean);
+  return segs.slice(-2).join('/') || p;
+}
+
 /** Small badge under the message box showing this chat's working folder.
  *  Shows the last two path segments (full path on hover); admins can click it
  *  to open the folder picker. Ordinary users cannot browse the server's disk. */
@@ -484,10 +493,7 @@ function renderComposerFolder() {
     el2.onclick = null;
     return;
   }
-  const segs = workdir.split(/[\\/]+/).filter(Boolean);
-  // Show the last two segments (e.g. "aitemp/6") so the pill is recognisable;
-  // the full path stays in the tooltip.
-  const label = segs.slice(-2).join('/') || workdir;
+  const label = shortPath(workdir);
   el2.classList.remove('hidden');
   el2.title = workdir;
   el2.textContent = `📂 ${label}`;
@@ -791,11 +797,9 @@ function renderMessages(preserveScroll = false) {
       )
     );
     box.append(banner);
-    for (let i = startIndex; i < msgs.length; i++) {
-      box.append(renderMessage(msgs[i]));
-    }
+    appendMessagesGrouped(box, msgs, startIndex);
   } else {
-    for (const m of msgs) box.append(renderMessage(m));
+    appendMessagesGrouped(box, msgs, 0);
   }
   if (preserveScroll) {
     const newScrollHeight = box.scrollHeight;
@@ -806,18 +810,85 @@ function renderMessages(preserveScroll = false) {
   renderPillRail();
 }
 
+function isIntermediateToolTurn(m) {
+  return !!m && m.role === 'assistant' && !m.error && parseToolCalls(m.tool_calls).length > 0;
+}
+
+/**
+ * Append messages from `startIndex`, grouping consecutive intermediate
+ * tool-calling assistant turns (2+) into a collapsible `.agent-steps` drawer
+ * so long agent runs don't flood the transcript.
+ */
+function appendMessagesGrouped(box, msgs, startIndex) {
+  let i = startIndex;
+  while (i < msgs.length) {
+    if (!isIntermediateToolTurn(msgs[i])) {
+      box.append(renderMessage(msgs[i]));
+      i++;
+      continue;
+    }
+    const items = [];
+    let j = i;
+    while (j < msgs.length) {
+      if (isIntermediateToolTurn(msgs[j])) {
+        items.push({ msg: msgs[j], isStep: true });
+        j++;
+        while (j < msgs.length && msgs[j].role === 'tool') {
+          items.push({ msg: msgs[j], isStep: false });
+          j++;
+        }
+      } else {
+        break;
+      }
+    }
+    const steps = items.filter((x) => x.isStep);
+    if (steps.length >= 2) {
+      const toolCount = steps.reduce((acc, x) => acc + parseToolCalls(x.msg.tool_calls).length, 0);
+      const fileCount = steps.reduce((acc, x) => acc + parseFiles(x.msg.files).length, 0);
+      const hasLaterReply = msgs.slice(j).some((x) => x.role === 'assistant');
+      const details = el('details', { class: 'agent-steps' });
+      if (state.streaming || !hasLaterReply) details.open = true;
+      const summaryLabel =
+        `⚡ ${steps.length} steps · ${toolCount} tool call${toolCount === 1 ? '' : 's'}` +
+        (fileCount ? ` · ${fileCount} file${fileCount === 1 ? '' : 's'}` : '');
+      details.append(el('summary', { class: 'agent-steps-summary' }, summaryLabel));
+      const body = el('div', { class: 'agent-steps-body' });
+      for (const item of items) {
+        const node = renderMessage(item.msg);
+        if (item.isStep) node.classList.add('msg-step');
+        body.append(node);
+      }
+      details.append(body);
+      box.append(details);
+    } else {
+      for (const item of items) {
+        const node = renderMessage(item.msg);
+        if (item.isStep) node.classList.add('msg-step');
+        box.append(node);
+      }
+    }
+    i = j;
+  }
+}
+
+function topLevelRailNodes(box) {
+  return [...box.querySelectorAll('.msg[data-id]')].filter(
+    (n) => (n.classList.contains('user') || n.classList.contains('assistant')) &&
+      !n.classList.contains('msg-step') &&
+      !n.closest('.agent-steps')
+  );
+}
+
 /* ───────────────────────── Pill scroll rail ─────────────────────────
- * A vertical minimap beside the transcript: one pill per *rendered* message,
+ * A vertical minimap beside the transcript: one pill per top-level message,
  * laid out proportionally to its position. Clicking a pill scrolls to that
- * message; the active pill tracks what's currently near the top. Pills mirror
- * only the messages on screen (earlier ones may be behind the load-earlier
- * cutoff), so every pill always has a target to scroll to. */
+ * message; the active pill tracks what's currently near the top. */
 function renderPillRail() {
   const rail = $('#pill-rail');
   if (!rail) return;
   rail.innerHTML = '';
   const box = $('#messages');
-  const nodes = [...box.querySelectorAll('.msg[data-id]')].filter((n) => n.classList.contains('user') || n.classList.contains('assistant'));
+  const nodes = topLevelRailNodes(box);
   if (nodes.length < 2) {
     rail.classList.add('hidden');
     return;
@@ -849,7 +920,7 @@ function syncActivePill() {
   const rail = $('#pill-rail');
   if (!rail || rail.classList.contains('hidden')) return;
   const box = $('#messages');
-  const nodes = [...box.querySelectorAll('.msg[data-id]')].filter((n) => n.classList.contains('user') || n.classList.contains('assistant'));
+  const nodes = topLevelRailNodes(box);
   if (!nodes.length) return;
   const top = box.scrollTop + 4;
   let bestIdx = 0;
@@ -1270,7 +1341,28 @@ function tokenBreakdown(m) {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
 const isImageFile = (f) => !!f && !f.dir && IMAGE_EXT_RE.test(f.name || '');
+const isVideoFile = (f) => !!f && !f.dir && VIDEO_EXT_RE.test(f.name || '');
+
+/** A produced video file: inline player with download + SeedVR2 upscale buttons. */
+function videoChip(f) {
+  return el('figure', { class: 'file-chip file-chip-video', title: f.path },
+    el('video', {
+      class: 'file-video',
+      src: fileUrl(f.path, false),
+      controls: true,
+      preload: 'metadata'
+    }),
+    el('figcaption', {},
+      el('span', { class: 'file-chip-name' }, f.name),
+      el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
+      el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save'),
+      upscaleBtn(f, '3b'),
+      upscaleBtn(f, '7b')
+    )
+  );
+}
 
 /** A produced image file: thumbnail that opens in the fullscreen lightbox. */
 function imageChip(f) {
@@ -1314,9 +1406,10 @@ function upscaleBtn(f, model) {
           method: 'POST',
           body: { path: f.path, model }
         });
-        const figure = btn.closest('.file-chip-image, .img-tile, .file-preview');
+        const figure = btn.closest('.file-chip-image, .file-chip-video, .img-tile, .file-preview');
         applyUpscaled(figure, r);
-        toast(`Upscaled to ${fmtSize(r.size)} (${r.width}×${r.height}) with SeedVR2 ${model}.`);
+        const dimInfo = r.width && r.height ? `${r.width}×${r.height}` : `${r.scale || 2}x`;
+        toast(`Upscaled to ${fmtSize(r.size)} (${dimInfo}) with SeedVR2 ${model}.`);
       } catch (err) {
         toast(err.message || String(err), true);
       } finally {
@@ -1328,11 +1421,13 @@ function upscaleBtn(f, model) {
   return btn;
 }
 
-/** Point a rendered image figure at its upscaled result. */
+/** Point a rendered image or video figure at its upscaled result. */
 function applyUpscaled(figure, r) {
   if (!figure) return;
   const img = figure.querySelector('img');
   if (img) { img.src = fileUrl(r.path, false); img.alt = r.name; }
+  const vid = figure.querySelector('video');
+  if (vid) { vid.src = fileUrl(r.path, false); vid.load(); }
   const nameEl = figure.querySelector('.file-chip-name, .img-tile-name, .file-preview-head strong');
   if (nameEl) nameEl.textContent = r.name;
   const sizeEl = figure.querySelector('.file-chip-size');
@@ -1433,11 +1528,14 @@ function imageGallery(images) {
 function fileChips(files) {
   const box = el('div', { class: 'file-chips' });
   const images = files.filter(isImageFile);
-  const others = files.filter((f) => !isImageFile(f));
+  const videos = files.filter(isVideoFile);
+  const others = files.filter((f) => !isImageFile(f) && !isVideoFile(f));
 
   // Several pictures read better as one grid than as a stack of chips.
   if (images.length > 1) box.append(imageGallery(images));
   else if (images.length === 1) box.append(imageChip(images[0]));
+
+  for (const f of videos) box.append(videoChip(f));
 
   for (const f of others) {
     box.append(el('span', { class: 'file-chip', title: f.path },
@@ -2429,6 +2527,7 @@ async function browseFiles(p) {
 }
 
 const PREVIEW_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
+const PREVIEW_VIDEO = /\.(mp4|webm|mov)$/i;
 const PREVIEW_MD = /\.(md|markdown)$/i;
 const PREVIEW_HTML = /\.(html?|xhtml)$/i;
 
@@ -2459,6 +2558,19 @@ async function previewFile(e) {
       el('div', { class: 'file-preview' }, head(),
         el('div', { class: 'file-preview-image' },
           el('img', { src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' })),
+        el('div', { class: 'file-preview-upscale' },
+          upscaleBtn(e, '3b'),
+          upscaleBtn(e, '7b'))
+      )
+    );
+    return;
+  }
+
+  if (PREVIEW_VIDEO.test(e.path)) {
+    list.append(
+      el('div', { class: 'file-preview' }, head(),
+        el('div', { class: 'file-preview-video' },
+          el('video', { src: fileUrl(e.path, false), controls: true, preload: 'metadata' })),
         el('div', { class: 'file-preview-upscale' },
           upscaleBtn(e, '3b'),
           upscaleBtn(e, '7b'))
@@ -2835,12 +2947,11 @@ async function sendMessage(regenerate = false) {
   if (!state.currentId) await newConversation();
   const input = $('#input');
   let content = input.value.trim();
-  const image = pendingImage();
-  // Images go to the model as a vision image only. Non-image files are saved
-  // into the working folder and referenced by path. Uploading the image too
-  // (and telling the model its path) made it run Python/file tools to "read"
-  // a picture it can already see — so keep images out of the file path here.
-  const files = state.attachments.filter((a) => a.data && a.kind !== 'image');
+  const image = await pendingImage();
+  // Every attachment (images included) is saved into the working folder so the
+  // model gets its path — e.g. qwen_image's edit_image edits an attached photo —
+  // and the first image also goes to the model as a vision input.
+  const files = state.attachments;
   if (!regenerate && !content && !image && !files.length) return;
 
   if (!regenerate) {
@@ -2854,8 +2965,13 @@ async function sendMessage(regenerate = false) {
         toast(e.message, true);
         return;
       }
-      const where = saved.map((f) => f.path).join('\n');
-      content = [content, `I attached ${saved.length} file(s), saved here:\n${where}`].filter(Boolean).join('\n\n');
+      if (saved.length) {
+        const lines = saved.map((f) => `${f.path}${f.attachmentKind === 'image' ? ' (image — passable to edit_image)' : ''}`);
+        content = [content, `I attached ${saved.length} file(s), saved here:\n${lines.join('\n')}`].filter(Boolean).join('\n\n');
+      } else if (!content && !image) {
+        toast('Could not save the attachments', true);
+        return;
+      }
     }
   }
 
@@ -3548,9 +3664,9 @@ function setPlusMenu(open) {
 }
 
 /* ── Attachments ──
- * Images go to the model as an image (vision). Anything else is saved into this
- * chat's working folder, and the model is told the path so its file tools can
- * open it. */
+ * Every attachment (images included) is saved into this chat's working folder
+ * on send and the model is told the path, so its file tools and qwen_image's
+ * edit_image can open it; the first image also goes to the model as vision input. */
 function renderAttachments() {
   const box = $('#attachments');
   box.innerHTML = '';
@@ -3625,35 +3741,119 @@ function readAsBase64(file) {
   });
 }
 
+/** Downscale large attached images for the vision payload while keeping the
+ *  working-folder upload full-resolution for edit_image. */
+async function visionDataUrl(att) {
+  if (!att?.data) return null;
+  const orig = `data:${att.mime || 'image/png'};base64,${att.data}`;
+  if (!orig || orig === 'data:;base64,') return null;
+  let img;
+  try {
+    img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('decode failed'));
+      el.src = orig;
+    });
+  } catch {
+    return orig;
+  }
+  const w = img.naturalWidth || img.width || 0;
+  const h = img.naturalHeight || img.height || 0;
+  if (!w || !h) return orig;
+  const maxDim = Math.max(w, h);
+  if (maxDim <= 2048 && att.data.length <= 2_500_000) return orig;
+  const scale = maxDim > 2048 ? 2048 / maxDim : 1;
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return orig;
+    ctx.drawImage(img, 0, 0, tw, th);
+    let hasAlpha = false;
+    if (/^image\/(png|webp|gif)$/i.test(att.mime || '')) {
+      const px = ctx.getImageData(0, 0, tw, th).data;
+      for (let i = 3; i < px.length; i += 4) {
+        if (px[i] < 255) { hasAlpha = true; break; }
+      }
+    }
+    const out = hasAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.9);
+    return out && out !== 'data:,' ? out : orig;
+  } catch {
+    return orig;
+  }
+}
+
 /** The image that goes to a vision-capable model (the first image attached). */
-function pendingImage() {
+async function pendingImage() {
   const img = state.attachments.find((a) => a.kind === 'image' && (a.url || a.data));
   if (!img) return null;
-  const value = img.url || `data:${img.mime};base64,${img.data}`;
+  const value = img.url || (await visionDataUrl(img));
   // Never send an empty image — that was the phantom "blank image" bug.
   return value && value !== 'data:;base64,' ? value : null;
 }
 
-/** Save the non-image attachments into the chat's working folder. Images are
- *  sent to the model as vision input instead, so they are not written to disk
- *  here (writing them made the model run code to read the file). */
+/** Save every attachment into the chat's working folder (`{path, name, size,
+ *  mime}` entries). URL images are downloaded in the browser and uploaded like
+ *  any other attachment; a failed download is skipped, not fatal. */
 async function uploadAttachments() {
-  const files = state.attachments.filter((a) => a.data && a.kind !== 'image');
   const saved = [];
-  for (const a of files) {
+  const failed = [];
+  for (const a of state.attachments) {
     a.uploading = true;
     renderAttachments();
     try {
-      saved.push(await api(`/conversations/${state.currentId}/fs/upload`, {
+      let b64 = a.data || '';
+      if (!b64 && a.url) {
+        b64 = await fetchImageAsBase64(a.url);
+        if (!b64) {
+          failed.push(`${a.name} (download blocked (CORS?))`);
+          continue;
+        }
+      }
+      if (!b64) {
+        failed.push(a.name);
+        continue;
+      }
+      const entry = await api(`/conversations/${state.currentId}/fs/upload`, {
         method: 'POST',
-        body: { path: a.name, content_base64: a.data }
-      }));
+        body: { path: a.name, content_base64: b64 }
+      });
+      entry.attachmentKind = a.kind; // not in the server entry; used to label images
+      saved.push(entry);
+    } catch (e) {
+      console.warn('attachment upload failed', a.name, e);
+      failed.push(a.name);
     } finally {
       a.uploading = false;
     }
   }
   renderAttachments();
+  if (failed.length) {
+    toast(`Could not save: ${failed.join(', ')}`, true);
+  }
   return saved;
+}
+
+/** Fetch an image URL in the browser and return its base64 body (no MIME
+ *  prefix), or '' when it cannot be read (CORS, offline, ...). */
+async function fetchImageAsBase64(url) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return '';
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  } catch {
+    return '';
+  }
 }
 
 function attachImageUrl() {
@@ -3667,7 +3867,16 @@ function commitImageUrl() {
   $('#image-url-row').classList.add('hidden');
   $('#image-url-input').value = '';
   if (!url) return;
-  state.attachments.push({ name: url.slice(0, 40), size: 0, mime: 'image/url', kind: 'image', url });
+  // Derive a saveable file name from the URL's last path segment when possible.
+  let name = '';
+  try {
+    name = decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop() || '');
+  } catch { /* not a parseable URL — fall through to a timestamped name */ }
+  if (!name) {
+    const ext = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.exec(url)?.[0] || '.png';
+    name = `image-url-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}${ext}`;
+  }
+  state.attachments.push({ name, size: 0, mime: 'image/url', kind: 'image', url });
   renderAttachments();
   setPlusMenu(false);
 }
@@ -3679,15 +3888,24 @@ function updateToolsHint() {
   const connected = state.mcp.filter((s) => s.enabled && s.status === 'connected');
   const visible = connected.filter((s) => !isOff(s));
   const n = visible.reduce((a, s) => a + s.tools.length, 0);
-  const bits = [
+  const offNames = connected.filter(isOff).map((s) => s.name);
+  const fullBits = [
     n
       ? `${n} tool${n === 1 ? '' : 's'} from ${visible.length} MCP server${visible.length === 1 ? '' : 's'}`
       : 'no MCP tools connected'
   ];
-  const offNames = connected.filter(isOff).map((s) => s.name);
-  if (offNames.length) bits.push(`${offNames.join(' + ')} off for this chat`);
-  else if (c) bits.push(c.approval_mode === 'auto' ? 'auto-approve' : 'ask before changes');
-  $('#hint-tools').textContent = bits.join(' · ');
+  if (offNames.length) fullBits.push(`${offNames.join(' + ')} off for this chat`);
+  else if (c) fullBits.push(c.approval_mode === 'auto' ? 'auto-approve' : 'ask before changes');
+
+  const shortBits = [n ? `${n} tool${n === 1 ? '' : 's'}` : 'no tools'];
+  if (offNames.length) shortBits.push(`${offNames.length} off`);
+  else if (c) shortBits.push(c.approval_mode === 'auto' ? 'auto' : 'ask');
+
+  const elHint = $('#hint-tools');
+  if (elHint) {
+    elHint.textContent = shortBits.join(' · ');
+    elHint.title = fullBits.join(' · ');
+  }
 }
 
 /* ───────────────────────── Health ───────────────────────── */
@@ -3942,6 +4160,9 @@ async function saveSettings(e) {
     context_keep: $('#set-context_keep').value.trim(),
     builtin_shell_timeout: $('#set-builtin_shell_timeout').value.trim() || '120',
     aitemp_root: $('#set-aitemp_root').value.trim(),
+    llm_model_script: $('#set-llm_model_script').value.trim(),
+    image_model_script: $('#set-image_model_script').value.trim(),
+    video_model_script: $('#set-video_model_script').value.trim(),
     allow_registration: $('#set-allow_registration')?.checked ? '1' : '0'
   };
   const key = $('#set-api_key').value.trim();
@@ -4259,11 +4480,16 @@ function editMcp(s) {
   $('#m-headers').value = s.headers && Object.keys(s.headers).length ? JSON.stringify(s.headers, null, 2) : '';
   $('#m-enabled').checked = !!s.enabled;
   $('#btn-delete-mcp').classList.remove('hidden');
+  const drawer = $('#mcp-editor-drawer');
+  if (drawer) {
+    drawer.open = true;
+    drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
 }
 
 function resetMcpForm() {
   editingMcpId = null;
-  $('#mcp-editor-title').textContent = 'Add MCP server';
+  $('#mcp-editor-title').textContent = '＋ Add MCP server';
   for (const id of ['#m-name', '#m-command', '#m-url', '#m-args', '#m-env', '#m-headers']) $(id).value = '';
   $('#m-transport').value = 'stdio';
   $('#m-enabled').checked = true;

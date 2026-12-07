@@ -17,6 +17,7 @@ import os from 'node:os';
 import { db } from '../db.js';
 import { runWithPolicy, resolvePath, fileRoot, PolicyError } from '../services/builtin/policy.js';
 import { upscaleImage } from '../services/builtin/imageServer.js';
+import { upscaleVideo } from '../services/builtin/videoServer.js';
 import { diffLines, changeStats, isNoopChange, revertChange } from '../services/fileChanges.js';
 import { collectEntries, buildZipBuffer } from '../services/builtin/zip.js';
 
@@ -42,6 +43,12 @@ const IMAGE_MIME = {
   '.avif': 'image/avif',
   '.ico': 'image/x-icon'
 };
+const VIDEO_MIME = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime'
+};
+const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
 function entryOf(dir, name) {
   const full = path.join(dir, name);
   try {
@@ -214,7 +221,38 @@ conversationFsRouter.get('/raw', async (req, res) => {
     // Images are sent with their real MIME type and an `inline` disposition so
     // the UI can show them in an <img> (preview + fullscreen) instead of only
     // offering a download. Anything else keeps the attachment behaviour.
-    const imageMime = IMAGE_MIME[path.extname(abs).toLowerCase()];
+    const ext = path.extname(abs).toLowerCase();
+    const imageMime = IMAGE_MIME[ext];
+    const videoMime = VIDEO_MIME[ext];
+    if (videoMime && req.query.download !== '1') {
+      const total = st.size;
+      const range = req.headers.range;
+      res.setHeader('Content-Type', videoMime);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(String(range).trim());
+        if (!m || (!m[1] && !m[2])) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return undefined;
+        }
+        let start = m[1] ? parseInt(m[1], 10) : Math.max(0, total - parseInt(m[2], 10));
+        let end = m[2] && m[1] ? parseInt(m[2], 10) : total - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return undefined;
+        }
+        end = Math.min(end, total - 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(abs, { start, end }).pipe(res);
+        return undefined;
+      }
+      res.setHeader('Content-Length', String(total));
+      fs.createReadStream(abs).pipe(res);
+      return undefined;
+    }
     if (imageMime && req.query.download !== '1') {
       res.setHeader('Content-Type', imageMime);
       res.setHeader('Content-Length', String(st.size));
@@ -226,7 +264,7 @@ conversationFsRouter.get('/raw', async (req, res) => {
       await fsp.readFile(abs).then((buf) => res.end(buf));
       return undefined;
     }
-    res.setHeader('Content-Type', imageMime || 'application/octet-stream');
+    res.setHeader('Content-Type', imageMime || videoMime || 'application/octet-stream');
     res.setHeader('Content-Length', String(st.size));
     res.setHeader(
       'Content-Disposition',
@@ -346,6 +384,23 @@ conversationFsRouter.post('/upscale', async (req, res) => {
   if (!conv) return undefined;
   try {
     const srcAbs = convPath(conv, req.body?.path, { mustExist: true });
+    if (VIDEO_EXT_RE.test(srcAbs)) {
+      const result = await upscaleVideo({
+        srcAbs,
+        model: req.body?.model,
+        scale: req.body?.scale,
+        targetHeight: req.body?.target_height,
+        steps: req.body?.steps,
+        seed: req.body?.seed
+      });
+      return res.json({
+        path: result.abs,
+        name: path.basename(result.abs),
+        size: result.bytes,
+        scale: result.scale,
+        variant: result.variant
+      });
+    }
     const result = await upscaleImage({
       srcAbs,
       model: req.body?.model,

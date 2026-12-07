@@ -184,8 +184,12 @@ function extractToolImage(name, args, resultText) {
   }
   if (imgPath && fs.existsSync(imgPath)) {
     try {
+      const size = fs.statSync(imgPath).size;
+      if (size > 4 * 1024 * 1024) {
+        return { path: imgPath, dataUrl: null };
+      }
       const buf = fs.readFileSync(imgPath);
-      if (buf.length > 0 && buf.length <= 15 * 1024 * 1024) {
+      if (buf.length > 0) {
         return {
           path: imgPath,
           dataUrl: `data:image/png;base64,${buf.toString('base64')}`
@@ -196,8 +200,9 @@ function extractToolImage(name, args, resultText) {
   return null;
 }
 
-// Image extensions the browser can preview inline.
+// Image and video extensions the browser can preview inline.
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
 // Folders that are never worth scanning for produced images.
 const SCAN_SKIP = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next', '.cache']);
 const SCAN_MAX_FILES = 4000;
@@ -223,7 +228,7 @@ function findNewImages(root, sinceMs, knownPaths) {
         walk(path.join(dir, ent.name), depth + 1);
         continue;
       }
-      if (!ent.isFile() || !IMAGE_EXT_RE.test(ent.name)) continue;
+      if (!ent.isFile() || (!IMAGE_EXT_RE.test(ent.name) && !VIDEO_EXT_RE.test(ent.name))) continue;
       visited += 1;
       const abs = path.join(dir, ent.name);
       if (knownPaths.has(abs)) continue;

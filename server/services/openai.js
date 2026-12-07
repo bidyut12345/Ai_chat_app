@@ -48,6 +48,51 @@ function intOrUndef(v) {
   const n = parseInt(v, 10);
   return v === '' || v == null || Number.isNaN(n) ? undefined : n;
 }
+function intEnv(name, fallback) {
+  const n = parseInt(process.env[name] ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const MAX_REQ_IMAGE_BYTES = intEnv('RISRIGPT_MAX_REQUEST_IMAGE_BYTES', 8 * 1024 * 1024);
+const MAX_REQ_IMAGES = intEnv('RISRIGPT_MAX_REQUEST_IMAGES', 4);
+
+/**
+ * Keep at most `maxImages` and `maxBytes` of image_url parts (newest first)
+ * without mutating the input array or message objects.
+ */
+export function fitImageBudget(messages, { maxBytes = MAX_REQ_IMAGE_BYTES, maxImages = MAX_REQ_IMAGES } = {}) {
+  if (!Array.isArray(messages)) return { messages, dropped: 0 };
+  let keptCount = 0;
+  let keptBytes = 0;
+  let dropped = 0;
+  const out = messages.slice();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || !Array.isArray(m.content)) continue;
+    let changed = false;
+    const parts = m.content.slice();
+    for (let j = parts.length - 1; j >= 0; j--) {
+      const p = parts[j];
+      if (p?.type !== 'image_url') continue;
+      const size = String(p.image_url?.url || '').length;
+      if (keptCount < maxImages && keptBytes + size <= maxBytes) {
+        keptCount++;
+        keptBytes += size;
+      } else {
+        parts[j] = { type: 'text', text: '[earlier image omitted to fit the upstream image budget]' };
+        dropped++;
+        changed = true;
+      }
+    }
+    if (changed) {
+      const content = parts.every((p) => p?.type === 'text')
+        ? parts.map((p) => p.text || '').join('\n')
+        : parts;
+      out[i] = { ...m, content };
+    }
+  }
+  return { messages: out, dropped };
+}
 
 function headers(apiKey) {
   const h = { 'Content-Type': 'application/json', 'Connection': 'keep-alive' };
@@ -204,6 +249,26 @@ async function requestOnce(cfg, payload, stream, signal) {
     const t2 = await res.text().catch(() => '');
     throw upstreamError(res.status, parseUpstreamMsg(t2), res.statusText);
   }
+  // Some servers enforce a tighter image byte/count budget than our defaults.
+  // Retry with only the newest image, then with 0 images if still rejected.
+  const isImageBudget400 = (status, m) =>
+    status === 400 && /image/i.test(m) && /(budget|exceed|too (large|big|many)|limit|size)/i.test(m);
+  const hasImagePart = (msgs) =>
+    Array.isArray(msgs) && msgs.some((m) => Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'));
+  if (isImageBudget400(res.status, msg) && hasImagePart(payload.messages)) {
+    for (const maxImages of [1, 0]) {
+      const fitted = fitImageBudget(payload.messages, { maxBytes: Infinity, maxImages });
+      if (!fitted.dropped) continue;
+      payload.messages = fitted.messages;
+      res = await doFetch();
+      if (res.ok) return finish(res);
+      const t2 = await res.text().catch(() => '');
+      msg = parseUpstreamMsg(t2);
+      if (!isImageBudget400(res.status, msg) || !hasImagePart(payload.messages)) {
+        throw upstreamError(res.status, msg, res.statusText);
+      }
+    }
+  }
   throw upstreamError(res.status, msg, res.statusText);
 }
 
@@ -218,6 +283,13 @@ async function requestOnce(cfg, payload, stream, signal) {
  */
 export async function chatCompletion(cfg, body, { stream = false, signal, onRetry } = {}) {
   const payload = { ...body, model: body.model || cfg.model, stream: !!stream };
+  if (Array.isArray(payload.messages)) {
+    const fitted = fitImageBudget(payload.messages, { maxBytes: MAX_REQ_IMAGE_BYTES, maxImages: MAX_REQ_IMAGES });
+    payload.messages = fitted.messages;
+    if (fitted.dropped > 0) {
+      console.warn(`[openai] dropped ${fitted.dropped} image(s) to fit upstream image budget`);
+    }
+  }
   // Streaming responses only include token counters in a final usage chunk if
   // the client asks for it. Without this, prompt/completion tokens stay 0.
   if (stream && payload.stream_options == null) {

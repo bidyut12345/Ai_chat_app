@@ -14,6 +14,7 @@ import { browserTools } from './browserServer.js';
 import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
 import { imageTools, stopImageServer } from './imageServer.js';
+import { videoTools } from './videoServer.js';
 import { backgroundTasks } from '../backgroundTasks.js';
 import { stopBrowsers } from './cdp.js';
 
@@ -65,6 +66,12 @@ export const BUILTIN_SERVERS = {
     version: '1.0.0',
     description: 'Generate and edit images with Qwen-Image-2.1. Starts the gufo image server one-shot (load model, generate, close) and saves the PNG into the chat folder.',
     tools: imageTools
+  },
+  minimax_video: {
+    label: 'Built-in MiniMax H3 video generation',
+    version: '1.0.0',
+    description: 'Generate and edit MP4 videos (with LoRAs, CFG, reference images, first/last frames) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
+    tools: videoTools
   }
 };
 

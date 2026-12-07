@@ -18,6 +18,9 @@ const EDITABLE_KEYS = [
   'max_tool_rounds',
   'builtin_shell_timeout',
   'aitemp_root',
+  'llm_model_script',
+  'image_model_script',
+  'video_model_script',
   'reasoning_effort',
   'context_window',
   'context_compress_at',
@@ -83,6 +86,13 @@ router.put('/', requireAdmin, (req, res) => {
       const raw = String(value || '').trim();
       if (raw && !path.isAbsolute(raw)) {
         return res.status(400).json({ error: 'aitemp_root must be an absolute path (e.g. C:\\aitemp)' });
+      }
+      value = raw;
+    }
+    if (key === 'llm_model_script' || key === 'image_model_script' || key === 'video_model_script') {
+      const raw = String(value || '').trim();
+      if (raw && !path.isAbsolute(raw)) {
+        return res.status(400).json({ error: `${key} must be an absolute path` });
       }
       value = raw;
     }
@@ -190,7 +200,9 @@ const DEFAULT_RESTART_SCRIPT = 'C:\\AI\\gufo-build-start.cmd';
 
 // POST /api/settings/restart-ai-server -> starts C:\AI\gufo-build-start.cmd (admin)
 router.post('/restart-ai-server', requireAdmin, (req, res) => {
-  const scriptPath = process.env.RISRIGPT_AI_RESTART_SCRIPT || DEFAULT_RESTART_SCRIPT;
+  const scriptPath = (getSetting('llm_model_script') || '').trim() ||
+    process.env.RISRIGPT_AI_RESTART_SCRIPT ||
+    DEFAULT_RESTART_SCRIPT;
   if (!fs.existsSync(scriptPath)) {
     return res.status(404).json({ error: `Restart script not found at ${scriptPath}` });
   }

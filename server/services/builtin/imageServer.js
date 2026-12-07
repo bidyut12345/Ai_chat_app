@@ -18,10 +18,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import net from 'node:net';
 import http from 'node:http';
+import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { resolvePath, fileRoot, PolicyError } from './policy.js';
+import { db, getSetting } from '../../db.js';
+import { withGpuExclusive, setActiveGpuChild, stopGpuChild, killChild, freePort, stamp, parseScriptVars } from './gpuMedia.js';
+// NOTE: currentTurnContext comes from chatService.js, which re-enters this
+// module through mcpManager → builtin/index.js. A static import would make
+// index.js evaluate its BUILTIN_SERVERS literal while imageTools is still in
+// TDZ, so it is imported lazily (await import) inside the async fallback.
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -50,31 +56,48 @@ const RATIOS = {
   '9:16': '1536x2752'
 };
 
-/** Stable timestamp for default image names. */
-function stamp() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-
-function freePort(start = 8090) {
-  return new Promise((resolve, reject) => {
-    const listener = net.createServer();
-    listener.once('error', () => resolve(freePort(start + 1)));
-    listener.listen(start, '127.0.0.1', () => {
-      const { port } = listener.address();
-      listener.close(() => resolve(port));
-    });
-    // Safety valve: if listen never calls back, reject.
-    setTimeout(() => reject(new Error('no free port found')), 5000).unref?.();
-  });
-}
-
-/** The child of the currently running image call, for shutdown cleanup. */
-let activeChild = null;
-
 /** Default output size when neither `size` nor `ratio` is given (both tools). */
 export const DEFAULT_SIZE = '512x512';
+
+/** Resolve gufo.exe and Qwen-Image-2.1 model directory from Settings -> env -> default. */
+export function resolveImageConfig() {
+  let gufoExe = GUFO_EXE;
+  let modelDir = MODEL_DIR;
+  const scriptOrDir = (getSetting('image_model_script') || '').trim() ||
+    (process.env.RISRIGPT_IMAGE_SCRIPT || '').trim();
+  if (!scriptOrDir || !fs.existsSync(scriptOrDir)) return { gufoExe, modelDir };
+
+  let st;
+  try { st = fs.statSync(scriptOrDir); } catch { return { gufoExe, modelDir }; }
+  if (st.isDirectory()) {
+    if (fs.existsSync(path.join(scriptOrDir, 'model_index.json'))) {
+      modelDir = scriptOrDir;
+    } else if (fs.existsSync(path.join(scriptOrDir, 'qwen-image-2.1', 'model_index.json'))) {
+      modelDir = path.join(scriptOrDir, 'qwen-image-2.1');
+    } else {
+      modelDir = scriptOrDir;
+    }
+    return { gufoExe, modelDir };
+  }
+
+  const vars = parseScriptVars(scriptOrDir);
+  if (vars) {
+    if (vars.gufoExe) gufoExe = vars.gufoExe;
+    const candidate = vars.modelLocation || vars.modelDir || vars.cliModel ||
+      vars.envVars.MODEL_LOCATION || vars.envVars.MODEL_DIR;
+    if (candidate) {
+      if (fs.existsSync(path.join(candidate, 'model_index.json'))) {
+        modelDir = candidate;
+      } else if (fs.existsSync(path.join(candidate, 'qwen-image-2.1', 'model_index.json')) ||
+        fs.existsSync(path.join(candidate, 'qwen-image-2.1'))) {
+        modelDir = path.join(candidate, 'qwen-image-2.1');
+      } else {
+        modelDir = candidate;
+      }
+    }
+  }
+  return { gufoExe, modelDir };
+}
 
 /**
  * Start gufo serve image and wait until /ready answers. Returns { child, port }.
@@ -83,24 +106,25 @@ export const DEFAULT_SIZE = '512x512';
  * The child is killed by the caller once the image call is done.
  */
 async function startImageServer(loraArgs = [], timeoutMs = 300000) {
-  if (!fs.existsSync(GUFO_EXE)) {
-    throw new PolicyError(`gufo image server not found at "${GUFO_EXE}" (set RISRIGPT_IMAGE_EXE).`);
+  const { gufoExe, modelDir } = resolveImageConfig();
+  if (!fs.existsSync(gufoExe)) {
+    throw new PolicyError(`gufo image server not found at "${gufoExe}" (set RISRIGPT_IMAGE_EXE or Image model script in Settings).`);
   }
-  if (!fs.existsSync(path.join(MODEL_DIR, 'model_index.json'))) {
-    throw new PolicyError(`Qwen-Image-2.1 model not found at "${MODEL_DIR}" (set RISRIGPT_IMAGE_MODEL_DIR).`);
+  if (!fs.existsSync(path.join(modelDir, 'model_index.json'))) {
+    throw new PolicyError(`Qwen-Image-2.1 model not found at "${modelDir}" (set RISRIGPT_IMAGE_MODEL_DIR or Image model script in Settings).`);
   }
   const port = await freePort();
   const args = [
     'serve', 'image',
     '--host', '127.0.0.1',
     '--port', String(port),
-    '--model', MODEL_DIR,
+    '--model', modelDir,
     '--served-model-name', 'qwen-image-2.1',
     '--no-webui'
   ];
   for (const entry of loraArgs) args.push('--lora', entry);
-  const child = spawn(GUFO_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  activeChild = child;
+  const child = spawn(gufoExe, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  setActiveGpuChild(child);
   let stderrTail = '';
   child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-4000); });
   // Drain stdout too: gufo logs progress, and an unread pipe would fill and
@@ -118,22 +142,8 @@ async function startImageServer(loraArgs = [], timeoutMs = 300000) {
     } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 1500));
   }
-  killChild(child)
+  await killChild(child);
   throw new Error(`gufo image server did not become ready within ${Math.round(timeoutMs / 1000)}s. ${stderrTail.slice(-800)}`);
-}
-
-/** Serialize calls: two generations at once would load the model twice. */
-let busy = null;
-async function withImageServer(fn) {
-  const prev = busy;
-  let release;
-  busy = new Promise((r) => { release = r; });
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
 }
 
 /** POST via node:http (no undici headers timeout — generation can take minutes). */
@@ -214,20 +224,6 @@ function saveImages(baseName, dataItems) {
     saved.push({ rel, abs, bytes: fs.statSync(abs).size });
   });
   return saved;
-}
-
-/**
- * Kill the one-shot image server. gufo.exe ignores SIGTERM on Windows, so use
- * taskkill /T /F to take the whole tree with it (same as cdp.js does).
- */
-function killChild(child) {
-  try {
-    if (IS_WINDOWS && child.pid) {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } else {
-      child.kill();
-    }
-  } catch {}
 }
 
 /** Parse an optional numeric parameter with inclusive bounds. */
@@ -346,6 +342,106 @@ function commonArgs(args) {
   return { body: out, loraArgs: loras.map((l) => `${l.name}=${l.path}`) };
 }
 
+/* ── Attached-image fallback for edit_image ──
+ * Images attached in the chat never travel as tool arguments — they arrive as
+ * the user message's `image_url` (a data: URL or an http(s) link). When the
+ * model calls edit_image with no `images`, the latest attached image of this
+ * conversation is used instead. */
+
+const MAX_IMAGE_FETCH_BYTES = 50 * 1024 * 1024;
+
+/** GET via node:http (same reasoning as postHttp: no undici timeout issues). */
+function fetchUrlBuffer(url, hops = 0) {
+  if (hops > 5) return Promise.reject(new Error(`Too many redirects fetching ${url}`));
+  const mod = /^https:/i.test(url) ? https : http;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const req = mod.get(url, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume();
+        let nextUrl;
+        try {
+          nextUrl = new URL(res.headers.location, url).href;
+        } catch {
+          return fail(new Error(`Invalid redirect URL fetching ${url}`));
+        }
+        settled = true;
+        return resolve(fetchUrlBuffer(nextUrl, hops + 1));
+      }
+      if (code < 200 || code >= 300) {
+        res.resume();
+        return fail(new Error(`HTTP ${code} fetching ${url}`));
+      }
+      let total = 0;
+      const chunks = [];
+      res.on('data', (d) => {
+        if (settled) return;
+        total += d.length;
+        if (total > MAX_IMAGE_FETCH_BYTES) {
+          const err = new Error(`Response exceeded ${MAX_IMAGE_FETCH_BYTES} bytes fetching ${url}`);
+          fail(err);
+          req.destroy(err);
+          return;
+        }
+        chunks.push(d);
+      });
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      });
+      res.on('error', fail);
+    });
+    req.on('error', fail);
+    req.setTimeout(15000, () => {
+      const err = new Error(`timed out fetching ${url}`);
+      fail(err);
+      req.destroy(err);
+    });
+  });
+}
+
+/** Buffer for one image URL value: data:, http(s):, or a chat-folder path. */
+async function imageBufferFrom(value) {
+  const v = str(value).trim();
+  if (!v) return null;
+  if (v.startsWith('data:')) {
+    const comma = v.indexOf(',');
+    if (comma < 0) return null;
+    const meta = v.slice(0, comma);
+    const buf = Buffer.from(v.slice(comma + 1), meta.includes(';base64') ? 'base64' : 'utf8');
+    return buf.length ? buf : null;
+  }
+  if (/^https?:\/\//i.test(v)) {
+    const buf = await fetchUrlBuffer(v);
+    return buf && buf.length ? buf : null;
+  }
+  const abs = resolvePath(v, { mustExist: true });
+  return fs.existsSync(abs) ? fs.readFileSync(abs) : null;
+}
+
+/** The latest user-attached image of the active conversation, as a buffer. */
+async function conversationImageBuffer() {
+  const { currentTurnContext } = await import('../chatService.js');
+  const convId = currentTurnContext()?.conversation?.id;
+  if (!convId) return null;
+  const row = db
+    .prepare("SELECT image_url FROM messages WHERE conversation_id = ? AND role = 'user' AND image_url IS NOT NULL AND image_url != '' ORDER BY id DESC LIMIT 1")
+    .get(Number(convId));
+  if (!row?.image_url) return null;
+  try {
+    return await imageBufferFrom(row.image_url);
+  } catch {
+    return null;
+  }
+}
+
 const PROMPT_RULES =
   'Prompt rules (Qwen-Image-2.1): fluent natural sentences, never tag lists; ' +
   'front-load the subject (subject -> environment -> style -> composition -> lighting); ' +
@@ -387,7 +483,7 @@ export const imageTools = [
       const { body, loraArgs } = commonArgs(args);
       const baseName = str(args.path).trim() || `generated-image-${stamp()}.png`;
       const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
-      return withImageServer(async () => {
+      return withGpuExclusive(async () => {
         const { child, port } = await startImageServer(loraArgs);
         try {
           const out = await postJson(port, '/v1/images/generations', { ...body, response_format: 'b64_json' });
@@ -396,7 +492,7 @@ export const imageTools = [
           return `Generated ${saved.length} image(s) with Qwen-Image-2.1:\n` + lines.join('\n') +
             `\nThe image server was stopped after the call. The PNG is visible to you and saved in the chat folder.`;
         } finally {
-          killChild(child)
+          await killChild(child);
         }
       });
     }
@@ -413,7 +509,7 @@ export const imageTools = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'Short imperative edit instruction plus a preserve clause. With 2+ images use <image1>/<image2> tags.' },
-        images: { type: 'array', items: { type: 'string' }, description: 'Paths of the input images (1-10), relative to the chat folder or absolute. First image is the canvas when strength < 1.' },
+        images: { type: 'array', items: { type: 'string' }, description: 'Paths of the input images (1-10), relative to the chat folder or absolute. First image is the canvas when strength < 1. Omit to use the latest image attached to this chat.' },
         strength: { type: 'number', description: 'Edit strength 0.01-1. Below 1 the first image is the start image (img2img); 1 = full reference edit. Default 1.' },
         ratio: { type: 'string', enum: ['1:1', '4:3', '3:2', '16:9', '3:4', '2:3', '9:16'], description: 'Aspect ratio for the output (native 2K). Only sent when a ratio or size is given; otherwise the output is 512x512.' },
         size: { type: 'string', description: 'Explicit pixel size WIDTHxHEIGHT (overrides ratio). Default when omitted: 512x512.' },
@@ -429,20 +525,33 @@ export const imageTools = [
         background: { type: 'string', enum: ['auto', 'opaque', 'transparent'], description: 'Transparent output: "transparent".' },
         path: { type: 'string', description: 'Where to save the PNG, relative to the chat folder. Default: edited-image-<timestamp>.png.' }
       },
-      required: ['prompt', 'images']
+      required: ['prompt']
     },
     async handler(args) {
       const { body, loraArgs } = commonArgs(args);
       const rawImages = Array.isArray(args.images) ? args.images : (args.images ? [args.images] : []);
-      if (!rawImages.length) throw new PolicyError('At least one input image is required.');
       if (rawImages.length > 10) throw new PolicyError('At most 10 reference images are supported.');
-      const images = rawImages.map((p) => {
-        const abs = resolvePath(str(p).trim(), { mustExist: true });
-        return fs.readFileSync(abs);
-      });
+      let images;
+      if (rawImages.length) {
+        images = rawImages.map((p) => {
+          const abs = resolvePath(str(p).trim(), { mustExist: true });
+          return fs.readFileSync(abs);
+        });
+      } else {
+        // No paths given: use the latest image the user attached to this chat
+        // (a data: URL or an http(s) link on the newest user message).
+        const attached = await conversationImageBuffer();
+        if (!attached) {
+          throw new PolicyError('At least one input image is required: pass images, or attach one to this chat first.');
+        }
+        images = [attached];
+      }
+      // NOTE: do not put a label into the multipart fields — a value part
+      // named "image" is decoded by gufo before the real file part (the
+      // 400 "image must be PNG, JPEG or WebP"). Approval/result text only.
       const baseName = str(args.path).trim() || `edited-image-${stamp()}.png`;
       const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
-      return withImageServer(async () => {
+      return withGpuExclusive(async () => {
         const { child, port } = await startImageServer(loraArgs);
         try {
           const out = await postMultipart(port, '/v1/images/edits', body, images.map((buf, i) => [`image${i > 0 ? `[]` : ''}`, buf]));
@@ -451,7 +560,7 @@ export const imageTools = [
           return `Edited image(s) with Qwen-Image-2.1:\n` + lines.join('\n') +
             `\nThe image server was stopped after the call.`;
         } finally {
-          killChild(child)
+          await killChild(child);
         }
       });
     }
@@ -460,7 +569,7 @@ export const imageTools = [
 
 /** Kill a lingering image server on shutdown. */
 export function stopImageServer() {
-  if (activeChild) killChild(activeChild);
+  stopGpuChild();
 }
 
 /* ───────────────────────── SeedVR2 upscaler ───────────────────────── */
@@ -525,7 +634,7 @@ export async function upscaleImage({ srcAbs, model = '3b', outDir, outRel, seed 
   const out = outRel ? { dir: outDir || path.dirname(srcAbs), rel: outRel } : upscaledName(srcAbs);
   const outAbs = path.join(out.dir, out.rel);
 
-  return withImageServer(async () => {
+  return withGpuExclusive(async () => {
     // gufo needs the weights folder: a seedvr2_* DiT checkpoint plus a *vae* file.
     const diT = fs.readdirSync(UPSCALER_DIR).find((f) => /^seedvr2_.*\.safetensors$/i.test(f));
     const vae = fs.readdirSync(UPSCALER_DIR).find((f) => /vae.*\.safetensors$/i.test(f));
@@ -546,7 +655,7 @@ export async function upscaleImage({ srcAbs, model = '3b', outDir, outRel, seed 
     args.push(variant);
     fs.mkdirSync(out.dir, { recursive: true });
     const child = spawn(GUFO_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    activeChild = child;
+    setActiveGpuChild(child);
     let stderrTail = '';
     child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-4000); });
     child.stdout.on('data', () => {}); // drain, or the pipe fills and stalls gufo

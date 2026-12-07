@@ -95,11 +95,10 @@
           </div>
         </div>
         <div id="pill-rail" class="pill-rail hidden" aria-hidden="true"></div>
+        <button type="button" id="scroll-latest" class="scroll-latest hidden" title="Scroll to latest">↓</button>
       </div>
 
       <div id="approvals" class="approvals"></div>
-
-      <button type="button" id="scroll-latest" class="scroll-latest hidden" title="Scroll to latest">↓</button>
 
       <div id="composer-wrap" class="composer-wrap">
         <!-- Files picked but not sent yet -->
@@ -207,24 +206,28 @@
         </div>
 
         <form id="composer" class="composer">
-          <button type="button" id="btn-plus" class="icon-btn plus" title="Add files and chat options" aria-haspopup="true" aria-expanded="false">+</button>
+          <button type="button" id="btn-plus" class="icon-btn plus" title="Add files and chat options" aria-haspopup="true" aria-expanded="false" aria-label="Add files and chat options"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
           <textarea id="input" rows="1" placeholder="Message…" autocomplete="off"></textarea>
-          <button type="submit" id="btn-send" class="send-btn" title="Send">↑</button>
-          <button type="button" id="btn-stop" class="send-btn stop hidden" title="Stop generating">■</button>
+          <button type="submit" id="btn-send" class="send-btn" title="Send" aria-label="Send"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3.5M4.25 7.25L8 3.5l3.75 3.75" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <button type="button" id="btn-stop" class="send-btn stop hidden" title="Stop generating" aria-label="Stop generating"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.2" fill="currentColor"/></svg></button>
         </form>
         <div class="composer-hint">
-          <span id="composer-folder" class="composer-folder hidden" title=""></span>
-          <span id="hint-tools"></span>
-          <span class="ctx-compact-group" title="Compact older context into a summary now. Choose how much recent context to keep.">
-            <select id="compact-level" class="ctx-compact-level" aria-label="Compact level">
-              <option value="auto" selected>Auto</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-            <button type="button" id="btn-compact" class="ctx-compact-btn">⤓ Compact</button>
-          </span>
-          <span id="hint-tokens"></span>
+          <div class="composer-hint-left">
+            <span id="composer-folder" class="composer-folder hidden" title=""></span>
+            <span id="hint-tools"></span>
+          </div>
+          <div class="composer-hint-right">
+            <span id="hint-tokens"></span>
+            <span class="ctx-compact-group" title="Compact older context into a summary now. Choose how much recent context to keep.">
+              <select id="compact-level" class="ctx-compact-level" aria-label="Compact level">
+                <option value="auto" selected>Auto</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+              <button type="button" id="btn-compact" class="ctx-compact-btn">⤓ Compact</button>
+            </span>
+          </div>
         </div>
       </div>
     </main>
@@ -238,195 +241,214 @@
         <button type="button" class="btn btn-ghost icon-btn" data-close value="close" title="Close">✕</button>
       </header>
 
-      <nav class="settings-tabs" role="tablist" aria-label="Settings categories">
-        <button type="button" class="settings-tab-btn on" role="tab" id="tab-btn-ai" aria-selected="true" aria-controls="ai-section" data-tab="ai-section">
-          <span class="tab-icon">🤖</span>
-          <span class="tab-title">AI Server</span>
-        </button>
-        <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-tools" aria-selected="false" aria-controls="tools-section" data-tab="tools-section">
-          <span class="tab-icon">🛠️</span>
-          <span class="tab-title">Built-in Tools</span>
-        </button>
-        <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-mcp" aria-selected="false" aria-controls="mcp-section" data-tab="mcp-section">
-          <span class="tab-icon">🔌</span>
-          <span class="tab-title">MCP Servers</span>
-        </button>
-        <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-accounts" aria-selected="false" aria-controls="accounts-section" data-tab="accounts-section">
-          <span class="tab-icon">👥</span>
-          <span class="tab-title">Accounts</span>
-        </button>
-      </nav>
+      <div class="settings-shell">
+        <nav class="settings-tabs" role="tablist" aria-label="Settings categories">
+          <button type="button" class="settings-tab-btn on" role="tab" id="tab-btn-ai" aria-selected="true" aria-controls="ai-section" data-tab="ai-section">
+            <span class="tab-icon">🤖</span>
+            <span class="tab-title">AI Server</span>
+          </button>
+          <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-scripts" aria-selected="false" aria-controls="scripts-section" data-tab="scripts-section">
+            <span class="tab-icon">🎬</span>
+            <span class="tab-title">Model Scripts</span>
+          </button>
+          <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-tools" aria-selected="false" aria-controls="tools-section" data-tab="tools-section">
+            <span class="tab-icon">🛠️</span>
+            <span class="tab-title">Tools &amp; Workspace</span>
+          </button>
+          <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-mcp" aria-selected="false" aria-controls="mcp-section" data-tab="mcp-section">
+            <span class="tab-icon">🔌</span>
+            <span class="tab-title">MCP Servers</span>
+          </button>
+          <button type="button" class="settings-tab-btn" role="tab" id="tab-btn-accounts" aria-selected="false" aria-controls="accounts-section" data-tab="accounts-section">
+            <span class="tab-icon">👥</span>
+            <span class="tab-title">Accounts</span>
+          </button>
+        </nav>
 
-      <div class="modal-body">
-        <p id="settings-admin-hint" class="admin-hint hidden">
-          🔒 These settings are managed by an administrator. You can still use the chat and its tools.
-        </p>
+        <div class="modal-body">
+          <p id="settings-admin-hint" class="admin-hint hidden">
+            🔒 These settings are managed by an administrator.
+          </p>
 
-        <section id="ai-section" class="settings-tab-panel on" role="tabpanel" aria-labelledby="tab-btn-ai">
-          <h3>AI server (OpenAI compatible)</h3>
-          <label class="field">
-            <span>Base URL</span>
-            <input id="set-api_base_url" type="text" placeholder="http://localhost:1234/v1" spellcheck="false" />
-            <small>Any server exposing <code>/chat/completions</code>. The <code>/v1</code> suffix is added automatically if missing.</small>
-          </label>
-          <label class="field">
-            <span>API key</span>
-            <input id="set-api_key" type="password" placeholder="Leave blank for local servers" spellcheck="false" autocomplete="off" />
-            <small id="key-hint"></small>
-          </label>
-          <label class="field">
-            <span>Default model</span>
-            <div class="row">
-              <input id="set-model" type="text" placeholder="model id, e.g. llama-3.1-8b-instruct" spellcheck="false" list="model-list" />
-              <button type="button" id="btn-fetch-models" class="btn">Fetch models</button>
+          <section id="ai-section" class="settings-tab-panel on" role="tabpanel" aria-labelledby="tab-btn-ai">
+            <div class="settings-card">
+              <div class="settings-card-title">Connection</div>
+              <div class="row row-2">
+                <label class="field">
+                  <span>Base URL</span>
+                  <input id="set-api_base_url" type="text" placeholder="http://localhost:1234/v1" spellcheck="false" />
+                  <small>OpenAI-compatible endpoint (<code>/v1</code> added if omitted).</small>
+                </label>
+                <label class="field">
+                  <span>API key</span>
+                  <input id="set-api_key" type="password" placeholder="Optional for local servers" spellcheck="false" autocomplete="off" />
+                  <small id="key-hint"></small>
+                </label>
+              </div>
+              <label class="field">
+                <span>Default model</span>
+                <div class="row">
+                  <input id="set-model" type="text" placeholder="e.g. llama-3.1-8b-instruct" spellcheck="false" list="model-list" />
+                  <button type="button" id="btn-fetch-models" class="btn">Fetch models</button>
+                  <button type="button" id="btn-test" class="btn">Test</button>
+                </div>
+                <datalist id="model-list"></datalist>
+                <small id="models-hint"></small>
+              </label>
+              <pre id="test-result" class="test-result hidden"></pre>
             </div>
-            <datalist id="model-list"></datalist>
-            <small id="models-hint"></small>
-          </label>
-          <div class="row row-3">
-            <label class="field">
-              <span>Temperature</span>
-              <input id="set-temperature" type="number" step="0.1" min="0" max="2" placeholder="0.7" />
-            </label>
-            <label class="field">
-              <span>Max tokens</span>
-              <input id="set-max_tokens" type="number" min="1" placeholder="server default" />
-            </label>
-            <label class="field">
-              <span>Max tool rounds</span>
-              <input id="set-max_tool_rounds" type="number" min="1" placeholder="unlimited" />
-              <small>Blank means unlimited — the model may call tools until it answers.</small>
-            </label>
-          </div>
-          <div class="row row-2">
-            <label class="field">
-              <span>Thinking effort</span>
-              <select id="set-reasoning_effort">
-                <option value="auto">auto (server default)</option>
-                <option value="minimal">minimal</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-                <option value="max">max</option>
-              </select>
-              <small>For reasoning-capable models (OpenAI <code>reasoning_effort</code>). Per‑chat override in the <strong>+</strong> menu.</small>
-            </label>
-            <label class="field">
-              <span>Context window (tokens)</span>
-              <input id="set-context_window" type="number" min="512" placeholder="e.g. 8192" />
-              <small>Your model's token window. The meter shows usage against it, and context auto-compacts when it reaches <strong>95%</strong>. Leave blank to hide the percentage (then trimming uses the recent-context budget instead).</small>
-            </label>
-            <label class="field">
-              <span>Recent context window (tokens)</span>
-              <input id="set-context_keep" type="number" min="512" placeholder="e.g. 8000" />
-              <small>Only the most recent turns up to this many tokens are sent verbatim each turn. Everything older is rolled into a rolling summary. Blank/0 disables trimming (sends full history).</small>
-            </label>
-            <label class="field">
-              <span>Hard cap (tokens, optional)</span>
-              <input id="set-context_compress_at" type="number" min="512" placeholder="e.g. 24000" />
-              <small>Optional. If set smaller than the window above, compress earlier. Usually leave blank — the window already trims every turn.</small>
-            </label>
-          </div>
-          <div class="row">
-            <button type="button" id="btn-test" class="btn">Test connection</button>
-          </div>
-          <pre id="test-result" class="test-result hidden"></pre>
-        </section>
 
-        <section id="tools-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-tools">
-          <h3>Built-in tools</h3>
-          <p class="muted">
-            The app ships six MCP servers of its own: <code>files</code>, <code>shell</code>,
-            <code>windows</code>, <code>chrome</code>, <code>edge</code> and <code>qwen_image</code>.
-            <code>windows</code> drives the desktop (windows, typing, clicking, screenshots);
-            <code>chrome</code> / <code>edge</code> drive a browser in its own profile, so your normal
-            browsing profile is never touched; <code>qwen_image</code> generates and edits images with
-            Qwen-Image-2.1 (it starts the gufo image server one-shot per call, then closes it).
-            Every image in a chat or the file explorer also has <strong>⬆ upscale buttons</strong>
-            that run the SeedVR2 upscaler (3B or 7B checkpoint) one-shot and save the 2x result
-            beside the original.
-            Every chat has its own <strong>working folder</strong>,
-            <strong>approval mode</strong> and <strong>file / shell access</strong> — open the
-            <strong>+</strong> menu next to the message box to switch each server on or off for that chat.
-            A new chat starts in your home folder with <em>Ask me first</em>, access restricted to that
-            folder, and all tool sets on. Switch a server off for <em>all</em> chats in
-            <em>MCP servers</em> below.
-          </p>
-          <label class="field">
-            <span>Shell command timeout (seconds)</span>
-            <input id="set-builtin_shell_timeout" type="number" min="1" max="3600" placeholder="120" />
-            <small>How long a foreground command may run before it is killed.</small>
-          </label>
-          <label class="field">
-            <span>Default working folder parent</span>
-            <input id="set-aitemp_root" type="text" placeholder="C:\Users\you\aitemp" />
-            <small>
-              Each new chat gets its own folder <code>{parent}\{chat id}</code> as its working folder.
-              Leave empty to use <code>{home}\aitemp</code>. Existing chats keep their current folder.
-            </small>
-          </label>
-          <div class="row">
-            <button type="button" class="btn" id="btn-clear-grants">Forget remembered approvals</button>
-          </div>
-          <pre id="policy-result" class="test-result hidden"></pre>
-        </section>
+            <div class="settings-card">
+              <div class="settings-card-title">Generation</div>
+              <div class="row row-2">
+                <label class="field">
+                  <span>Temperature</span>
+                  <input id="set-temperature" type="number" step="0.1" min="0" max="2" placeholder="0.7" />
+                </label>
+                <label class="field">
+                  <span>Max tokens</span>
+                  <input id="set-max_tokens" type="number" min="1" placeholder="server default" />
+                </label>
+                <label class="field">
+                  <span>Max tool rounds</span>
+                  <input id="set-max_tool_rounds" type="number" min="1" placeholder="unlimited" />
+                </label>
+                <label class="field">
+                  <span>Thinking effort</span>
+                  <select id="set-reasoning_effort">
+                    <option value="auto">auto (server default)</option>
+                    <option value="minimal">minimal</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+              </div>
+            </div>
 
-        <section id="mcp-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-mcp">
-          <h3>MCP servers</h3>
-          <p class="muted">
-            Add as many <a href="https://modelcontextprotocol.io" target="_blank" rel="noreferrer">Model Context Protocol</a>
-            servers as you like. Each one is connected at the same time and its tools are namespaced as
-            <code>server__tool</code>, then offered to the model when <em>MCP tools</em> is on.
-          </p>
-          <div id="mcp-list" class="mcp-list"></div>
+            <div class="settings-card">
+              <div class="settings-card-title">Context &amp; Compaction</div>
+              <div class="row row-3">
+                <label class="field">
+                  <span>Context window</span>
+                  <input id="set-context_window" type="number" min="512" placeholder="e.g. 8192" />
+                </label>
+                <label class="field">
+                  <span>Recent window</span>
+                  <input id="set-context_keep" type="number" min="512" placeholder="e.g. 8000" />
+                </label>
+                <label class="field">
+                  <span>Hard cap</span>
+                  <input id="set-context_compress_at" type="number" min="512" placeholder="optional" />
+                </label>
+              </div>
+              <small class="muted">Older turns auto-compress at 95% of Context window; Recent window stays verbatim.</small>
+            </div>
+          </section>
 
-          <div class="prompt-editor">
-            <h3 id="mcp-editor-title">Add MCP server</h3>
-            <div class="row row-2">
-              <label class="field"><span>Name</span><input id="m-name" type="text" placeholder="filesystem" /></label>
-              <label class="field"><span>Transport</span>
-                <select id="m-transport">
-                  <option value="stdio">stdio (local command)</option>
-                  <option value="http">HTTP (streamable)</option>
-                  <option value="sse">SSE (legacy)</option>
-                </select>
+          <section id="scripts-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-scripts">
+            <div class="settings-card">
+              <div class="settings-card-title">Local model scripts</div>
+              <p class="settings-intro">Override default launcher scripts or model folders (leave blank for defaults).</p>
+              <label class="field">
+                <span>LLM server start script</span>
+                <input id="set-llm_model_script" type="text" placeholder="C:\AI\gufo-build-start.cmd" spellcheck="false" />
+                <small>Used by Restart server and restarted automatically after image/video generation.</small>
+              </label>
+              <label class="field">
+                <span>Image model script / folder</span>
+                <input id="set-image_model_script" type="text" placeholder="C:\AI\gufo\run-qwen-image-int8.cmd" spellcheck="false" />
+                <small>Qwen-Image launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
+              </label>
+              <label class="field">
+                <span>Video model script / folder</span>
+                <input id="set-video_model_script" type="text" placeholder="C:\AI\gufo\run-minimax-h3-ref2va-int8.cmd" spellcheck="false" />
+                <small>MiniMax H3 Ref2VA launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
               </label>
             </div>
-            <div class="row row-2">
-              <label class="field"><span>Command</span><input id="m-command" type="text" placeholder="npx" spellcheck="false" /></label>
-              <label class="field"><span>URL</span><input id="m-url" type="text" placeholder="http://localhost:3001/mcp" spellcheck="false" /></label>
-            </div>
-            <label class="field"><span>Arguments (JSON array)</span><input id="m-args" type="text" placeholder='["-y","@modelcontextprotocol/server-filesystem","C:\\tmp"]' spellcheck="false" /></label>
-            <div class="row row-2">
-              <label class="field"><span>Environment (JSON object)</span><textarea id="m-env" rows="3" placeholder='{"API_KEY":"…"}' spellcheck="false"></textarea></label>
-              <label class="field"><span>Headers (JSON object)</span><textarea id="m-headers" rows="3" placeholder='{"Authorization":"******"}' spellcheck="false"></textarea></label>
-            </div>
-            <label class="field checkbox-field"><input id="m-enabled" type="checkbox" checked /> <span>Enabled (connect on save and at startup)</span></label>
-            <div class="row">
-              <button type="button" class="btn btn-primary" id="btn-save-mcp">Save &amp; connect</button>
-              <button type="button" class="btn" id="btn-reset-mcp">New / clear</button>
-              <button type="button" class="btn btn-danger hidden" id="btn-delete-mcp">Delete</button>
-            </div>
-            <small class="muted">
-              Saving here only affects this one server — it does not save the rest of your settings.
-              Add several servers one after another; each gets its own entry above.
-            </small>
-            <pre id="mcp-result" class="test-result hidden"></pre>
-          </div>
-        </section>
+          </section>
 
-        <section id="accounts-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-accounts">
-          <h3>Accounts</h3>
-          <label class="field checkbox-field">
-            <input id="set-allow_registration" type="checkbox" />
-            <span>Allow new sign-ups</span>
-          </label>
-          <small class="muted">
-            When off, only an administrator can create accounts (user menu → Manage users).
-            The first account is always allowed.
-          </small>
-        </section>
+          <section id="tools-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-tools">
+            <div class="settings-card">
+              <div class="settings-card-title">Execution &amp; Workspace</div>
+              <p class="settings-intro">Per-chat MCP toggles, working folder, and approval mode live in the <strong>+</strong> menu.</p>
+              <div class="row row-2">
+                <label class="field">
+                  <span>Shell timeout (sec)</span>
+                  <input id="set-builtin_shell_timeout" type="number" min="1" max="3600" placeholder="120" />
+                </label>
+                <label class="field">
+                  <span>Default workspace parent</span>
+                  <input id="set-aitemp_root" type="text" placeholder="C:\Users\you\aitemp" spellcheck="false" />
+                </label>
+              </div>
+              <small class="muted">New chats create <code>{parent}\{id}</code>; blank uses <code>{home}\aitemp</code>.</small>
+            </div>
+
+            <div class="settings-card">
+              <div class="settings-card-title">Approvals</div>
+              <div class="row settings-inline-action">
+                <span class="muted">Clear tool permissions saved via "Always allow".</span>
+                <button type="button" class="btn" id="btn-clear-grants">Forget remembered approvals</button>
+              </div>
+              <pre id="policy-result" class="test-result hidden"></pre>
+            </div>
+          </section>
+
+          <section id="mcp-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-mcp">
+            <div class="settings-card">
+              <div class="settings-card-title">Configured servers</div>
+              <p class="settings-intro">Built-in and external MCP servers; tools are namespaced as <code>server__tool</code>.</p>
+              <div id="mcp-list" class="mcp-list"></div>
+            </div>
+
+            <details id="mcp-editor-drawer" class="settings-card mcp-editor-drawer">
+              <summary id="mcp-editor-title">＋ Add MCP server</summary>
+              <div class="prompt-editor">
+                <div class="row row-2">
+                  <label class="field"><span>Name</span><input id="m-name" type="text" placeholder="filesystem" /></label>
+                  <label class="field"><span>Transport</span>
+                    <select id="m-transport">
+                      <option value="stdio">stdio (local command)</option>
+                      <option value="http">HTTP (streamable)</option>
+                      <option value="sse">SSE (legacy)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row row-2">
+                  <label class="field"><span>Command</span><input id="m-command" type="text" placeholder="npx" spellcheck="false" /></label>
+                  <label class="field"><span>URL</span><input id="m-url" type="text" placeholder="http://localhost:3001/mcp" spellcheck="false" /></label>
+                </div>
+                <label class="field"><span>Arguments (JSON array)</span><input id="m-args" type="text" placeholder='["-y","@modelcontextprotocol/server-filesystem","C:\\tmp"]' spellcheck="false" /></label>
+                <div class="row row-2">
+                  <label class="field"><span>Environment (JSON object)</span><textarea id="m-env" rows="3" placeholder='{"API_KEY":"…"}' spellcheck="false"></textarea></label>
+                  <label class="field"><span>Headers (JSON object)</span><textarea id="m-headers" rows="3" placeholder='{"Authorization":"******"}' spellcheck="false"></textarea></label>
+                </div>
+                <label class="field checkbox-field"><input id="m-enabled" type="checkbox" checked /> <span>Enabled (connect on save and at startup)</span></label>
+                <div class="row">
+                  <button type="button" class="btn btn-primary" id="btn-save-mcp">Save &amp; connect</button>
+                  <button type="button" class="btn" id="btn-reset-mcp">New / clear</button>
+                  <button type="button" class="btn btn-danger hidden" id="btn-delete-mcp">Delete</button>
+                </div>
+                <small class="muted">Saving here updates only this MCP server.</small>
+                <pre id="mcp-result" class="test-result hidden"></pre>
+              </div>
+            </details>
+          </section>
+
+          <section id="accounts-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-accounts">
+            <div class="settings-card">
+              <div class="settings-card-title">Registration</div>
+              <label class="field checkbox-field">
+                <input id="set-allow_registration" type="checkbox" />
+                <span>Allow new sign-ups</span>
+              </label>
+              <small class="muted">When off, only admins can create accounts via User menu → Manage users.</small>
+            </div>
+          </section>
+        </div>
       </div>
 
       <footer class="modal-foot">
