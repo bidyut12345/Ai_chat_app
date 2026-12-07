@@ -2132,6 +2132,37 @@ select:focus-visible,
   display: none;
 }
 
+/* SeedVR2 ⬆ upscale buttons under chat files and gallery tiles. */
+.img-upscale-btn {
+  text-decoration: none;
+  color: var(--text);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  flex: none;
+}
+
+.img-upscale-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.img-upscale-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.file-preview-upscale {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  padding-top: 8px;
+}
+
 .file-chip-dl:hover {
   background: var(--bg-hover);
 }
@@ -4393,12 +4424,19 @@ select:focus-visible,
 }
 
 .img-tile figcaption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 5px 8px;
   font-size: 11px;
   color: var(--dim);
-  white-space: nowrap;
+}
+
+.img-tile-name {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .img-tile:hover {

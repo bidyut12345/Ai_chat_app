@@ -1223,6 +1223,70 @@ Two bugs found and fixed while verifying:
 
 ---
 
+### 2026-12-07 — SeedVR2 3B/7B upscale buttons under every image
+
+> "add support for seedvr2 3b/7b upscaler in qwen_image. it will be another
+> tool. but it will not be called from chat, instead it will be a button under
+> every image shown in chat and in files. C:\AI\gufo-upscaler-seedvr using
+> gufo. implementation example from C:\AI\gufo\run-qwen-image-int8.cmd. Do not
+> overthink."
+> "error on 3b or 7b pressing — Failed to execute 'fetch' on 'Window': Request
+> with GET/HEAD method cannot have body."
+
+Status: **done**. One-shot SeedVR2 upscale of images, **not** an MCP tool — the
+qwen_image server still advertises exactly `generate_image` + `edit_image`, so
+tool counts in the tests are unchanged. The buttons call the REST route
+directly, like the files explorer.
+
+- User decisions (asked): two buttons per image (⬆ 3b and ⬆ 7b, one click
+  each) · output is a new `<name>-upscaled.png` beside the original · always
+  2x (checkpoint is the quality knob).
+- **Server** ([imageServer.js](server/services/builtin/imageServer.js)):
+  `pngSize()` (fd + first-24-bytes IHDR read — **must compare the full 8-byte
+  PNG signature; a 4-byte `PNG_SIG` made `equals` always false**, so every
+  source fell back to 512×512 and gufo produced 1024×1024); `align16` /
+  `MAX_UPSCALE_PIXELS` (8 MP cap) / `upscaledSize()` (2x, 16-aligned, scaled
+  down past 8 MP); `upscaledName()` (`<base>-upscaled.png`, `-upscaled-<stamp>.png`
+  fallback on collision); `upscaleImage({srcAbs, model, seed})` — spawns
+  `gufo.exe video --profile --model <dir> --preset 2x --output-width/--output-height
+  --reference-video <src> [--seed N] --output <out> seedvr2-3b|seedvr2-7b`,
+  serialised behind the same `busy` promise as image generation, drains stdout,
+  sets `activeChild` (so `stopAllBuiltin()` → `stopImageServer()` kills a
+  lingering child). `UPSCALER_DIR` = `RISRIGPT_UPSCALER_DIR`, default
+  `C:\AI\gufo-upscaler-seedvr`; weights checked at call time (seedvr2_* +
+  *vae*.safetensors, else PolicyError). `--output-width` is passed exactly like
+  gufo's own image-webui.py does; gufo returns the 16-aligned 2x size.
+- **Route** ([files.js](server/routes/files.js)): `POST
+  /api/conversations/:id/fs/upscale` → `{path, name, size, width, height}`;
+  missing source → 403 (PolicyError, same as the other files routes).
+- **Client** ([app.js](public/app.js)): `upscaleBtn(f, model)` — **the fetch
+  bug the user saw: it passed `body` without `method: 'POST'`, and fetch
+  rejects a GET with a body.** Disables itself while running, swaps the figure
+  (`applyUpscaled`) to the new file, updates name/size/download link
+  (`.file-chip-*`, `.img-tile-*` **and** the files-dialog `.file-preview-head`
+  strong/a), toasts the result. Buttons in imageChip, imageTile and the live
+  gallery figcaptions, and a `.file-preview-upscale` row under the files-dialog
+  image preview. [styles.css](public/styles.css): `.img-upscale-btn`,
+  `.file-preview-upscale`, flex `.img-tile figcaption`. Settings copy in
+  [index.html](public/index.html) describes the ⬆ buttons.
+
+Verified:
+- `node --check` clean on all edited files.
+- Live endpoint (`scratch/verify-upscale.mjs`, real gufo): **11 passed, 0
+  failed** — 3B produced 112×96 (from 53×41) in 19 s, 7B its stamped variant in
+  41 s, missing source → 403, unknown model → 3b fallback, source PNG valid.
+- Headless Chrome (`scratch/verify-upscale-ui.mjs`): **8 passed, 0 failed** —
+  both buttons present+enabled in the files dialog, ⬆ 3b swaps the preview to
+  `shot-upscaled.png`, download link follows, toast says SeedVR2 3b, screenshot
+  saved.
+- Full suites: e2e all passed, builtin-tools 59, auth 38, context-compress 34,
+  automation 55 (0 skipped), ask-question 16, background-tasks 10, subagent 19,
+  tool-cancel 7, upstream-retry 16. `gui-agent-fix` 11/2 — the two failures are
+  locked-desktop focus checks (`GetForegroundWindow() == 0` at run time), not
+  related to this change.
+- Scratch servers/DBs removed. **Server-side change → the port-3000 instance
+  needs a restart** (the ⬆ buttons themselves only need a page reload).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has
@@ -1268,3 +1332,9 @@ Two bugs found and fixed while verifying:
   behind the `busy` promise because each call reloads the weights. If a new
   built-in server ever needs a child process, drain its `stdout` and register a
   stop hook in `stopAllBuiltin()`.
+- The SeedVR2 upscale is REST, never MCP: the buttons call
+  `POST /fs/upscale` directly. `upscaleImage()` must stay serialised behind the
+  `busy` promise and set `activeChild` so `stopAllBuiltin()` cleans up. When
+  adding an image-size reader, compare the **full 8-byte** PNG signature —
+  a 4-byte slice silently returns null and every upscale falls back to
+  512×512.

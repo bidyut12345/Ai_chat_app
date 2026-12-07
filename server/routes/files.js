@@ -16,6 +16,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { db } from '../db.js';
 import { runWithPolicy, resolvePath, fileRoot, PolicyError } from '../services/builtin/policy.js';
+import { upscaleImage } from '../services/builtin/imageServer.js';
 import { diffLines, changeStats, isNoopChange, revertChange } from '../services/fileChanges.js';
 import { collectEntries, buildZipBuffer } from '../services/builtin/zip.js';
 
@@ -333,6 +334,35 @@ conversationFsRouter.post('/rename', (req, res) => {
     sendError(res, e);
   }
 });
+
+/**
+ * SeedVR2 one-shot upscale of an image (the ⬆ buttons under images in chat
+ * and in the file explorer). Spawns `gufo.exe video` with the seedvr2
+ * checkpoint, generates a 2x PNG beside the source ("<name>-upscaled.png")
+ * and returns the new entry in the same shape as /stat.
+ */
+conversationFsRouter.post('/upscale', async (req, res) => {
+  const conv = conversation(req, res);
+  if (!conv) return undefined;
+  try {
+    const srcAbs = convPath(conv, req.body?.path, { mustExist: true });
+    const result = await upscaleImage({
+      srcAbs,
+      model: req.body?.model,
+      seed: req.body?.seed
+    });
+    res.json({
+      path: result.abs,
+      name: path.basename(result.abs),
+      size: result.bytes,
+      width: result.width,
+      height: result.height
+    });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
 
 conversationFsRouter.post('/delete', async (req, res) => {
   const conv = conversation(req, res);

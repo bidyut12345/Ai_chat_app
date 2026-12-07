@@ -35,6 +35,10 @@ const GUFO_EXE = process.env.RISRIGPT_IMAGE_EXE ||
 const MODEL_DIR = process.env.RISRIGPT_IMAGE_MODEL_DIR ||
   'C:\\AI\\gufo-image-models-int8\\qwen-image-2.1';
 
+/** SeedVR2 weights folder (flat: ema_vae + seedvr2_* checkpoints); override with RISRIGPT_UPSCALER_DIR. */
+const UPSCALER_DIR = process.env.RISRIGPT_UPSCALER_DIR ||
+  'C:\\AI\\gufo-upscaler-seedvr';
+
 /** Native 2K pixel sizes per aspect ratio (skill: capabilities.md). */
 const RATIOS = {
   '1:1': '2048x2048',
@@ -458,3 +462,102 @@ export const imageTools = [
 export function stopImageServer() {
   if (activeChild) killChild(activeChild);
 }
+
+/* ───────────────────────── SeedVR2 upscaler ───────────────────────── */
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** Read WIDTH/HEIGHT from a PNG file without decoding it (IHDR is first). */
+export function pngSize(abs) {
+  const fd = fs.openSync(abs, 'r');
+  try {
+    const buf = Buffer.alloc(24);
+    fs.readSync(fd, buf, 0, 24, 0);
+    if (!buf.subarray(0, 8).equals(PNG_SIG)) return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Align to 16 like gufo's seedvr2.hip does (and cap at ~8 MP single-pass VAE limit). */
+const align16 = (n) => Math.max(16, (n + 15) & ~15);
+const MAX_UPSCALE_PIXELS = 8000000;
+
+function upscaledSize(srcW, srcH) {
+  let w = align16(srcW * 2);
+  let h = align16(srcH * 2);
+  if (w * h > MAX_UPSCALE_PIXELS) {
+    const k = Math.sqrt(MAX_UPSCALE_PIXELS / (w * h));
+    w = align16(Math.floor(w * k));
+    h = align16(Math.floor(h * k));
+  }
+  return { width: w, height: h };
+}
+
+/** Where the upscaled PNG goes: "<name>-upscaled.png" beside the source. */
+export function upscaledName(absSrc) {
+  const base = path.basename(absSrc).replace(/\.(png|jpe?g|webp|bmp|avif)$/i, '');
+  const dir = path.dirname(absSrc);
+  let rel = `${base}-upscaled.png`;
+  if (fs.existsSync(path.join(dir, rel))) rel = `${base}-upscaled-${stamp()}.png`;
+  return { dir, rel };
+}
+
+/**
+ * One-shot SeedVR2 upscale (the "⬆ up" buttons under chat/files images).
+ * Spawn `gufo.exe video --profile --model <seedvr2 dir> --preset 2x
+ * --output-width/--output-height … --reference-video <src> --output <out>
+ * seedvr2-3b|seedvr2-7b`; gufo loads the checkpoint, generates the 2x PNG and
+ * exits — never served between calls. Same GPU as image generation, so the
+ * whole run serialises behind `busy`.
+ * Returns `{ abs, rel, bytes, width, height }`.
+ */
+export async function upscaleImage({ srcAbs, model = '3b', outDir, outRel, seed }) {
+  if (!fs.existsSync(GUFO_EXE)) {
+    throw new PolicyError(`gufo exe not found at "${GUFO_EXE}" (set RISRIGPT_IMAGE_EXE).`);
+  }
+  if (!fs.existsSync(srcAbs)) throw new PolicyError(`Input image not found: "${srcAbs}".`);
+  const va = str(model).trim().toLowerCase();
+  const variant = va === '7b' ? 'seedvr2-7b' : 'seedvr2-3b';
+  const size = pngSize(srcAbs) || { width: 512, height: 512 };
+  const target = upscaledSize(size.width, size.height);
+  const out = outRel ? { dir: outDir || path.dirname(srcAbs), rel: outRel } : upscaledName(srcAbs);
+  const outAbs = path.join(out.dir, out.rel);
+
+  return withImageServer(async () => {
+    // gufo needs the weights folder: a seedvr2_* DiT checkpoint plus a *vae* file.
+    const diT = fs.readdirSync(UPSCALER_DIR).find((f) => /^seedvr2_.*\.safetensors$/i.test(f));
+    const vae = fs.readdirSync(UPSCALER_DIR).find((f) => /vae.*\.safetensors$/i.test(f));
+    if (!diT || !vae) {
+      throw new PolicyError(`SeedVR2 weights not found in "${UPSCALER_DIR}" (set RISRIGPT_UPSCALER_DIR).`);
+    }
+    const args = [
+      'video', '--profile',
+      '--model', UPSCALER_DIR,
+      '--preset', '2x',
+      '--output-width', String(target.width),
+      '--output-height', String(target.height),
+      '--reference-video', srcAbs,
+      '--output', outAbs
+    ];
+    const seedNum = Number(seed);
+    if (Number.isFinite(seedNum)) args.push('--seed', String(Math.floor(seedNum)));
+    args.push(variant);
+    fs.mkdirSync(out.dir, { recursive: true });
+    const child = spawn(GUFO_EXE, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    activeChild = child;
+    let stderrTail = '';
+    child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-4000); });
+    child.stdout.on('data', () => {}); // drain, or the pipe fills and stalls gufo
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', resolve);
+    });
+    if (code !== 0 || !fs.existsSync(outAbs)) {
+      throw new Error(`SeedVR2 ${variant} failed (exit ${code}). ${stderrTail.slice(-800)}`);
+    }
+    return { abs: outAbs, rel: out.rel, bytes: fs.statSync(outAbs).size, width: target.width, height: target.height };
+  });
+}
+

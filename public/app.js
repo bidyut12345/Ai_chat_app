@@ -1285,9 +1285,60 @@ function imageChip(f) {
     el('figcaption', {},
       el('span', { class: 'file-chip-name' }, f.name),
       el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
-      el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save')
+      el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save'),
+      upscaleBtn(f, '3b'),
+      upscaleBtn(f, '7b')
     )
   );
+}
+
+/**
+ * ⬆ Upscale button: asks the server for a one-shot SeedVR2 2x upscale and
+ * swaps the figure's shown image for the new "<name>-upscaled.png". The
+ * model never sees this — it is button-driven, like the files explorer.
+ */
+function upscaleBtn(f, model) {
+  const btn = el('button', {
+    class: 'img-upscale-btn',
+    title: model === '7b'
+      ? 'Upscale 2x with SeedVR2 7B (slower, more detail)'
+      : 'Upscale 2x with SeedVR2 3B',
+    onclick: async (e) => {
+      e.preventDefault();
+      if (btn.disabled || !f.path) return;
+      btn.disabled = true;
+      const prev = btn.textContent;
+      btn.textContent = `⬆ ${model}…`;
+      try {
+        const r = await api(`/conversations/${state.currentId}/fs/upscale`, {
+          method: 'POST',
+          body: { path: f.path, model }
+        });
+        const figure = btn.closest('.file-chip-image, .img-tile, .file-preview');
+        applyUpscaled(figure, r);
+        toast(`Upscaled to ${fmtSize(r.size)} (${r.width}×${r.height}) with SeedVR2 ${model}.`);
+      } catch (err) {
+        toast(err.message || String(err), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    }
+  }, `⬆ ${model}`);
+  return btn;
+}
+
+/** Point a rendered image figure at its upscaled result. */
+function applyUpscaled(figure, r) {
+  if (!figure) return;
+  const img = figure.querySelector('img');
+  if (img) { img.src = fileUrl(r.path, false); img.alt = r.name; }
+  const nameEl = figure.querySelector('.file-chip-name, .img-tile-name, .file-preview-head strong');
+  if (nameEl) nameEl.textContent = r.name;
+  const sizeEl = figure.querySelector('.file-chip-size');
+  if (sizeEl) sizeEl.textContent = fmtSize(r.size);
+  const dl = figure.querySelector('a.file-chip-dl') || (figure.classList.contains('file-preview') ? figure.querySelector('.file-preview-head a') : null);
+  if (dl) { dl.href = fileUrl(r.path); dl.download = r.name; }
 }
 
 // ── Lightbox state: the group of images the viewer is currently paging ──
@@ -1325,7 +1376,11 @@ function imageTile(f) {
       loading: 'lazy',
       onerror: (e) => { e.target.closest('.img-tile')?.classList.add('thumb-broken'); }
     }),
-    el('figcaption', {}, f.name)
+    el('figcaption', {},
+      el('span', { class: 'img-tile-name' }, f.name),
+      upscaleBtn(f, '3b'),
+      upscaleBtn(f, '7b')
+    )
   );
 }
 
@@ -1363,7 +1418,11 @@ function imageGallery(images) {
           loading: 'lazy',
           onerror: (e) => { e.target.closest('.img-tile')?.classList.add('thumb-broken'); }
         }),
-        el('figcaption', {}, f.name)
+        el('figcaption', {},
+          el('span', { class: 'img-tile-name' }, f.name),
+          upscaleBtn(f, '3b'),
+          upscaleBtn(f, '7b')
+        )
       )
     );
   }
@@ -2399,7 +2458,10 @@ async function previewFile(e) {
     list.append(
       el('div', { class: 'file-preview' }, head(),
         el('div', { class: 'file-preview-image' },
-          el('img', { src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' }))
+          el('img', { src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' })),
+        el('div', { class: 'file-preview-upscale' },
+          upscaleBtn(e, '3b'),
+          upscaleBtn(e, '7b'))
       )
     );
     return;
