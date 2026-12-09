@@ -5,6 +5,7 @@ import { runtimeConfig } from '../services/openai.js';
 import { loadConversation } from '../services/chatService.js';
 import { compressNow, normalizeCompactLevel, contextStatus } from '../services/context.js';
 import { startRun, subscribe, stopRun, cancelToolCall, activeRuns, addSteering } from '../services/runManager.js';
+import { requestBatchPause, getVideoBatchStatus } from '../services/builtin/videoServer.js';
 
 const router = Router();
 
@@ -195,6 +196,39 @@ router.post('/stop-tool', (req, res) => {
   }
   const cancelled = cancelToolCall(id, req.body?.call_id);
   res.json({ ok: true, cancelled });
+});
+
+/**
+ * POST /api/chat/video-batch/pause { conversation_id, call_id?, mode: 'now' | 'after_current' | 'resume' }
+ * Pause an active process_video_batch run for this chat:
+ * - 'now': stops the current video generation immediately, preserves remaining queued items, and restarts the LLM.
+ * - 'after_current': lets gufo finish the current video untouched, then stops gufo and restarts the LLM.
+ * - 'resume': clears a pending 'after_current' pause before the active clip completes.
+ */
+router.post('/video-batch/pause', (req, res) => {
+  const id = Number(req.body?.conversation_id);
+  if (!db.prepare('SELECT 1 FROM conversations WHERE id = ? AND user_id = ?').get(id, req.user.id)) {
+    return res.status(404).json({ error: 'conversation not found' });
+  }
+  const mode = String(req.body?.mode || 'after_current').trim().toLowerCase();
+  if (!['now', 'after_current', 'resume'].includes(mode)) {
+    return res.status(400).json({ error: 'mode must be "now", "after_current", or "resume"' });
+  }
+  const result = requestBatchPause({
+    conversationId: id,
+    callId: req.body?.call_id || null,
+    mode
+  });
+  res.json({ ok: true, ...result });
+});
+
+/** GET /api/chat/:id/video-batch -> inspect this chat's isolated video batch queue & pause status. */
+router.get('/:id/video-batch', (req, res) => {
+  const id = Number(req.params.id);
+  if (!db.prepare('SELECT 1 FROM conversations WHERE id = ? AND user_id = ?').get(id, req.user.id)) {
+    return res.status(404).json({ error: 'conversation not found' });
+  }
+  res.json({ ok: true, ...getVideoBatchStatus({ conversationId: id }) });
 });
 
 /**

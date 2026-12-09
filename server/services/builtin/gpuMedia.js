@@ -225,23 +225,263 @@ async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS) {
   return false;
 }
 
+const LLM_LOG_LIMIT = 2000;
+const llmLogs = [];
+const llmLogListeners = new Set();
+let llmChild = null;
+
+function appendLlmLog(line) {
+  const clean = String(line || '').replace(ANSI_RE, '').trimEnd();
+  if (!clean.trim()) return;
+  llmLogs.push(clean);
+  if (llmLogs.length > LLM_LOG_LIMIT) {
+    llmLogs.splice(0, llmLogs.length - LLM_LOG_LIMIT);
+  }
+  for (const fn of llmLogListeners) {
+    try { fn(clean); } catch { /* ignore */ }
+  }
+}
+
+export function getLlmLogs() {
+  return {
+    logs: [...llmLogs],
+    managedRunning: !!(llmChild && llmChild.exitCode === null)
+  };
+}
+
+export function clearLlmLogs() {
+  llmLogs.length = 0;
+}
+
+export function subscribeLlmLogs(fn) {
+  llmLogListeners.add(fn);
+  return () => llmLogListeners.delete(fn);
+}
+
+function spawnLlmProcess(startCmd) {
+  appendLlmLog(`[llm] Starting ${path.basename(startCmd)} (hidden)…`);
+  const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', startCmd], {
+    detached: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+    cwd: path.dirname(startCmd)
+  });
+  llmChild = child;
+  pipeLines(child.stdout, appendLlmLog);
+  pipeLines(child.stderr, appendLlmLog);
+  child.stdout?.unref?.();
+  child.stderr?.unref?.();
+  child.unref();
+  child.on('error', (err) => {
+    appendLlmLog(`[llm] Process error: ${err.message}`);
+  });
+  child.on('exit', (code, sig) => {
+    if (llmChild === child) llmChild = null;
+    appendLlmLog(`[llm] Process exited (code ${code ?? sig ?? 'unknown'}).`);
+  });
+  return child;
+}
+
+export async function launchLlmServer(scriptPath) {
+  if (llmChild && llmChild.exitCode === null) {
+    appendLlmLog('[llm] Stopping previous managed LLM process…');
+    await killChild(llmChild);
+    llmChild = null;
+  }
+  await killLlmServer();
+  return spawnLlmProcess(scriptPath);
+}
+
+/** Stop the LLM server explicitly (called from the integrated LLM terminal UI). */
+export async function stopLlmServer() {
+  appendLlmLog('[llm] Stopping LLM server…');
+  if (llmChild && llmChild.exitCode === null) {
+    await killChild(llmChild);
+    llmChild = null;
+  }
+  if (IS_WINDOWS && LLM_PROCESS_NAME) {
+    await new Promise((resolve) => {
+      const c = spawn('taskkill', ['/IM', LLM_PROCESS_NAME, '/F'], {
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      c.on('error', () => resolve());
+      c.on('exit', () => resolve());
+    });
+  }
+  appendLlmLog('[llm] LLM server stopped.');
+  return { ok: true, managedRunning: false };
+}
+
 /** Restart the LLM server from resolveLlmStartCmd() and wait until it is ready. */
 async function restartLlmServer() {
   const startCmd = resolveLlmStartCmd();
   if (!LLM_MANAGE || !IS_WINDOWS || !startCmd || !fs.existsSync(startCmd)) return;
   try {
-    const child = spawn('cmd.exe', ['/c', startCmd], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      cwd: path.dirname(startCmd)
-    });
-    child.unref();
+    spawnLlmProcess(startCmd);
   } catch (err) {
+    appendLlmLog(`[llm] Failed to restart LLM server via ${startCmd}: ${err.message}`);
     console.warn(`[gpuMedia] Failed to restart LLM server via ${startCmd}:`, err.message);
     return;
   }
   await waitLlmReady();
+}
+
+export function makeAbortError() {
+  const e = new Error('cancelled');
+  e.name = 'AbortError';
+  return e;
+}
+
+export const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+export function spawnExecutable(exe, args, opts) {
+  if (IS_WINDOWS && /\.(cmd|bat)$/i.test(exe)) {
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', exe, ...args], opts);
+  }
+  return spawn(exe, args, opts);
+}
+
+export function pipeLines(stream, onLine) {
+  if (!stream) return;
+  let buf = '';
+  stream.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    const parts = buf.split(/\r\n|\n|\r/);
+    buf = parts.pop() ?? '';
+    for (const raw of parts) {
+      const clean = raw.replace(ANSI_RE, '').trimEnd();
+      if (clean.trim()) onLine(clean);
+    }
+  });
+  stream.on('end', () => {
+    const clean = buf.replace(ANSI_RE, '').trimEnd();
+    if (clean.trim()) onLine(clean);
+    buf = '';
+  });
+}
+
+export function abortableSleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(t);
+      reject(makeAbortError());
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Extract numeric progress / step counts from common gufo / SeedVR2 stdout lines. */
+export function parseProgressFromLine(line) {
+  const s = String(line || '');
+  const stepM = /\b(?:step|block|tile|frame)\s*(\d+)\s*\/\s*(\d+)/i.exec(s) || /\b(\d+)\s*\/\s*(\d+)\b/.exec(s);
+  const pctM = /\b(\d{1,3}(?:\.\d+)?)\s*%/.exec(s);
+  let step = null;
+  let total = null;
+  let progress = null;
+  if (stepM) {
+    step = Number(stepM[1]);
+    total = Number(stepM[2]);
+    if (total > 0 && step >= 0 && step <= total) {
+      progress = Math.round((step / total) * 100);
+    }
+  }
+  if (pctM) {
+    const p = Number(pctM[1]);
+    if (p >= 0 && p <= 100) progress = Math.round(p);
+  }
+  if (progress === null && step === null) return null;
+  return { progress, step, total };
+}
+
+/**
+ * Create a throttled SSE progress/terminal-log reporter bound either to the
+ * active chat turn's tool call (`currentTurnContext()`) or an explicit
+ * `{ callId, emit, signal }` (e.g. REST SSE upscaling).
+ */
+export async function createProgressReporter(toolName, explicit = null) {
+  let ctx = explicit;
+  if (!ctx || !ctx.emit) {
+    try {
+      const { currentTurnContext } = await import('../chatService.js');
+      ctx = currentTurnContext();
+    } catch { /* outside chat turn */ }
+  }
+
+  const callId = explicit?.callId ?? ctx?.activeToolCallId ?? null;
+  const emit = typeof (explicit?.emit ?? ctx?.emit) === 'function' ? (explicit?.emit ?? ctx?.emit) : null;
+  let signal = null;
+  if (explicit?.signal) {
+    signal = explicit.signal;
+  } else if (ctx?.activeCallSignal && ctx?.signal) {
+    signal = AbortSignal.any([ctx.activeCallSignal, ctx.signal]);
+  } else {
+    signal = ctx?.activeCallSignal || ctx?.signal || null;
+  }
+
+  let pendingLogs = [];
+  let timer = null;
+  let closed = false;
+  const startedAt = Date.now();
+  const lastState = {
+    phase: 'starting',
+    progress: 0,
+    status: 'Preparing…',
+    stage: '',
+    step: null,
+    total: null,
+    job_id: null,
+    started_at: startedAt,
+    elapsed_ms: 0,
+    eta_ms: null
+  };
+
+  const emitNow = (extra = {}) => {
+    if (!emit || !callId) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    const logs = pendingLogs.length ? pendingLogs.splice(0, pendingLogs.length) : undefined;
+    try {
+      emit('tool_progress', {
+        id: callId,
+        tool: toolName,
+        ...lastState,
+        ...extra,
+        ...(logs ? { logs } : {})
+      });
+    } catch { /* best-effort */ }
+  };
+
+  return {
+    callId,
+    signal,
+    log(line) {
+      if (closed || !emit || !callId) return;
+      const clean = String(line || '').replace(ANSI_RE, '').trimEnd();
+      if (!clean.trim()) return;
+      pendingLogs.push(clean);
+      if (pendingLogs.length >= 20) {
+        emitNow();
+      } else if (!timer) {
+        timer = setTimeout(() => emitNow(), 120);
+        timer.unref?.();
+      }
+    },
+    progress(info = {}) {
+      if (closed) return;
+      Object.assign(lastState, info);
+      emitNow();
+    },
+    flush() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (!closed && pendingLogs.length) emitNow();
+      closed = true;
+    }
+  };
 }
 
 /**
@@ -249,18 +489,26 @@ async function restartLlmServer() {
  * kill running LLM server -> run media workload -> restart LLM server.
  */
 let busy = Promise.resolve();
-export async function withGpuExclusive(fn) {
+export async function withGpuExclusive(fn, { onLog, signal } = {}) {
   const prev = busy;
   let release;
   busy = new Promise((r) => { release = r; });
   await prev;
   try {
+    if (signal?.aborted) throw makeAbortError();
+    if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] Stopping LLM server to free VRAM…');
     await killLlmServer();
     try {
+      if (signal?.aborted) throw makeAbortError();
       return await fn();
     } finally {
       setActiveGpuChild(null);
+      if (LLM_MANAGE && IS_WINDOWS) {
+        const startCmd = resolveLlmStartCmd();
+        if (startCmd && fs.existsSync(startCmd)) onLog?.('[gpu] Restarting LLM server…');
+      }
       await restartLlmServer();
+      if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] LLM server ready.');
     }
   } finally {
     release();

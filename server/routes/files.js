@@ -14,10 +14,12 @@ import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { db } from '../db.js';
 import { runWithPolicy, resolvePath, fileRoot, PolicyError } from '../services/builtin/policy.js';
 import { upscaleImage } from '../services/builtin/imageServer.js';
 import { upscaleVideo } from '../services/builtin/videoServer.js';
+import { createProgressReporter } from '../services/builtin/gpuMedia.js';
 import { diffLines, changeStats, isNoopChange, revertChange } from '../services/fileChanges.js';
 import { collectEntries, buildZipBuffer } from '../services/builtin/zip.js';
 
@@ -373,48 +375,150 @@ conversationFsRouter.post('/rename', (req, res) => {
   }
 });
 
+const activeUpscaleJobs = new Map();
+
+function sendUpscaleSse(res, event, data) {
+  if (res.writableEnded || res.destroyed) return;
+  try {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  } catch { /* ignore */ }
+}
+
+conversationFsRouter.post('/upscale/cancel', (req, res) => {
+  const conv = conversation(req, res);
+  if (!conv) return undefined;
+  const jobId = String(req.body?.job_id || '').trim();
+  const entry = jobId ? activeUpscaleJobs.get(jobId) : null;
+  if (!entry || entry.convId !== conv.id) {
+    return res.status(404).json({ error: 'No active upscale job with that ID.' });
+  }
+  entry.ac.abort();
+  return res.json({ cancelled: true, job_id: jobId });
+});
+
 /**
- * SeedVR2 one-shot upscale of an image (the ⬆ buttons under images in chat
- * and in the file explorer). Spawns `gufo.exe video` with the seedvr2
- * checkpoint, generates a 2x PNG beside the source ("<name>-upscaled.png")
- * and returns the new entry in the same shape as /stat.
+ * SeedVR2 one-shot upscale of an image or video (the ⬆ buttons under media in
+ * chat and in the file explorer). Supports both plain JSON and SSE streaming
+ * (`stream: true` or `Accept: text/event-stream`).
  */
 conversationFsRouter.post('/upscale', async (req, res) => {
   const conv = conversation(req, res);
   if (!conv) return undefined;
-  try {
-    const srcAbs = convPath(conv, req.body?.path, { mustExist: true });
-    if (VIDEO_EXT_RE.test(srcAbs)) {
-      const result = await upscaleVideo({
+  const wantsStream = req.body?.stream === true || String(req.headers.accept || '').includes('text/event-stream');
+  if (!wantsStream) {
+    try {
+      const srcAbs = convPath(conv, req.body?.path, { mustExist: true });
+      if (VIDEO_EXT_RE.test(srcAbs)) {
+        const result = await upscaleVideo({
+          srcAbs,
+          model: req.body?.model,
+          scale: req.body?.scale,
+          targetHeight: req.body?.target_height,
+          steps: req.body?.steps,
+          seed: req.body?.seed
+        });
+        return res.json({
+          path: result.abs,
+          name: path.basename(result.abs),
+          size: result.bytes,
+          scale: result.scale,
+          variant: result.variant
+        });
+      }
+      const result = await upscaleImage({
         srcAbs,
         model: req.body?.model,
-        scale: req.body?.scale,
-        targetHeight: req.body?.target_height,
-        steps: req.body?.steps,
         seed: req.body?.seed
       });
       return res.json({
         path: result.abs,
         name: path.basename(result.abs),
         size: result.bytes,
+        width: result.width,
+        height: result.height
+      });
+    } catch (e) {
+      return sendError(res, e);
+    }
+  }
+
+  let srcAbs;
+  try {
+    srcAbs = convPath(conv, req.body?.path, { mustExist: true });
+  } catch (e) {
+    return sendError(res, e);
+  }
+
+  const isVideo = VIDEO_EXT_RE.test(srcAbs);
+  const toolName = isVideo ? 'upscale_video' : 'upscale_image';
+  const jobId = String(req.body?.job_id || '').trim() || `upscale_${crypto.randomUUID()}`;
+  const ac = new AbortController();
+  activeUpscaleJobs.set(jobId, { convId: conv.id, ac });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.on('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
+
+  const reporter = await createProgressReporter(toolName, {
+    callId: jobId,
+    signal: ac.signal,
+    emit: (event, data) => sendUpscaleSse(res, event, data)
+  });
+
+  try {
+    reporter.progress({
+      phase: 'starting',
+      progress: 5,
+      status: isVideo ? 'Preparing video upscale…' : 'Preparing image upscale…'
+    });
+    if (isVideo) {
+      const result = await upscaleVideo({
+        srcAbs,
+        model: req.body?.model,
+        scale: req.body?.scale,
+        targetHeight: req.body?.target_height,
+        steps: req.body?.steps,
+        seed: req.body?.seed,
+        reporter
+      });
+      reporter.flush();
+      sendUpscaleSse(res, 'done', {
+        path: result.abs,
+        name: path.basename(result.abs),
+        size: result.bytes,
         scale: result.scale,
         variant: result.variant
       });
+    } else {
+      const result = await upscaleImage({
+        srcAbs,
+        model: req.body?.model,
+        seed: req.body?.seed,
+        reporter
+      });
+      reporter.flush();
+      sendUpscaleSse(res, 'done', {
+        path: result.abs,
+        name: path.basename(result.abs),
+        size: result.bytes,
+        width: result.width,
+        height: result.height
+      });
     }
-    const result = await upscaleImage({
-      srcAbs,
-      model: req.body?.model,
-      seed: req.body?.seed
-    });
-    res.json({
-      path: result.abs,
-      name: path.basename(result.abs),
-      size: result.bytes,
-      width: result.width,
-      height: result.height
-    });
   } catch (e) {
-    sendError(res, e);
+    reporter.flush();
+    if (e?.name === 'AbortError' || ac.signal.aborted) {
+      sendUpscaleSse(res, 'cancelled', { id: jobId, cancelled: true });
+    } else {
+      sendUpscaleSse(res, 'error', { error: e?.message || String(e) });
+    }
+  } finally {
+    activeUpscaleJobs.delete(jobId);
+    if (!res.writableEnded) res.end();
   }
 });
 

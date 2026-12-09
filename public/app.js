@@ -1385,9 +1385,78 @@ function imageChip(f) {
 }
 
 /**
- * ⬆ Upscale button: asks the server for a one-shot SeedVR2 2x upscale and
- * swaps the figure's shown image for the new "<name>-upscaled.png". The
- * model never sees this — it is button-driven, like the files explorer.
+ * Parse an SSE response stream from POST /fs/upscale and drive both the inline
+ * upscale visual + 📺 Terminal button and the shared progress/terminal modal.
+ */
+async function readUpscaleSse(res, onEvent) {
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const chunks = buf.split(/\r?\n\r?\n/);
+    buf = chunks.pop() ?? '';
+    for (const chunk of chunks) {
+      let event = 'message';
+      const lines = [];
+      for (const line of chunk.split(/\r?\n/)) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) lines.push(line.slice(5).trim());
+      }
+      if (!lines.length) continue;
+      let data = {};
+      try { data = JSON.parse(lines.join('\n')); } catch { data = { raw: lines.join('\n') }; }
+      onEvent(event, data);
+    }
+  }
+}
+
+function updateUpscaleVisual(visualEl, termBtn, job) {
+  if (!job) return;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+  if (visualEl) {
+    visualEl.classList.remove('is-done', 'is-cancelled', 'is-error');
+    const fill = visualEl.querySelector('.upscale-live-fill');
+    const pctEl = visualEl.querySelector('.upscale-live-pct');
+    if (fill) fill.style.width = `${pct}%`;
+    if (job.cancelled) {
+      visualEl.classList.add('is-cancelled');
+      if (pctEl) pctEl.textContent = 'Cancelled';
+    } else if (job.error) {
+      visualEl.classList.add('is-error');
+      if (pctEl) pctEl.textContent = 'Error';
+    } else if (job.done) {
+      visualEl.classList.add('is-done');
+      if (pctEl) pctEl.textContent = '100%';
+    } else {
+      if (pctEl) pctEl.textContent = `${pct}%`;
+    }
+  }
+  if (termBtn) {
+    termBtn.classList.remove('is-done', 'is-cancelled', 'is-error');
+    if (job.cancelled) {
+      termBtn.classList.add('is-cancelled');
+      termBtn.textContent = '📺 Cancelled';
+    } else if (job.error) {
+      termBtn.classList.add('is-error');
+      termBtn.textContent = '📺 Error';
+    } else if (job.done) {
+      termBtn.classList.add('is-done');
+      termBtn.textContent = '📺 Done (100%)';
+    } else if (pct > 0) {
+      termBtn.textContent = `📺 Terminal (${pct}%)`;
+    } else {
+      termBtn.textContent = '📺 Terminal';
+    }
+  }
+}
+
+/**
+ * ⬆ Upscale button: asks the server for a one-shot SeedVR2 2x upscale with
+ * live SSE progress, an inline progress visual + 📺 Terminal button, and the
+ * shared progress/terminal modal.
  */
 function upscaleBtn(f, model) {
   const btn = el('button', {
@@ -1397,20 +1466,129 @@ function upscaleBtn(f, model) {
       : 'Upscale 2x with SeedVR2 3B',
     onclick: async (e) => {
       e.preventDefault();
-      if (btn.disabled || !f.path) return;
+      if (btn.disabled || !f.path || !state.currentId) return;
+      const convId = state.currentId;
+      const figure = btn.closest('.file-chip-image, .file-chip-video, .img-tile, .file-preview');
+      const host = btn.parentElement;
       btn.disabled = true;
       const prev = btn.textContent;
       btn.textContent = `⬆ ${model}…`;
+
+      const jobId = `upscale_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const isVid = isVideoFile(f);
+      const toolName = isVid ? 'upscale_video' : 'upscale_image';
+      const job = ensureVideoJob(jobId, toolName);
+      job.stage = isVid ? 'Preparing video upscale…' : 'Preparing image upscale…';
+      job.cancelFn = () => api(`/conversations/${convId}/fs/upscale/cancel`, {
+        method: 'POST',
+        body: { job_id: jobId }
+      });
+
+      host?.querySelector('.upscale-live-visual')?.remove();
+      host?.querySelector('.upscale-term-btn')?.remove();
+      const visualEl = el('span', { class: 'upscale-live-visual', title: 'Upscaling progress' },
+        el('span', { class: 'upscale-live-bar' }, el('span', { class: 'upscale-live-fill' })),
+        el('span', { class: 'upscale-live-pct' }, '0%')
+      );
+      const termBtn = el('button', {
+        class: 'upscale-term-btn',
+        type: 'button',
+        title: 'Show terminal output & progress',
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openVideoProgressModal(jobId, { userInitiated: true });
+        }
+      }, '📺 Terminal');
+      if (host) {
+        host.append(visualEl, termBtn);
+      }
+
+      if (!job.userHidden) openVideoProgressModal(jobId);
+
       try {
-        const r = await api(`/conversations/${state.currentId}/fs/upscale`, {
+        const res = await fetch(`/api/conversations/${convId}/fs/upscale`, {
           method: 'POST',
-          body: { path: f.path, model }
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream'
+          },
+          body: JSON.stringify({ path: f.path, model, stream: true, job_id: jobId })
         });
-        const figure = btn.closest('.file-chip-image, .file-chip-video, .img-tile, .file-preview');
-        applyUpscaled(figure, r);
-        const dimInfo = r.width && r.height ? `${r.width}×${r.height}` : `${r.scale || 2}x`;
-        toast(`Upscaled to ${fmtSize(r.size)} (${dimInfo}) with SeedVR2 ${model}.`);
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok) {
+          const msg = await res.text();
+          throw new Error(msg || `HTTP ${res.status}`);
+        }
+        if (!ct.includes('text/event-stream')) {
+          const r = await res.json();
+          job.done = true;
+          job.progress = 100;
+          job.stage = 'Completed';
+          updateUpscaleVisual(visualEl, termBtn, job);
+          if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+          applyUpscaled(figure, r);
+          const dimInfo = r.width && r.height ? `${r.width}×${r.height}` : `${r.scale || 2}x`;
+          toast(`Upscaled to ${fmtSize(r.size)} (${dimInfo}) with SeedVR2 ${model}.`);
+          return;
+        }
+
+        let doneResult = null;
+        let streamError = null;
+        let wasCancelled = false;
+        await readUpscaleSse(res, (event, d) => {
+          if (event === 'tool_progress') {
+            if (typeof d.progress === 'number' && !Number.isNaN(d.progress)) job.progress = d.progress;
+            if (d.status) job.stage = d.status;
+            else if (d.stage) job.stage = d.stage;
+            if (d.step != null) job.step = d.step;
+            if (d.total != null) job.total = d.total;
+            if (d.job_id) job.jobId = d.job_id;
+            appendVideoJobLogs(job, d.logs);
+            updateUpscaleVisual(visualEl, termBtn, job);
+            const dlg = $('#dlg-video-progress');
+            if (!job.userHidden && !job.done && !job.cancelled && dlg && !dlg.open) {
+              openVideoProgressModal(jobId);
+            } else if (activeVideoModalId === jobId && dlg?.open) {
+              renderVideoProgressModal();
+            }
+          } else if (event === 'done') {
+            doneResult = d;
+          } else if (event === 'cancelled') {
+            wasCancelled = true;
+          } else if (event === 'error') {
+            streamError = d?.error || 'Upscale failed';
+          }
+        });
+
+        if (wasCancelled) {
+          job.done = true;
+          job.cancelled = true;
+          job.stage = 'Cancelled by user';
+          appendVideoJobLogs(job, ['[cancelled] Upscale cancelled by user.']);
+          updateUpscaleVisual(visualEl, termBtn, job);
+          if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+          toast('Upscale cancelled');
+        } else if (streamError) {
+          throw new Error(streamError);
+        } else if (doneResult) {
+          job.done = true;
+          job.progress = 100;
+          job.stage = 'Completed';
+          job.durationMs = Date.now() - job.startedAt;
+          updateUpscaleVisual(visualEl, termBtn, job);
+          if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+          applyUpscaled(figure, doneResult);
+          const dimInfo = doneResult.width && doneResult.height ? `${doneResult.width}×${doneResult.height}` : `${doneResult.scale || 2}x`;
+          toast(`Upscaled to ${fmtSize(doneResult.size)} (${dimInfo}) with SeedVR2 ${model}.`);
+        }
       } catch (err) {
+        job.done = true;
+        job.error = true;
+        job.stage = 'Failed';
+        appendVideoJobLogs(job, [`[error] ${err?.message || err}`]);
+        updateUpscaleVisual(visualEl, termBtn, job);
+        if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
         toast(err.message || String(err), true);
       } finally {
         btn.disabled = false;
@@ -1752,7 +1930,7 @@ function setStepSubagentStart(card, d) {
   step.classList.remove('is-done', 'is-cancelled');
   step.classList.add('is-running');
   step.open = true;
-  step.dataset.startedAt = String(Date.now());
+  step.dataset.startedAt = String(Number(d.started_at) || Number(step.dataset.startedAt) || Date.now());
   bumpElapsedTicker();
 
   const statusBadge = step.querySelector('.trc-step-status');
@@ -2182,6 +2360,417 @@ function applyChatQuestionState(widget, o) {
   }
 }
 
+const VIDEO_PROGRESS_TOOLS = new Set([
+  'generate_video', 'edit_video', 'upscale_video', 'process_video_batch',
+  'generate_image', 'edit_image', 'upscale_image', 'generate_images_batch'
+]);
+const videoJobs = new Map();
+let activeVideoModalId = null;
+
+function isVideoProgressTool(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  return VIDEO_PROGRESS_TOOLS.has(base);
+}
+
+function isBatchVideoTool(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  return base === 'process_video_batch';
+}
+
+function formatVideoToolTitle(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  if (base === 'llm_server_terminal') return 'LLM Server Terminal';
+  if (base === 'edit_video') return 'Edit Video';
+  if (base === 'upscale_video') return 'Upscale Video (SeedVR2)';
+  if (base === 'generate_video') return 'Generate Video';
+  if (base === 'process_video_batch') return 'Process Video Batch';
+  if (base === 'merge_videos') return 'Merge Videos';
+  if (base === 'generate_image') return 'Generate Image';
+  if (base === 'edit_image') return 'Edit Image';
+  if (base === 'upscale_image') return 'Upscale Image (SeedVR2)';
+  if (base === 'generate_images_batch') return 'Generate Images Batch';
+  return s || 'Media Generation';
+}
+
+function formatVideoToolIcon(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  if (base === 'llm_server_terminal') return '🖥';
+  if (base === 'upscale_image' || base === 'upscale_video') return '⬆';
+  if (base === 'generate_image' || base === 'edit_image' || base === 'generate_images_batch') return '🎨';
+  return '🎬';
+}
+
+function ensureVideoJob(callId, toolName) {
+  if (!callId) return null;
+  let job = videoJobs.get(callId);
+  if (!job) {
+    job = {
+      id: callId,
+      tool: toolName || '',
+      phase: 'queued',
+      progress: 0,
+      status: 'running',
+      stage: 'Starting…',
+      step: null,
+      total: null,
+      jobId: '',
+      startedAt: Date.now(),
+      durationMs: null,
+      etaMs: null,
+      logs: [],
+      done: false,
+      cancelled: false,
+      denied: false,
+      error: false,
+      paused: false,
+      pauseMode: null,
+      userHidden: false
+    };
+    videoJobs.set(callId, job);
+  } else if (toolName && !job.tool) {
+    job.tool = toolName;
+  }
+  return job;
+}
+
+function appendVideoJobLogs(job, lines) {
+  if (!job || !Array.isArray(lines) || !lines.length) return;
+  for (const line of lines) {
+    const text = String(line ?? '');
+    if (!text) continue;
+    job.logs.push(text);
+  }
+  if (job.logs.length > 2000) {
+    job.logs.splice(0, job.logs.length - 2000);
+  }
+}
+
+function updateToolChipVideoBtn(callId, chipEl) {
+  const chip = chipEl || (callId ? document.querySelector(`.tool-chip[data-call-id="${CSS.escape(callId)}"]`) : null);
+  if (!chip) return;
+  const summary = chip.querySelector('summary');
+  if (!summary) return;
+  const nameEl = chip.querySelector('.tool-name');
+  const toolName = nameEl?.textContent || '';
+  const job = callId ? videoJobs.get(callId) : null;
+  if (!isVideoProgressTool(toolName) && !job) return;
+
+  let btn = summary.querySelector('.tool-term-btn');
+  if (!btn) {
+    btn = el('button', {
+      class: 'tool-term-btn',
+      type: 'button',
+      title: 'Show terminal output & progress',
+      onclick: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openVideoProgressModal(callId, { userInitiated: true, chip });
+      }
+    }, '📺 Terminal');
+    const cancelBtn = summary.querySelector('.tool-cancel');
+    if (cancelBtn) summary.insertBefore(btn, cancelBtn);
+    else summary.append(btn);
+  }
+
+  if (!job) {
+    btn.textContent = '📺 Terminal';
+  } else if (job.cancelled) {
+    btn.textContent = '📺 Cancelled';
+  } else if (job.denied) {
+    btn.textContent = '📺 Denied';
+  } else if (job.paused) {
+    btn.textContent = '📺 Paused';
+  } else if (job.error) {
+    btn.textContent = '📺 Error';
+  } else if (job.done) {
+    btn.textContent = '📺 Done (100%)';
+  } else if (typeof job.progress === 'number' && job.progress > 0) {
+    btn.textContent = `📺 Terminal (${Math.round(job.progress)}%)`;
+  } else {
+    btn.textContent = '📺 Terminal';
+  }
+
+  // Inline Pause controls on the tool chip while process_video_batch is actively running
+  const showBatchPause = isBatchVideoTool(toolName || job?.tool)
+    && (!job || (!job.done && !job.cancelled && !job.denied && !job.paused))
+    && chip.classList.contains('is-running');
+  let pauseNowBtn = summary.querySelector('.tool-pause-btn.is-now');
+  let pauseAfterBtn = summary.querySelector('.tool-pause-btn.is-after');
+  if (showBatchPause) {
+    const cancelBtn = summary.querySelector('.tool-cancel');
+    if (!pauseAfterBtn) {
+      pauseAfterBtn = el('button', {
+        class: 'tool-pause-btn is-after',
+        type: 'button',
+        title: 'Finish current video in gufo, then pause batch and start LLM',
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const curJob = videoJobs.get(callId);
+          const nextMode = curJob?.pauseMode === 'after_current' ? 'resume' : 'after_current';
+          pauseVideoBatch(callId, nextMode);
+        }
+      }, '⏭ Pause after');
+      if (cancelBtn) summary.insertBefore(pauseAfterBtn, cancelBtn);
+      else summary.append(pauseAfterBtn);
+    }
+    if (!pauseNowBtn) {
+      pauseNowBtn = el('button', {
+        class: 'tool-pause-btn is-now',
+        type: 'button',
+        title: 'Pause current video immediately, keep remaining queue, and start LLM',
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          pauseVideoBatch(callId, 'now');
+        }
+      }, '⏸ Pause now');
+      if (cancelBtn) summary.insertBefore(pauseNowBtn, cancelBtn);
+      else summary.append(pauseNowBtn);
+    }
+    const isAfterQueued = job?.pauseMode === 'after_current';
+    const isPausingNow = job?.pauseMode === 'now';
+    pauseAfterBtn.textContent = isAfterQueued ? '▶ Resume queue' : '⏭ Pause after';
+    pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
+    pauseAfterBtn.disabled = isPausingNow;
+    pauseNowBtn.textContent = isPausingNow ? 'Pausing…' : '⏸ Pause now';
+    pauseNowBtn.disabled = isPausingNow;
+  } else {
+    if (pauseAfterBtn) pauseAfterBtn.remove();
+    if (pauseNowBtn) pauseNowBtn.remove();
+  }
+}
+
+async function pauseVideoBatch(callId, mode) {
+  if (!state.currentId) return;
+  const job = callId ? videoJobs.get(callId) : null;
+  try {
+    const res = await api('/chat/video-batch/pause', {
+      method: 'POST',
+      body: { conversation_id: state.currentId, call_id: callId, mode }
+    });
+    if (job && res?.applied) {
+      job.pauseMode = res.pause_mode || null;
+      if (mode === 'after_current') toast('Will pause batch after current clip finishes & restart LLM');
+      else if (mode === 'now') toast('Pausing current video & restarting LLM…');
+      else if (mode === 'resume') toast('Pause cancelled; continuing full video batch');
+      updateToolChipVideoBtn(callId);
+      if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    } else {
+      toast('No active video batch to pause', true);
+    }
+  } catch (err) {
+    toast(`Failed to pause batch: ${err.message}`, true);
+  }
+}
+
+function formatVideoMeta(job) {
+  if (!job) return '';
+  const parts = [];
+  const elapsedMs = job.durationMs != null ? job.durationMs : (job.startedAt ? Math.max(0, Date.now() - job.startedAt) : null);
+  if (elapsedMs != null) parts.push(`Elapsed: ${fmtToolDuration(elapsedMs)}`);
+  if (!job.done && job.etaMs != null && job.etaMs > 0) parts.push(`ETA: ~${fmtToolDuration(job.etaMs)}`);
+  if (job.step != null && job.total != null) parts.push(`Step ${job.step}/${job.total}`);
+  if (job.jobId) parts.push(`Job: ${job.jobId}`);
+  return parts.join(' · ');
+}
+
+function renderVideoProgressModal() {
+  const dlg = $('#dlg-video-progress');
+  if (!dlg || !activeVideoModalId) return;
+  const job = videoJobs.get(activeVideoModalId);
+  if (!job) return;
+
+  const pct = Math.max(0, Math.min(100, Math.round(Number(job.progress) || 0)));
+  const icoEl = $('#vp-ico');
+  if (icoEl) icoEl.textContent = formatVideoToolIcon(job.tool);
+  $('#vp-title').textContent = formatVideoToolTitle(job.tool);
+
+  const progBox = dlg.querySelector('.vp-progress-box');
+  if (progBox) progBox.classList.toggle('hidden', !!job.isLlmTerminal);
+
+  const badge = $('#vp-badge');
+  badge.classList.remove('is-done', 'is-cancelled', 'is-error', 'is-paused');
+  if (job.isLlmTerminal) {
+    const active = !!(job.managedRunning || state.llmOnline);
+    badge.textContent = active ? 'Running' : 'Standby';
+    if (active) badge.classList.add('is-done');
+  } else if (job.cancelled) {
+    badge.textContent = 'Cancelled';
+    badge.classList.add('is-cancelled');
+  } else if (job.denied) {
+    badge.textContent = 'Denied';
+    badge.classList.add('is-error');
+  } else if (job.paused) {
+    badge.textContent = 'Paused';
+    badge.classList.add('is-paused');
+  } else if (job.error) {
+    badge.textContent = 'Failed';
+    badge.classList.add('is-error');
+  } else if (job.done) {
+    badge.textContent = 'Completed';
+    badge.classList.add('is-done');
+  } else if (job.pauseMode === 'after_current') {
+    badge.textContent = 'Pausing after current…';
+    badge.classList.add('is-paused');
+  } else if (job.pauseMode === 'now') {
+    badge.textContent = 'Pausing…';
+    badge.classList.add('is-paused');
+  } else {
+    badge.textContent = 'Running';
+  }
+
+  $('#vp-stage').textContent = job.stage || (job.done ? (job.paused ? 'Paused' : 'Completed') : 'Running…');
+  $('#vp-pct').textContent = `${pct}%`;
+
+  const barWrap = dlg.querySelector('.vp-bar');
+  if (barWrap) barWrap.setAttribute('aria-valuenow', String(pct));
+  const fill = $('#vp-bar-fill');
+  fill.style.width = `${pct}%`;
+  fill.classList.remove('is-running', 'is-done', 'is-cancelled', 'is-error', 'is-paused');
+  if (job.cancelled) fill.classList.add('is-cancelled');
+  else if (job.paused) fill.classList.add('is-paused');
+  else if (job.denied || job.error) fill.classList.add('is-error');
+  else if (job.done) fill.classList.add('is-done');
+  else fill.classList.add('is-running');
+
+  $('#vp-meta').textContent = formatVideoMeta(job);
+
+  const term = $('#vp-terminal');
+  const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
+  const nextText = job.logs.length
+    ? job.logs.join('\n')
+    : (job.isLlmTerminal
+      ? '(No integrated LLM server logs yet. Logs appear here when the server starts or restarts the LLM.)'
+      : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…'));
+  if (term.textContent !== nextText) {
+    term.textContent = nextText;
+    if (nearBottom) term.scrollTop = term.scrollHeight;
+  }
+
+  const cancelBtn = $('#btn-vp-cancel');
+  const pauseNowBtn = $('#btn-vp-pause-now');
+  const pauseAfterBtn = $('#btn-vp-pause-after');
+  const hideBtn = $('#btn-vp-hide');
+  const isRunningBatch = !job.isLlmTerminal && isBatchVideoTool(job.tool) && !job.done && !job.cancelled && !job.denied && !job.paused;
+  if (pauseNowBtn && pauseAfterBtn) {
+    pauseNowBtn.classList.toggle('hidden', !isRunningBatch);
+    pauseAfterBtn.classList.toggle('hidden', !isRunningBatch);
+    if (isRunningBatch) {
+      const isAfterQueued = job.pauseMode === 'after_current';
+      const isPausingNow = job.pauseMode === 'now';
+      pauseNowBtn.disabled = isPausingNow;
+      pauseNowBtn.textContent = isPausingNow ? 'Pausing…' : '⏸ Pause current';
+      pauseAfterBtn.disabled = isPausingNow;
+      pauseAfterBtn.textContent = isAfterQueued ? '▶ Resume queue' : '⏭ Pause after current';
+      pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
+    }
+  }
+  if (job.isLlmTerminal) {
+    const active = !!(job.managedRunning || state.llmOnline);
+    cancelBtn.disabled = !active;
+    cancelBtn.textContent = 'Stop LLM';
+    cancelBtn.classList.toggle('hidden', !active);
+    hideBtn.textContent = 'Close';
+  } else if (job.done || job.cancelled || job.denied || job.paused) {
+    cancelBtn.disabled = true;
+    cancelBtn.classList.add('hidden');
+    hideBtn.textContent = 'Close';
+  } else {
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Cancel generation';
+    cancelBtn.classList.remove('hidden');
+    hideBtn.textContent = 'Hide';
+  }
+}
+
+function openVideoProgressModal(callId, opts = {}) {
+  const dlg = $('#dlg-video-progress');
+  if (!dlg || !callId) return;
+  let job = videoJobs.get(callId);
+  if (!job) {
+    const chip = opts.chip || document.querySelector(`.tool-chip[data-call-id="${CSS.escape(callId)}"]`);
+    const toolName = chip?.querySelector('.tool-name')?.textContent || 'generate_video';
+    job = ensureVideoJob(callId, toolName);
+    const outPre = chip?.querySelector('.tool-out pre')?.textContent || '';
+    const isCancelled = chip?.classList.contains('is-cancelled');
+    const isDenied = chip?.classList.contains('is-denied');
+    const isDone = chip?.classList.contains('is-done');
+    if (isCancelled || isDenied || isDone) {
+      job.done = true;
+      job.cancelled = !!isCancelled;
+      job.denied = !!isDenied;
+      job.progress = isDone ? 100 : 0;
+      job.stage = isCancelled ? 'Cancelled' : (isDenied ? 'Denied' : 'Completed');
+      if (outPre) appendVideoJobLogs(job, outPre.split(/\r?\n/));
+    }
+  }
+  if (opts.userInitiated) job.userHidden = false;
+  if (job.userHidden && !opts.userInitiated) return;
+  activeVideoModalId = callId;
+  renderVideoProgressModal();
+  if (!dlg.open) {
+    dlg.showModal();
+    const term = $('#vp-terminal');
+    if (term) term.scrollTop = term.scrollHeight;
+  }
+}
+
+let llmLogEs = null;
+function closeLlmLogStream() {
+  if (llmLogEs) {
+    try { llmLogEs.close(); } catch {}
+    llmLogEs = null;
+  }
+}
+
+function openLlmTerminalModal() {
+  const callId = 'llm_server_terminal';
+  const job = ensureVideoJob(callId, 'llm_server_terminal');
+  job.isLlmTerminal = true;
+  job.userHidden = false;
+  closeLlmLogStream();
+  openVideoProgressModal(callId, { userInitiated: true });
+
+  const es = new EventSource('/api/settings/llm-logs/stream');
+  llmLogEs = es;
+  es.addEventListener('snapshot', (ev) => {
+    try {
+      const d = JSON.parse(ev.data || '{}');
+      job.logs = Array.isArray(d.logs) ? d.logs : [];
+      job.managedRunning = !!d.managedRunning;
+      if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    } catch {}
+  });
+  es.addEventListener('log', (ev) => {
+    try {
+      const d = JSON.parse(ev.data || '{}');
+      if (d.line) appendVideoJobLogs(job, [d.line]);
+      if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    } catch {}
+  });
+  es.addEventListener('error', () => {
+    // Let browser reconnect or close cleanly on hide
+  });
+}
+
+function hideVideoProgressModal() {
+  const dlg = $('#dlg-video-progress');
+  if (activeVideoModalId === 'llm_server_terminal') {
+    closeLlmLogStream();
+  } else if (activeVideoModalId) {
+    const job = videoJobs.get(activeVideoModalId);
+    if (job && !job.done && !job.cancelled && !job.denied) {
+      job.userHidden = true;
+    }
+  }
+  if (dlg?.open) dlg.close();
+}
+
 function buildToolChip(o) {
   if (isQuestionTool(o.name)) return buildChatQuestionWidget(o);
   if (isSubagentTool(o.name) || isPlanTool(o.name)) return el('span', { class: 'hidden' });
@@ -2192,11 +2781,18 @@ function buildToolChip(o) {
     title: 'Cancel this tool call and continue',
     onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); cancelToolCall(o.id, cancel); }
   }, 'cancel');
+  const termBtn = isVideoProgressTool(o.name) ? el('button', {
+    class: 'tool-term-btn',
+    type: 'button',
+    title: 'Show terminal output & progress',
+    onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); openVideoProgressModal(o.id, { userInitiated: true }); }
+  }, '📺 Terminal') : null;
   const summary = el('summary', {},
     el('span', { class: 'tool-ico' }, '🔌'),
     el('span', { class: 'tool-name' }, o.name || 'tool'),
     status,
     el('span', { class: 'tool-elapsed hidden' }),
+    termBtn,
     cancel
   );
   const argsBlock = o.argsText ? el('div', { class: 'tool-args' }, el('pre', {}, o.argsText)) : null;
@@ -2204,6 +2800,7 @@ function buildToolChip(o) {
   const chip = el('details', { class: 'tool-chip' }, summary, argsBlock, outBlock);
   if (o.id) chip.dataset.callId = o.id;
   applyToolState(chip, o);
+  if (isVideoProgressTool(o.name) && o.id) updateToolChipVideoBtn(o.id, chip);
   return chip;
 }
 
@@ -2220,9 +2817,10 @@ function applyToolState(chip, o) {
     chip.classList.add('is-running');
     status.textContent = 'running…';
     if (cancel) cancel.classList.remove('hidden');
-    // Live elapsed: stamp the start time so the ticker can count it up beside
-    // the card until the result arrives.
-    chip.dataset.startedAt = String(Date.now());
+    // Live elapsed: preserve the server's start time across page refreshes so
+    // the ticker resumes from the true elapsed duration instead of 0.0s.
+    const startedAt = Number(o.startedAt) || Number(chip.dataset.startedAt) || Date.now();
+    chip.dataset.startedAt = String(startedAt);
     bumpElapsedTicker();
   } else {
     delete chip.dataset.startedAt;
@@ -2286,6 +2884,13 @@ function tickElapsed() {
     const badge = step.querySelector('.trc-step-status');
     if (!badge) continue;
     badge.textContent = `⏳ running ${fmtToolDuration(Date.now() - Number(step.dataset.startedAt))}`;
+  }
+  if (activeVideoModalId && $('#dlg-video-progress')?.open) {
+    const job = videoJobs.get(activeVideoModalId);
+    if (job && !job.done && !job.cancelled && !job.denied) {
+      const metaEl = $('#vp-meta');
+      if (metaEl) metaEl.textContent = formatVideoMeta(job);
+    }
   }
   if (!chips.length && !steps.length && elapsedTicker) {
     clearInterval(elapsedTicker);
@@ -2462,7 +3067,76 @@ async function createFolder() {
 }
 
 /* ───────────────────────── Chat file manager ───────────────────────── */
-const fileBrowser = { path: '', root: '', parent: null };
+const fileBrowser = { path: '', root: '', parent: null, view: 'list', entries: [], previewImage: null };
+
+function setFilesView(mode) {
+  fileBrowser.view = mode === 'grid' ? 'grid' : 'list';
+  $('#btn-files-view-list')?.classList.toggle('active', fileBrowser.view === 'list');
+  $('#btn-files-view-grid')?.classList.toggle('active', fileBrowser.view === 'grid');
+  if (!fileBrowser.previewImage) renderFilesEntries();
+}
+
+function renderFilesEntries() {
+  const list = $('#files-list');
+  if (!list) return;
+  fileBrowser.previewImage = null;
+  list.classList.toggle('is-grid', fileBrowser.view === 'grid');
+  list.innerHTML = '';
+  const entries = fileBrowser.entries || [];
+  if (!entries.length) {
+    list.append(el('div', { class: 'muted' }, 'Empty folder'));
+    return;
+  }
+
+  for (const e of entries) {
+    const dlBtn = e.dir
+      ? el('a', { class: 'btn btn-ghost icon-btn', href: folderZipUrl(e.path), download: `${e.name}.zip`, title: `Download "${e.name}" folder as .zip` }, '⬇')
+      : el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), download: e.name, title: 'Download file' }, '⬇');
+
+    if (fileBrowser.view === 'grid') {
+      const openItem = e.dir ? () => browseFiles(e.path) : () => previewFile(e);
+      let media;
+      if (e.dir) {
+        media = el('span', { class: 'file-grid-ico' }, '📁');
+      } else if (PREVIEW_IMAGE.test(e.path)) {
+        media = el('img', { class: 'file-grid-thumb', src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' });
+      } else if (PREVIEW_VIDEO.test(e.path)) {
+        media = el('span', { class: 'file-grid-ico' }, '🎬');
+      } else {
+        media = el('span', { class: 'file-grid-ico' }, '📄');
+      }
+      const card = el('div', { class: 'file-grid-card' },
+        el('div', { class: 'file-grid-media', title: e.path, onclick: openItem }, media),
+        el('div', { class: 'file-grid-body' },
+          el('div', { class: 'file-grid-name', title: e.path, onclick: openItem }, e.name),
+          el('div', { class: 'file-grid-foot' },
+            el('span', { class: 'file-grid-meta' }, e.dir ? 'Folder' : fmtSize(e.size)),
+            el('span', { class: 'file-grid-acts' },
+              dlBtn,
+              el('button', { class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: () => renameEntry(e, card) }, '✎'),
+              el('button', { class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: (ev) => deleteEntry(e, ev.currentTarget) }, '🗑')
+            )
+          )
+        )
+      );
+      list.append(card);
+    } else {
+      const row = el('div', { class: 'file-row' },
+        el('span', { class: 'file-ico' }, e.dir ? '📁' : '📄'),
+        el('span', {
+          class: 'file-name', title: e.path,
+          onclick: e.dir ? () => browseFiles(e.path) : () => previewFile(e)
+        }, e.name),
+        el('span', { class: 'file-meta' }, e.dir ? '' : fmtSize(e.size)),
+        el('span', { class: 'file-acts' },
+          dlBtn,
+          el('button', { class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: () => renameEntry(e, row) }, '✎'),
+          el('button', { class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: (ev) => deleteEntry(e, ev.currentTarget) }, '🗑'))
+      );
+      list.append(row);
+    }
+  }
+}
 
 function filesError(msg) {
   const pre = $('#files-error');
@@ -2498,28 +3172,10 @@ async function browseFiles(p) {
     fileBrowser.path = r.path;
     fileBrowser.root = r.root;
     fileBrowser.parent = r.parent;
+    fileBrowser.entries = r.entries || [];
     $('#files-path').value = r.path;
     $('#files-count').textContent = `${r.entries.length}${r.truncated ? ` of ${r.total}` : ''} items`;
-    const list = $('#files-list');
-    list.innerHTML = '';
-    for (const e of r.entries) {
-      const row = el('div', { class: 'file-row' },
-        el('span', { class: 'file-ico' }, e.dir ? '📁' : '📄'),
-        el('span', {
-          class: 'file-name', title: e.path,
-          onclick: e.dir ? () => browseFiles(e.path) : () => previewFile(e)
-        }, e.name),
-        el('span', { class: 'file-meta' }, e.dir ? '' : fmtSize(e.size)),
-        el('span', { class: 'file-acts' },
-          e.dir
-            ? el('a', { class: 'btn btn-ghost icon-btn', href: folderZipUrl(e.path), download: `${e.name}.zip`, title: `Download "${e.name}" folder as .zip` }, '⬇')
-            : el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), download: e.name, title: 'Download file' }, '⬇'),
-          el('button', { class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: () => renameEntry(e, row) }, '✎'),
-          el('button', { class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: (ev) => deleteEntry(e, ev.currentTarget) }, '🗑'))
-      );
-      list.append(row);
-    }
-    if (!r.entries.length) list.append(el('div', { class: 'muted' }, 'Empty folder'));
+    renderFilesEntries();
     filesError('');
   } catch (e) {
     filesError(e.message);
@@ -2534,6 +3190,8 @@ const PREVIEW_HTML = /\.(html?|xhtml)$/i;
 async function previewFile(e) {
   filesError('');
   const list = $('#files-list');
+  list.classList.remove('is-grid');
+  fileBrowser.previewImage = null;
   const sizeSpan = el('span', { class: 'muted' }, fmtSize(e.size));
   const head = (extra = [], cv = null) =>
     el('div', { class: 'row file-preview-head' },
@@ -2544,6 +3202,7 @@ async function previewFile(e) {
       el('button', {
         class: 'btn',
         onclick: () => {
+          fileBrowser.previewImage = null;
           if (cv && typeof cv.isDirty === 'function' && cv.isDirty() && !confirm('You have unsaved changes. Discard and go back?')) return;
           browseFiles(fileBrowser.path);
         }
@@ -2554,8 +3213,22 @@ async function previewFile(e) {
   // Images are served inline by the raw endpoint; render them directly instead
   // of reading the binary through the JSON API.
   if (PREVIEW_IMAGE.test(e.path)) {
+    const imgs = (fileBrowser.entries || []).filter((x) => !x.dir && PREVIEW_IMAGE.test(x.path));
+    const idx = imgs.findIndex((x) => x.path === e.path);
+    const navExtras = [];
+    if (imgs.length > 1 && idx >= 0) {
+      const stepImage = (delta) => previewFile(imgs[(idx + delta + imgs.length) % imgs.length]);
+      fileBrowser.previewImage = { step: stepImage };
+      navExtras.push(
+        el('div', { class: 'file-preview-nav' },
+          el('button', { type: 'button', class: 'btn sm', id: 'btn-file-prev-img', title: 'Previous image (←)', onclick: () => stepImage(-1) }, '‹ Prev'),
+          el('span', { class: 'file-preview-counter', id: 'file-preview-counter' }, `${idx + 1} / ${imgs.length}`),
+          el('button', { type: 'button', class: 'btn sm', id: 'btn-file-next-img', title: 'Next image (→)', onclick: () => stepImage(1) }, 'Next ›')
+        )
+      );
+    }
     list.append(
-      el('div', { class: 'file-preview' }, head(),
+      el('div', { class: 'file-preview' }, head(navExtras),
         el('div', { class: 'file-preview-image' },
           el('img', { src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' })),
         el('div', { class: 'file-preview-upscale' },
@@ -2753,9 +3426,10 @@ async function uploadHere(file) {
     fr.readAsDataURL(file);
   });
   try {
+    const targetDir = (!fileBrowser.path && PREVIEW_IMAGE.test(file.name)) ? 'uploaded' : fileBrowser.path;
     await api(`/conversations/${state.currentId}/fs/upload`, {
       method: 'POST',
-      body: { path: pathJoin(fileBrowser.path, file.name), content_base64: b64 }
+      body: { path: pathJoin(targetDir, file.name), content_base64: b64 }
     });
     toast(`Uploaded ${file.name}`);
     await browseFiles(fileBrowser.path);
@@ -3112,7 +3786,7 @@ function noteToken(r) {
 function openRunStream(r) {  const url = `/api/chat/stream?conversation_id=${r.conversationId}&last_event_id=${r.lastEventId}`;
   const es = new EventSource(url);
   r.es = es;
-  for (const name of ['delta', 'reasoning', 'notice', 'tool_generating', 'tool_call', 'tool_result', 'tool_cancelled', 'tool_denied', 'tool_unavailable', 'file_created', 'question_prompt', 'question_resolved', 'compressed', 'title', 'stats', 'done', 'error', 'resync', 'idle']) {
+  for (const name of ['delta', 'reasoning', 'notice', 'tool_generating', 'tool_call', 'tool_progress', 'tool_result', 'tool_cancelled', 'tool_denied', 'tool_unavailable', 'file_created', 'question_prompt', 'question_resolved', 'compressed', 'title', 'stats', 'done', 'error', 'resync', 'idle']) {
     es.addEventListener(name, (e) => {
       // Track our cursor so a reconnect resumes in the right place. Events
       // without an id (resync/idle) must not zero the cursor.
@@ -3270,7 +3944,8 @@ function handleRunEvent(r, event, d) {
           title: d.arguments?.title || 'Sub-agent task',
           task: d.arguments?.task || '',
           workspace: d.arguments?.workspace || '',
-          tools: d.arguments?.tools || []
+          tools: d.arguments?.tools || [],
+          started_at: d.started_at
         });
       }
       scrollToBottomIfFollowing();
@@ -3293,21 +3968,73 @@ function handleRunEvent(r, event, d) {
         }
         const pre = argsBlock.querySelector('pre');
         if (pre && pre.textContent !== argsText) pre.textContent = argsText;
-        applyToolState(chip, { status: 'running' });
+        applyToolState(chip, { status: 'running', startedAt: d.started_at });
       }
     } else {
       chip = buildToolChip({
         id: d.id,
         name: d.name,
         argsText,
-        status: 'running'
+        status: 'running',
+        startedAt: d.started_at
       });
       bubble.append(chip);
     }
+    if (isVideoProgressTool(d.name) && d.id) {
+      const job = ensureVideoJob(d.id, d.name);
+      job.done = false;
+      job.cancelled = false;
+      job.denied = false;
+      job.error = false;
+      job.paused = false;
+      job.pauseMode = null;
+      if (Number(d.started_at)) job.startedAt = Number(d.started_at);
+      else if (!job.startedAt) job.startedAt = Date.now();
+      updateToolChipVideoBtn(d.id, chip);
+      if (!job.userHidden) openVideoProgressModal(d.id);
+    }
     scrollToBottomIfFollowing();
+  } else if (event === 'tool_progress') {
+    const job = ensureVideoJob(d.id, d.tool);
+    if (job) {
+      if (d.tool) job.tool = d.tool;
+      if (d.phase) job.phase = d.phase;
+      if (d.phase === 'paused') job.paused = true;
+      if ('pause_mode' in d) job.pauseMode = d.pause_mode || null;
+      if (Number(d.started_at)) job.startedAt = Number(d.started_at);
+      if (typeof d.progress === 'number' && !Number.isNaN(d.progress)) job.progress = d.progress;
+      if (d.status) job.stage = d.status;
+      else if (d.stage) job.stage = d.stage;
+      if (d.step != null) job.step = d.step;
+      if (d.total != null) job.total = d.total;
+      if (d.job_id) job.jobId = d.job_id;
+      if (typeof d.eta_ms === 'number') job.etaMs = d.eta_ms;
+      appendVideoJobLogs(job, d.logs);
+      const chip = findChip(bubble, d.id);
+      if (chip) {
+        if (chip.classList.contains('is-running') && Number(d.started_at)) {
+          chip.dataset.startedAt = String(d.started_at);
+        }
+        updateToolChipVideoBtn(d.id, chip);
+      }
+      const dlg = $('#dlg-video-progress');
+      if (!job.userHidden && !job.done && !job.cancelled && dlg && !dlg.open) {
+        openVideoProgressModal(d.id);
+      } else if (activeVideoModalId === d.id && dlg?.open) {
+        renderVideoProgressModal();
+      }
+    }
   } else if (event === 'tool_denied') {
     const chip = findChip(bubble, d.id);
     if (chip) applyToolState(chip, { status: 'denied' });
+    const job = videoJobs.get(d.id);
+    if (job) {
+      job.done = true;
+      job.denied = true;
+      job.stage = 'Denied by user';
+      updateToolChipVideoBtn(d.id, chip);
+      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    }
   } else if (event === 'tool_cancelled') {
     const card = bubble.querySelector('.task-roadmap-card');
     if (card) {
@@ -3323,6 +4050,16 @@ function handleRunEvent(r, event, d) {
     }
     const chip = findChip(bubble, d.id);
     if (chip) applyToolState(chip, { status: 'cancelled', durationMs: d.duration_ms });
+    const job = videoJobs.get(d.id);
+    if (job) {
+      job.done = true;
+      job.cancelled = true;
+      job.durationMs = d.duration_ms ?? job.durationMs;
+      job.stage = 'Cancelled by user';
+      appendVideoJobLogs(job, ['[cancelled] Generation cancelled by user.']);
+      updateToolChipVideoBtn(d.id, chip);
+      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    }
   } else if (event === 'tool_result') {
     const chip = findChip(bubble, d.id);
     if (chip && !chip.classList.contains('is-cancelled')) {
@@ -3331,7 +4068,26 @@ function handleRunEvent(r, event, d) {
         durationMs: d.duration_ms,
         resultText: typeof d.result === 'string' ? d.result : JSON.stringify(d.result, null, 2)
       });
-    } else {
+    }
+    const job = videoJobs.get(d.id);
+    if (job) {
+      const wasCancelled = !!d.cancelled || job.cancelled || !!chip?.classList.contains('is-cancelled');
+      job.done = true;
+      job.cancelled = wasCancelled;
+      job.durationMs = d.duration_ms ?? job.durationMs;
+      if (!wasCancelled) {
+        const resultStr = typeof d.result === 'string' ? d.result : JSON.stringify(d.result ?? '');
+        const failed = /^"?Error\b/i.test(resultStr.trim());
+        const wasPaused = job.paused || /^"?Video batch paused\b/i.test(resultStr.trim());
+        job.paused = wasPaused;
+        job.error = failed;
+        if (!failed && !wasPaused) job.progress = 100;
+        job.stage = failed ? 'Failed' : (wasPaused ? (job.stage || 'Paused') : 'Completed');
+      }
+      updateToolChipVideoBtn(d.id, chip);
+      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+    }
+    if (!chip || chip.classList.contains('is-cancelled')) {
       const card = bubble.querySelector('.task-roadmap-card');
       if (card) {
         const step = card.querySelector(`.trc-step-item[data-call-id="${d.id}"]`);
@@ -3818,9 +4574,12 @@ async function uploadAttachments() {
         failed.push(a.name);
         continue;
       }
+      const uploadPath = (a.kind === 'image' || PREVIEW_IMAGE.test(a.name))
+        ? `uploaded/${a.name}`
+        : a.name;
       const entry = await api(`/conversations/${state.currentId}/fs/upload`, {
         method: 'POST',
-        body: { path: a.name, content_base64: b64 }
+        body: { path: uploadPath, content_base64: b64 }
       });
       entry.attachmentKind = a.kind; // not in the server entry; used to label images
       saved.push(entry);
@@ -3916,6 +4675,7 @@ async function refreshHealth() {
     // Read-only ping: available to every signed-in user, unlike the admin-only
     // settings test (which accepts unsaved base URLs/keys).
     const r = await api('/settings/health');
+    state.llmOnline = !!r.ok;
     if (r.ok) {
       pill.innerHTML = `<span class="dot dot-green"></span><span>${r.modelCount} model${r.modelCount === 1 ? '' : 's'} online</span>`;
       if (r.models?.length) fillModelOptions(r.models);
@@ -5418,6 +6178,13 @@ function wire() {
   };
   $('#btn-files-root').onclick = () => browseFiles('');
   $('#btn-files-refresh').onclick = () => browseFiles(fileBrowser.path);
+  $('#btn-files-view-list')?.addEventListener('click', () => setFilesView('list'));
+  $('#btn-files-view-grid')?.addEventListener('click', () => setFilesView('grid'));
+  $('#dlg-files')?.addEventListener('keydown', (e) => {
+    if (!fileBrowser.previewImage) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); fileBrowser.previewImage.step(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); fileBrowser.previewImage.step(1); }
+  });
   $('#btn-files-mkdir').onclick = mkdirHere;
   $('#files-new').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -5432,8 +6199,9 @@ function wire() {
     e.target.value = '';
   };
 
-  // restart AI server button in sidebar
+  // restart AI server & integrated LLM terminal button in sidebar
   $('#btn-restart-server')?.addEventListener('click', restartAiServer);
+  $('#btn-llm-terminal')?.addEventListener('click', openLlmTerminalModal);
 
   // prompts
   if ($('#btn-open-prompts')) {
@@ -5525,7 +6293,7 @@ function wire() {
       e.preventDefault();
       newConversation();
     }
-    if (e.key === 'Escape' && state.streaming) stopStreaming();
+    if (e.key === 'Escape' && state.streaming && !$('#dlg-video-progress')?.open) stopStreaming();
     if (e.key === 'Escape') hideUserMenu();
   });
 
@@ -5544,6 +6312,64 @@ function wire() {
   $('#nu-create').addEventListener('click', createUser);
   $('#change-password-form').addEventListener('submit', changePassword);
   $('#btn-change-password').addEventListener('click', () => { hideUserMenu(); $('#dlg-change-password').showModal(); });
+
+  // ── Video progress & terminal dialog ──
+  $('#btn-vp-close').addEventListener('click', hideVideoProgressModal);
+  $('#btn-vp-hide').addEventListener('click', hideVideoProgressModal);
+  $('#dlg-video-progress').addEventListener('cancel', (e) => {
+    e.preventDefault();
+    hideVideoProgressModal();
+  });
+  $('#btn-vp-copy').addEventListener('click', async () => {
+    const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
+    const text = job?.logs?.length ? job.logs.join('\n') : ($('#vp-terminal')?.textContent || '');
+    toast((await copyText(text)) ? 'Terminal logs copied' : 'Copy failed');
+  });
+  $('#btn-vp-pause-now').addEventListener('click', () => {
+    if (!activeVideoModalId) return;
+    pauseVideoBatch(activeVideoModalId, 'now');
+  });
+  $('#btn-vp-pause-after').addEventListener('click', () => {
+    if (!activeVideoModalId) return;
+    const job = videoJobs.get(activeVideoModalId);
+    const nextMode = job?.pauseMode === 'after_current' ? 'resume' : 'after_current';
+    pauseVideoBatch(activeVideoModalId, nextMode);
+  });
+  $('#btn-vp-cancel').addEventListener('click', async () => {
+    if (!activeVideoModalId) return;
+    const btn = $('#btn-vp-cancel');
+    const job = videoJobs.get(activeVideoModalId);
+    if (job?.isLlmTerminal) {
+      btn.disabled = true;
+      btn.textContent = 'Stopping LLM…';
+      try {
+        await api('/settings/stop-ai-server', { method: 'POST' });
+        state.llmOnline = false;
+        job.managedRunning = false;
+        renderVideoProgressModal();
+        refreshHealth();
+        toast('LLM server stopped');
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Stop LLM';
+        toast(`Failed to stop LLM server: ${err.message}`, true);
+      }
+      return;
+    }
+    if (typeof job?.cancelFn === 'function') {
+      btn.disabled = true;
+      btn.textContent = 'Cancelling…';
+      try {
+        await job.cancelFn();
+      } catch {
+        btn.disabled = false;
+        btn.textContent = 'Cancel';
+        toast('Could not cancel the job', true);
+      }
+      return;
+    }
+    await cancelToolCall(activeVideoModalId, btn);
+  });
 }
 
 async function init() {

@@ -1,0 +1,885 @@
+/**
+ * Integration tests for `qwen_image__generate_images_batch` and
+ * `minimax_video__generate_videos_batch`:
+ *   - Runs all batch items against ONE gufo server instance (no restarts between items)
+ *   - Chains previous outputs ($PREV, $ITEM_0, use_prev_output)
+ *   - Chains previous video's last frame (use_prev_last_frame, $PREV_LAST_FRAME)
+ *   - Merges all generated clips into a single combined MP4 via ffmpeg
+ *
+ * Run: node test/batch-media.mjs
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risrigpt-batch-'));
+const dbPath = path.join(tmpDir, 'test.db');
+const workDir = path.join(tmpDir, 'workspace');
+const imgModelDir = path.join(tmpDir, 'img-model');
+const vidModelDir = path.join(tmpDir, 'vid-model');
+const upscalerDir = path.join(tmpDir, 'upscaler-seedvr2');
+const jobsDir = path.join(tmpDir, 'jobs');
+const manifestPath = path.join(vidModelDir, 'manifest.json');
+const imgStartsLog = path.join(tmpDir, 'img-starts.log');
+const vidStartsLog = path.join(tmpDir, 'vid-starts.log');
+const vidReqsLog = path.join(tmpDir, 'vid-reqs.log');
+const vidCancelLog = path.join(tmpDir, 'vid-cancels.log');
+const vidDelayFile = path.join(tmpDir, 'vid-delay.txt');
+const vidUpscalesLog = path.join(tmpDir, 'vid-upscales.log');
+
+fs.mkdirSync(workDir, { recursive: true });
+fs.mkdirSync(imgModelDir, { recursive: true });
+fs.mkdirSync(vidModelDir, { recursive: true });
+fs.mkdirSync(upscalerDir, { recursive: true });
+fs.mkdirSync(jobsDir, { recursive: true });
+fs.writeFileSync(path.join(imgModelDir, 'model_index.json'), '{}');
+fs.writeFileSync(path.join(vidModelDir, 'model_index.json'), '{}');
+fs.writeFileSync(path.join(upscalerDir, 'seedvr2_ema_3b_bf16.safetensors'), 'stub');
+fs.writeFileSync(path.join(upscalerDir, 'ema_vae_fp16.safetensors'), 'stub');
+fs.writeFileSync(manifestPath, '{}');
+
+function makeColorPng(r, g, b, w = 32, h = 32) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const tb = Buffer.from(type, 'ascii');
+    const crcBuf = Buffer.alloc(4); crcBuf.writeUInt32BE(crc32(Buffer.concat([tb, data])), 0);
+    return Buffer.concat([len, tb, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 2;
+  const rowLen = 1 + w * 3;
+  const raw = Buffer.alloc(rowLen * h);
+  for (let y = 0; y < h; y++) {
+    const off = y * rowLen;
+    raw[off] = 0;
+    for (let x = 0; x < w; x++) {
+      raw[off + 1 + x * 3] = r;
+      raw[off + 2 + x * 3] = g;
+      raw[off + 3 + x * 3] = b;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
+const samplePngB64 = makeColorPng(200, 90, 90).toString('base64');
+
+// Generate a real 0.4s MP4 using ffmpeg for the mock video server so extractVideoFrame + merge work for real!
+const realClipPath = path.join(tmpDir, 'stub.mp4');
+execFileSync('ffmpeg', [
+  '-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc=duration=0.4:size=64x64:rate=10',
+  '-pix_fmt', 'yuv420p', realClipPath
+], { windowsHide: true });
+
+const realUpscaledClipPath = path.join(tmpDir, 'stub-upscaled.mp4');
+execFileSync('ffmpeg', [
+  '-y', '-hide_banner', '-loglevel', 'error',
+  '-f', 'lavfi', '-i', 'testsrc=duration=0.4:size=128x128:rate=10',
+  '-pix_fmt', 'yuv420p', realUpscaledClipPath
+], { windowsHide: true });
+
+// Mock gufo binary supporting `serve image`, `serve ... video`, and one-shot `video` upscale
+const mockGufoScript = path.join(tmpDir, 'mock-gufo.mjs');
+fs.writeFileSync(mockGufoScript, `
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+if (args[0] === 'video') {
+  const argVal = (flag) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] ? args[idx + 1] : '';
+  };
+  const outPath = argVal('--output');
+  const preset = argVal('--preset');
+  const steps = argVal('--steps');
+  const variant = args[args.length - 1] || '';
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.copyFileSync(${JSON.stringify(realUpscaledClipPath)}, outPath);
+  fs.appendFileSync(${JSON.stringify(vidUpscalesLog)}, JSON.stringify({ variant, preset, steps, outPath }) + '\\n');
+  console.log('[mock-seedvr2] Upscaled 100%');
+  process.exit(0);
+}
+let port = 19992;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--port' && args[i + 1]) port = Number(args[i + 1]);
+}
+const isVideo = args.includes('video');
+fs.appendFileSync(isVideo ? ${JSON.stringify(vidStartsLog)} : ${JSON.stringify(imgStartsLog)}, 'start\\n');
+
+let seq = 0;
+const jobs = new Map();
+const clipBuf = fs.readFileSync(${JSON.stringify(realClipPath)});
+
+const srv = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  if (req.method === 'GET' && url.pathname === '/ready') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+  if (!isVideo && req.method === 'POST' && (url.pathname === '/v1/images/generations' || url.pathname === '/v1/images/edits')) {
+    for await (const _ of req) {}
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ data: [{ b64_json: ${JSON.stringify(samplePngB64)} }] }));
+  }
+  if (isVideo && req.method === 'POST' && url.pathname === '/v1/videos') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const ct = String(req.headers['content-type'] || '');
+    if (ct.includes('application/json')) {
+      const j = JSON.parse(body);
+      fs.appendFileSync(${JSON.stringify(vidReqsLog)}, JSON.stringify({
+        hasFirstFrame: false,
+        hasLastFrame: false,
+        hasRef0: false,
+        hasRef1: false,
+        hasRef2: false,
+        size: j.size ?? null,
+        seconds: j.seconds != null ? String(j.seconds) : null,
+        steps: j.steps != null ? String(j.steps) : null,
+        cfg_scale: j.gufo?.cfg_scale != null ? String(j.gufo.cfg_scale) : null,
+        disable_teacache: j.gufo?.disable_teacache ?? null,
+        negative_prompt: j.negative_prompt ?? null,
+        prompt: j.prompt ?? null
+      }) + '\\n');
+    } else {
+      const field = (name) => {
+        const m = body.match(new RegExp('name="' + name + '"\\\\r\\\\n\\\\r\\\\n([\\\\s\\\\S]*?)\\\\r\\\\n--'));
+        return m ? m[1] : null;
+      };
+      const gufoRaw = field('gufo');
+      const gufo = gufoRaw ? JSON.parse(gufoRaw) : {};
+      fs.appendFileSync(${JSON.stringify(vidReqsLog)}, JSON.stringify({
+        hasFirstFrame: body.includes('name="first_frame"'),
+        hasLastFrame: body.includes('name="last_frame"'),
+        hasRef0: body.includes('name="reference_0"'),
+        hasRef1: body.includes('name="reference_1"'),
+        hasRef2: body.includes('name="reference_2"'),
+        size: field('size'),
+        seconds: field('seconds'),
+        steps: field('steps'),
+        cfg_scale: gufo.cfg_scale != null ? String(gufo.cfg_scale) : field('cfg_scale'),
+        disable_teacache: gufo.disable_teacache ?? null,
+        negative_prompt: field('negative_prompt'),
+        prompt: field('prompt')
+      }) + '\\n');
+    }
+    const id = 'bvid_' + (++seq);
+    let delayMs = 0;
+    try { delayMs = Number(fs.readFileSync(${JSON.stringify(vidDelayFile)}, 'utf8').trim()) || 0; } catch {}
+    jobs.set(id, { id, readyAt: Date.now() + delayMs, cancelled: false });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id, status: delayMs > 0 ? 'in_progress' : 'completed', progress: delayMs > 0 ? 15 : 100 }));
+  }
+  const mStatus = /^\\/v1\\/videos\\/([^/]+)$/.exec(url.pathname);
+  if (isVideo && mStatus && req.method === 'DELETE') {
+    const j = jobs.get(mStatus[1]);
+    if (j) j.cancelled = true;
+    fs.appendFileSync(${JSON.stringify(vidCancelLog)}, mStatus[1] + '\\n');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id: mStatus[1], deleted: true }));
+  }
+  if (isVideo && mStatus && req.method === 'GET') {
+    const j = jobs.get(mStatus[1]);
+    const done = !j || Date.now() >= j.readyAt;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      id: mStatus[1],
+      status: done ? 'completed' : 'in_progress',
+      progress: done ? 100 : 45,
+      checkpoint_stage: done ? 'done' : 'denoising'
+    }));
+  }
+  const mContent = /^\\/v1\\/videos\\/([^/]+)\\/content$/.exec(url.pathname);
+  if (isVideo && mContent && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(clipBuf.length) });
+    return res.end(clipBuf);
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, '127.0.0.1');
+setTimeout(() => process.exit(0), 60000).unref();
+`);
+
+const mockGufoExe = path.join(tmpDir, process.platform === 'win32' ? 'mock-gufo.cmd' : 'mock-gufo.sh');
+if (process.platform === 'win32') {
+  fs.writeFileSync(mockGufoExe, `@echo off\r\n"${process.execPath}" "${mockGufoScript}" %*\r\n`);
+} else {
+  fs.writeFileSync(mockGufoExe, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockGufoScript}" "$@"\n`);
+  fs.chmodSync(mockGufoExe, 0o755);
+}
+
+process.env.DB_PATH = dbPath;
+process.env.AUTH_DISABLED = '1';
+process.env.RISRIGPT_LLM_MANAGE = '0';
+process.env.RISRIGPT_IMAGE_EXE = mockGufoExe;
+process.env.RISRIGPT_VIDEO_EXE = mockGufoExe;
+process.env.RISRIGPT_IMAGE_MODEL_DIR = imgModelDir;
+process.env.RISRIGPT_VIDEO_MODEL_DIR = vidModelDir;
+process.env.RISRIGPT_VIDEO_MANIFEST = manifestPath;
+process.env.RISRIGPT_VIDEO_JOBS_ROOT = jobsDir;
+process.env.RISRIGPT_UPSCALER_DIR = upscalerDir;
+
+const { initDb } = await import('../server/db.js');
+initDb();
+const { BUILTIN_SERVERS } = await import('../server/services/builtin/index.js');
+const { runWithPolicy, describeCall } = await import('../server/services/builtin/policy.js');
+const {
+  formatMiniMaxH3Prompt,
+  buildVideoRequest,
+  extractVideoFrame,
+  exportIntermediateClip,
+  mergeVideoFiles,
+  requestBatchPause,
+  getVideoBatchStatus
+} = await import('../server/services/builtin/videoServer.js');
+
+let passed = 0;
+let failed = 0;
+function check(label, ok, extra = '') {
+  if (ok) { passed++; console.log(`  \u2713 ${label}`); }
+  else { failed++; console.log(`  \u2717 ${label}${extra ? `\n      ${String(extra).split('\n').join('\n      ')}` : ''}`); }
+}
+
+const policy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: workDir };
+
+try {
+  console.log('\n== 1. Two-step batch tool registration, old tool removal, & describeCall ==');
+  const imgBatchTool = BUILTIN_SERVERS.qwen_image.tools.find((t) => t.name === 'generate_images_batch');
+  const legacyVidBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'generate_videos_batch');
+  const addBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'add_to_video_batch');
+  const insertBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'insert_to_video_batch');
+  const viewBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'view_video_batch');
+  const removeBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'remove_from_video_batch');
+  const processBatchTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'process_video_batch');
+  check('qwen_image__generate_images_batch registered', !!imgBatchTool);
+  check('legacy minimax_video__generate_videos_batch removed altogether', !legacyVidBatchTool);
+  check('all 5 two-step video batch tools registered (add, insert, view, remove, process)',
+    !!addBatchTool && !!insertBatchTool && !!viewBatchTool && !!removeBatchTool && !!processBatchTool && viewBatchTool.readOnly === true);
+
+  const itemProps = addBatchTool.inputSchema.properties;
+  check('add_to_video_batch declares single-item params including pose_continuation_image & no standalone Ref2VA section fields',
+    addBatchTool.inputSchema.required.includes('prompt')
+    && !('items' in itemProps)
+    && ['id', 'prompt', 'reference_images', 'first_frame', 'last_frame', 'pose_continuation_image', 'path', 'seconds', 'size', 'steps', 'cfg'].every((k) => k in itemProps)
+    && !('subject_definitions' in itemProps)
+    && !('summary' in itemProps)
+    && !('retention_analysis' in itemProps)
+    && !('detailed_description' in itemProps)
+    && !('integrated_multimodal_description' in itemProps)
+    && !('overall_soundscape' in itemProps)
+    && !('non_diegetic_music' in itemProps));
+
+  const formattedSingle = formatMiniMaxH3Prompt({
+    prompt: 'subject_definitions: None.\nsummary: [text-to-video] Sunset ocean.\nretention_analysis: None.\ndetailed_description: Cinematic style.\n[Shot 1] Wide shot, sunset over calm ocean.\noverall_soundscape: Gentle waves lapping.\nnon_diegetic_music: Slow acoustic guitar.'
+  });
+  check('formatMiniMaxH3Prompt normalizes 6 Ref2VA sections into header:\\nbody separated by \\n\\n',
+    formattedSingle === 'subject_definitions:\nNone.\n\nsummary:\n[text-to-video] Sunset ocean.\n\nretention_analysis:\nNone.\n\ndetailed_description:\nCinematic style.\n[Shot 1] Wide shot, sunset over calm ocean.\n\noverall_soundscape:\nGentle waves lapping.\n\nnon_diegetic_music:\nSlow acoustic guitar.',
+    formattedSingle);
+
+  await runWithPolicy(policy, async () => {
+    const refImg = path.join(workDir, 'ref-alias.png');
+    const poseImg = path.join(workDir, 'pose-ref.png');
+    fs.writeFileSync(refImg, Buffer.from(samplePngB64, 'base64'));
+    fs.writeFileSync(poseImg, Buffer.from(samplePngB64, 'base64'));
+    const built = buildVideoRequest({
+      prompt: formattedSingle,
+      resolution: '320x576',
+      duration: 10,
+      steps: 12,
+      cfg: 3.5,
+      ref_images: ['ref-alias.png'],
+      pose_continuation_image: 'pose-ref.png'
+    });
+    check('buildVideoRequest maps resolution/duration/cfg/ref_images & pose_continuation_image accurately',
+      built.payload.size === '320x576'
+      && built.payload.seconds === 10
+      && built.payload.steps === 12
+      && built.payload.gufo?.cfg_scale === 3.5
+      && built.files.some((f) => f.field === 'reference_0')
+      && built.files.some((f) => f.field === 'reference_1')
+      && built.payload.prompt.includes('<Picture 2> is the pose continuation reference'),
+      JSON.stringify({ payload: built.payload, fileFields: built.files.map((f) => f.field) }));
+  });
+
+  const dImg = describeCall('qwen_image__generate_images_batch', { items: [{ prompt: 'one' }, { prompt: 'two' }] });
+  const dAdd = describeCall('minimax_video__add_to_video_batch', { prompt: 'a', pose_continuation_image: 'pose-ref.png' });
+  const dIns = describeCall('minimax_video__insert_to_video_batch', { index: 2, prompt: 'b' });
+  const dProc = describeCall('minimax_video__process_video_batch', { merge: true });
+  check('describeCall formats image batch & new video batch queue tools',
+    dImg.title.includes('2 images')
+    && dAdd.title.includes('Add 1 clip') && dAdd.extra.includes('pose_continuation')
+    && dIns.title.includes('#2')
+    && dProc.title.includes('Process video batch') && dProc.extra.includes('merged MP4'));
+
+  await runWithPolicy(policy, async () => {
+    let itemsArrErr = null;
+    try { await addBatchTool.handler({ items: [{ prompt: 'a' }] }); } catch (e) { itemsArrErr = e; }
+    check('add_to_video_batch rejects "items" array (enforces 1 item per call)',
+      itemsArrErr && /ONE video item/i.test(itemsArrErr.message), itemsArrErr?.message);
+
+    let picErr = null;
+    try {
+      await addBatchTool.handler({
+        prompt: 'At 0.00 seconds, <Picture 1> is referenced. [Shot 1] A car.'
+      });
+    } catch (e) { picErr = e; }
+    check('rejects <Picture 1> in batch item when no ref image/first_frame/pose_continuation is attached',
+      picErr && /no image\/index was attached/i.test(picErr.message), picErr?.message);
+  });
+
+  console.log('\n== 2. Image batch runs 3 items on ONE gufo session with prev refs ==');
+  await runWithPolicy(policy, async () => {
+    const out = await imgBatchTool.handler({
+      items: [
+        { prompt: 'first shot', path: 'ai_images/b1.png' },
+        { prompt: 'edit previous', use_prev_output: true, path: 'ai_images/b2.png' },
+        { prompt: 'combine <image1> and <image2>', images: ['$ITEM_0', '$PREV'], path: 'ai_images/b3.png' }
+      ]
+    });
+    const imgStarts = fs.readFileSync(imgStartsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    check('image gufo server started ONCE for all 3 items', imgStarts.length === 1, `starts=${imgStarts.length}`);
+    check('all 3 batch images created in ai_images/',
+      fs.existsSync(path.join(workDir, 'ai_images', 'b1.png'))
+      && fs.existsSync(path.join(workDir, 'ai_images', 'b2.png'))
+      && fs.existsSync(path.join(workDir, 'ai_images', 'b3.png')),
+      out);
+  });
+
+  console.log('\n== 3. Two-step video batch queue (add/insert/view/remove), per-chat isolation, index refs, pose continuation, & process ==');
+  const workDir2 = path.join(tmpDir, 'work-chat-2');
+  fs.mkdirSync(workDir2, { recursive: true });
+  const policy2 = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: workDir2 };
+
+  await runWithPolicy(policy, async () => {
+    const p1 = 'subject_definitions: None.\nsummary: [text-to-video] Opening scene.\nretention_analysis: None.\ndetailed_description: Live-action style.\n[Shot 1] Opening scene.\noverall_soundscape: Wind.\nnon_diegetic_music: N/A';
+    const p2 = 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Continues from last frame.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - opening state.\ndetailed_description:\nLive-action style.\n[Shot 1] The shot begins from <Picture 1> and pushes in slowly.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A';
+    const pTemp = 'subject_definitions: None.\nsummary: [text-to-video] Temp clip to remove.\nretention_analysis: None.\ndetailed_description: Style.\n[Shot 1] Temp.\noverall_soundscape: Wind.\nnon_diegetic_music: N/A';
+    const p3 = 'subject_definitions:\n<Subject 1> is the car in <Picture 1>.\n<Picture 2> is a reference from clip 2.\n<Picture 3> is the pose continuation from clip 1.\n<Picture 4> is the first frame of [Shot 1].\n<Picture 5> is the last frame of [Shot 1].\nsummary:\n[reference generation + keyframe completion] Uses index refs in all 4 fields.\nretention_analysis:\n<Subject 1> (appears in [Shot 1]): fully_preserved - car appearance.\ndetailed_description:\nLive-action style.\n[Shot 1] Begins from <Picture 4> with <Subject 1> continuing pose <Picture 3> to <Picture 5>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A';
+
+    const rAdd1 = await addBatchTool.handler({ id: 'clip_one', prompt: p1, resolution: '320x576', duration: 10, steps: 10, cfg: 3, path: 'ai_videos/v1.mp4' });
+    const rAdd3 = await addBatchTool.handler({
+      id: 'clip_three',
+      prompt: p3,
+      reference_images: ['ref-alias.png', 2],
+      pose_continuation_image: '#1',
+      first_frame: '$ITEM_1_LAST_FRAME',
+      last_frame: 2,
+      seconds: 5,
+      size: '320x576',
+      steps: 30,
+      cfg: 1,
+      path: 'ai_videos/v3.mp4'
+    });
+    const rIns2 = await insertBatchTool.handler({ index: 2, id: 'clip_two', prompt: p2, use_prev_last_frame: true, path: 'ai_videos/v2.mp4' });
+    const rInsTemp = await insertBatchTool.handler({ index: 2, id: 'clip_temp', prompt: pTemp, path: 'ai_videos/temp.mp4' });
+    const viewMid = await viewBatchTool.handler({});
+    const rRemTemp = await removeBatchTool.handler({ index: 2 });
+    const viewAfter = await viewBatchTool.handler({});
+
+    check('add_to_video_batch, insert_to_video_batch, view_video_batch, & remove_from_video_batch manage 1-based serial indices cleanly',
+      rAdd1.includes('#1')
+      && rAdd3.includes('#2')
+      && rIns2.includes('#2')
+      && rInsTemp.includes('#2')
+      && viewMid.includes('#2 (pending) [clip_temp]')
+      && viewMid.includes('#3 (pending) [clip_two]')
+      && viewMid.includes('#4 (pending) [clip_three]')
+      && rRemTemp.includes('Removed item #2')
+      && !viewAfter.includes('[clip_temp]')
+      && viewAfter.includes('#1 (pending) [clip_one]')
+      && viewAfter.includes('#2 (pending) [clip_two]')
+      && viewAfter.includes('#3 (pending) [clip_three]'),
+      JSON.stringify({ rAdd1, rIns2, rRemTemp, viewAfter }));
+
+    // Verify per-chat isolation
+    await runWithPolicy(policy2, async () => {
+      const otherView = await viewBatchTool.handler({});
+      check('video batch queue is strictly isolated per chat',
+        otherView.includes('queue is empty') && !otherView.includes('clip_one'),
+        otherView);
+    });
+
+    const out = await processBatchTool.handler({
+      enable_teacache: true,
+      size: '512x512',
+      seconds: 5,
+      steps: 8,
+      cfg_scale: 5,
+      merge: true,
+      merged_path: 'ai_videos/merged.mp4'
+    });
+    const topProps = processBatchTool.inputSchema.properties;
+    check('process_video_batch schema exposes merge/upscale/defaults cleanly',
+      ['upscale', 'upscale_model', 'upscale_scale', 'merge', 'merged_path', 'intermediate_codec', 'duration', 'seconds', 'resolution', 'size', 'steps', 'cfg', 'cfg_scale', 'enable_teacache', 'high_quality'].every((k) => k in topProps));
+
+    const vidStarts = fs.readFileSync(vidStartsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    const reqs = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const mergedAbs = path.join(workDir, 'ai_videos', 'merged.mp4');
+    check('process_video_batch starts gufo ONCE for all 3 queued clips', vidStarts.length === 1, `starts=${vidStarts.length}`);
+    check('item overrides, cfg=1/cfg=3, enable_teacache=true, & Ref2VA 6-section prompt forwarded accurately',
+      reqs.length === 3
+      && reqs[0].size === '320x576' && reqs[0].seconds === '10' && reqs[0].steps === '10' && reqs[0].cfg_scale === '3'
+      && reqs[0].disable_teacache === false
+      && reqs[0].prompt?.includes('\n\nsummary:\n')
+      && reqs[0].prompt?.includes('\n\nretention_analysis:\n')
+      && reqs[0].prompt?.includes('\n\ndetailed_description:\n')
+      && reqs[0].prompt?.includes('\n\noverall_soundscape:\n')
+      && reqs[0].prompt?.includes('\n\nnon_diegetic_music:\n')
+      && reqs[1].size === '512x512' && reqs[1].seconds === '5' && reqs[1].cfg_scale === '5' && reqs[1].disable_teacache === false
+      && reqs[2].size === '320x576' && reqs[2].seconds === '5' && reqs[2].steps === '30' && reqs[2].cfg_scale === null && reqs[2].disable_teacache === false,
+      JSON.stringify(reqs));
+    check('index references work in reference_images, first_frame, last_frame, AND pose_continuation_image',
+      reqs.length === 3
+      && !reqs[0].hasFirstFrame
+      && reqs[1].hasFirstFrame
+      && reqs[2].hasFirstFrame
+      && reqs[2].hasLastFrame
+      && reqs[2].hasRef0
+      && reqs[2].hasRef1
+      && reqs[2].hasRef2
+      && out.includes('[clip_one]'),
+      JSON.stringify({ reqs, out }));
+    check('all 3 clips AND merged.mp4 exist and merged.mp4 is larger than single clip',
+      fs.existsSync(path.join(workDir, 'ai_videos', 'v1.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'v2.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'v3.mp4'))
+      && fs.existsSync(mergedAbs)
+      && fs.statSync(mergedAbs).size > fs.statSync(realClipPath).size,
+      out);
+    check('.tmp/ stores extracted lossless PNG chaining frames',
+      fs.existsSync(path.join(workDir, '.tmp')) && fs.readdirSync(path.join(workDir, '.tmp')).some((f) => f.endsWith('.png')));
+
+    // Video file passed directly to pose_continuation_image auto-extracts lossless .png last frame
+    await removeBatchTool.handler({ all: true });
+    fs.writeFileSync(vidReqsLog, '');
+    await addBatchTool.handler({
+      id: 'video_pose_clip',
+      prompt: 'subject_definitions:\n<Subject 1> in <Picture 1>.\nsummary:\n[reference generation] Video pose continuation.\nretention_analysis:\n<Subject 1>: fully_preserved - ok.\ndetailed_description:\nVertical style.\n[Shot 1] <Subject 1> continues pose.\noverall_soundscape:\nRoom tone.\nnon_diegetic_music:\nN/A',
+      reference_images: ['ref-alias.png'],
+      pose_continuation_image: 'ai_videos/v1.mp4',
+      path: 'ai_videos/v_pose.mp4'
+    });
+    await processBatchTool.handler({
+      duration: 7,
+      resolution: '320x576',
+      steps: 20,
+      cfg: 2.5,
+      negative_prompt: 'waxy skin, text',
+      merge: false
+    });
+    const poseReqs = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    check('video file in pose_continuation_image auto-extracts lossless .png last frame and inherits process defaults',
+      poseReqs.length === 1
+      && poseReqs[0].size === '320x576'
+      && poseReqs[0].seconds === '7'
+      && poseReqs[0].steps === '20'
+      && poseReqs[0].cfg_scale === '2.5'
+      && poseReqs[0].negative_prompt === 'waxy skin, text'
+      && poseReqs[0].hasRef0
+      && poseReqs[0].hasRef1,
+      JSON.stringify(poseReqs));
+  });
+
+  console.log('\n== 4. Standalone merge_videos tool (matching & mismatched streams) ==');
+  const mergeTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'merge_videos');
+  check('minimax_video__merge_videos registered', !!mergeTool && mergeTool.inputSchema.required.includes('videos'));
+  const dMerge = describeCall('minimax_video__merge_videos', { videos: ['ai_videos/v1.mp4', 'ai_videos/v2.mp4'], path: 'ai_videos/final.mp4' });
+  check('describeCall formats merge_videos',
+    dMerge.title.includes('2 videos') && dMerge.detail.includes('v1.mp4') && dMerge.extra.includes('final.mp4'),
+    JSON.stringify(dMerge));
+
+  await runWithPolicy(policy, async () => {
+    let minErr = null;
+    try { await mergeTool.handler({ videos: ['ai_videos/v1.mp4'] }); } catch (e) { minErr = e; }
+    check('rejects < 2 videos', minErr && /at least 2/i.test(minErr.message), minErr?.message);
+
+    const vidStartsBefore = fs.readFileSync(vidStartsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).length;
+    const outSame = await mergeTool.handler({
+      videos: ['ai_videos/v1.mp4', 'ai_videos/v2.mp4'],
+      path: 'ai_videos/manual-merge.mp4'
+    });
+    const vidStartsAfter = fs.readFileSync(vidStartsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).length;
+    const manualAbs = path.join(workDir, 'ai_videos', 'manual-merge.mp4');
+    check('merges 2 matching clips cleanly without touching gufo server',
+      fs.existsSync(manualAbs)
+      && fs.statSync(manualAbs).size > fs.statSync(realClipPath).size
+      && vidStartsAfter === vidStartsBefore
+      && outSame.includes('ai_videos/manual-merge.mp4'),
+      outSame);
+
+    const wideWithAudio = path.join(workDir, 'ai_videos', 'wide-audio.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=0.4:size=96x64:rate=10',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4',
+      '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-c:a', 'aac', wideWithAudio
+    ], { windowsHide: true });
+
+    const outMixed = await mergeTool.handler({
+      videos: ['ai_videos/v1.mp4', 'ai_videos/wide-audio.mp4']
+    });
+    const defaultMergedRel = /Merged 2 video\(s\) into (ai_videos\/merged-video-[^\s]+\.mp4)/.exec(outMixed)?.[1];
+    check('merges mismatched resolution + silent/audio clips into default ai_videos/ path',
+      !!defaultMergedRel
+      && fs.existsSync(path.join(workDir, defaultMergedRel))
+      && outMixed.includes('[reencode]'),
+      outMixed);
+  });
+
+  console.log('\n== 5. Last-frame color correction & anti-waxy detail restoration ==');
+  const getLastTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'get_last_frame');
+  check('get_last_frame & process_video_batch schemas expose anchor / restore controls',
+    !!getLastTool?.inputSchema?.properties?.anchor
+    && !!getLastTool?.inputSchema?.properties?.restore
+    && !!processBatchTool?.inputSchema?.properties?.restore_last_frame
+    && !!addBatchTool?.inputSchema?.properties?.restore_last_frame);
+
+  await runWithPolicy(policy, async () => {
+    // Generate textured warm anchor PNG & color-shifted blurry ("waxy") MP4 via ffmpeg + Python
+    const anchorPng = path.join(workDir, 'warm-anchor.png');
+    const degradedMp4 = path.join(workDir, 'ai_videos', 'drifted-waxy.mp4');
+    execFileSync('python', ['-c', `
+import cv2, numpy as np
+y, x = np.mgrid[0:128, 0:128].astype(np.float32)
+# Fine pore-like micro-texture + warm skin-tone gradient (BGR)
+tex = (np.sin(x * 1.4) * np.cos(y * 1.4) * 14.0 + np.sin(x * 0.45 + y * 0.35) * 20.0)
+b = np.clip(115 + 0.25 * x + tex, 20, 240)
+g = np.clip(138 + 0.25 * x + tex, 20, 240)
+r = np.clip(178 + 0.25 * x + tex, 20, 245)
+cv2.imwrite(${JSON.stringify(anchorPng)}, np.stack([b, g, r], axis=-1).astype(np.uint8))
+`], { windowsHide: true });
+
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-loop', '1', '-i', anchorPng, '-t', '0.3',
+      '-vf', 'gblur=sigma=1.6,colorchannelmixer=rr=0.78:gg=0.84:bb=1.18,eq=contrast=0.82:brightness=-0.05',
+      '-pix_fmt', 'yuv420p', '-c:v', 'libx264', degradedMp4
+    ], { windowsHide: true });
+
+    const rawOut = await extractVideoFrame({ video: 'ai_videos/drifted-waxy.mp4', which: 'last', path: '.tmp/raw-last.png', restore: false });
+    const fixOut = await getLastTool.handler({ video: 'ai_videos/drifted-waxy.mp4', anchor: 'warm-anchor.png', path: '.tmp/restored-last.png' });
+
+    const metricsJson = execFileSync('python', ['-c', `
+import json, cv2
+def m(p):
+    img = cv2.imread(p)
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    lap = float(cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
+    return {'L': float(lab[:,:,0].mean()), 'A': float(lab[:,:,1].mean()), 'B': float(lab[:,:,2].mean()), 'lap': lap}
+print(json.dumps({'anchor': m(${JSON.stringify(anchorPng)}), 'raw': m(${JSON.stringify(rawOut.outAbs)}), 'restored': m(${JSON.stringify(path.join(workDir, '.tmp', 'restored-last.png'))})}))
+`], { encoding: 'utf8', windowsHide: true });
+    const metrics = JSON.parse(metricsJson);
+    const rawColorErr = Math.abs(metrics.raw.B - metrics.anchor.B) + Math.abs(metrics.raw.A - metrics.anchor.A) + Math.abs(metrics.raw.L - metrics.anchor.L);
+    const fixColorErr = Math.abs(metrics.restored.B - metrics.anchor.B) + Math.abs(metrics.restored.A - metrics.anchor.A) + Math.abs(metrics.restored.L - metrics.anchor.L);
+    check('extractVideoFrame / get_last_frame restores LAB color cast & sharpens blurry waxy last frame',
+      fixOut.includes('restored')
+      && rawColorErr > 15
+      && fixColorErr < rawColorErr * 0.35
+      && metrics.restored.lap > metrics.raw.lap * 1.4,
+      JSON.stringify({ fixOut, metrics, rawColorErr, fixColorErr }));
+  });
+
+  console.log('\n== 6. Optional pre-merge SeedVR2 upscaling in process_video_batch & merge_videos ==');
+  check('process_video_batch and merge_videos declare upscale options (disabled by default)',
+    ['upscale', 'upscale_model', 'upscale_scale', 'upscale_target_height', 'upscale_steps', 'upscale_seed'].every((k) =>
+      (k in processBatchTool.inputSchema.properties)
+      && (k in mergeTool.inputSchema.properties)));
+  const dBatchUp = describeCall('minimax_video__process_video_batch', {
+    upscale: true, upscale_scale: 4, merge: true
+  });
+  const dMergeUp = describeCall('minimax_video__merge_videos', {
+    videos: ['ai_videos/v1.mp4', 'ai_videos/v2.mp4'], upscale: true, upscale_scale: 2
+  });
+  check('describeCall highlights SeedVR2 pre-merge upscaling when enabled',
+    dBatchUp.extra.includes('SeedVR2 4x upscale') && dMergeUp.extra.includes('SeedVR2 2x upscale before merge'),
+    JSON.stringify({ dBatchUp, dMergeUp }));
+
+  await runWithPolicy(policy, async () => {
+    fs.writeFileSync(vidUpscalesLog, '');
+    const outNoUp = await mergeTool.handler({
+      videos: ['ai_videos/v1.mp4', 'ai_videos/v2.mp4'],
+      path: 'ai_videos/no-upscale-merge.mp4'
+    });
+    const noUpCount = fs.readFileSync(vidUpscalesLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).length;
+    check('merge_videos with default upscale=false runs zero SeedVR2 upscales',
+      noUpCount === 0 && fs.existsSync(path.join(workDir, 'ai_videos', 'no-upscale-merge.mp4')),
+      outNoUp);
+
+    await removeBatchTool.handler({ all: true });
+    await addBatchTool.handler({ id: 'up_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/u1.mp4' });
+    await addBatchTool.handler({ id: 'up_2', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/u2.mp4' });
+    const outBatchUp = await processBatchTool.handler({
+      upscale: true,
+      upscale_model: '3b',
+      upscale_scale: 2,
+      upscale_steps: 4,
+      merge: true,
+      merged_path: 'ai_videos/batch-upscaled-merged.mp4'
+    });
+    const batchUpLogs = fs.readFileSync(vidUpscalesLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    const batchMergedProbe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams',
+      path.join(workDir, 'ai_videos', 'batch-upscaled-merged.mp4')
+    ], { encoding: 'utf8', windowsHide: true }));
+    const batchMergedStream = batchMergedProbe.streams?.find((s) => s.codec_type === 'video');
+    check('process_video_batch upscales each clip before merge when upscale=true',
+      batchUpLogs.length === 2
+      && batchUpLogs.every((x) => x.variant === 'seedvr2-3b' && x.preset === '2x' && x.steps === '4')
+      && batchMergedStream?.width === 128 && batchMergedStream?.height === 128
+      && outBatchUp.includes('upscaled:'),
+      JSON.stringify({ batchUpLogs, batchMergedStream, outBatchUp }));
+
+    fs.writeFileSync(vidUpscalesLog, '');
+    const outMergeUp = await mergeTool.handler({
+      videos: ['ai_videos/v1.mp4', 'ai_videos/v2.mp4'],
+      upscale: true,
+      upscale_model: '7b',
+      upscale_scale: 4,
+      upscale_steps: 6,
+      path: 'ai_videos/manual-upscaled-merge.mp4'
+    });
+    const mergeUpLogs = fs.readFileSync(vidUpscalesLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    const manualMergedProbe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams',
+      path.join(workDir, 'ai_videos', 'manual-upscaled-merge.mp4')
+    ], { encoding: 'utf8', windowsHide: true }));
+    const manualMergedStream = manualMergedProbe.streams?.find((s) => s.codec_type === 'video');
+    check('merge_videos upscales each clip with requested SeedVR2 model/scale before merge when upscale=true',
+      mergeUpLogs.length === 2
+      && mergeUpLogs.every((x) => x.variant === 'seedvr2-7b' && x.preset === '4x' && x.steps === '6')
+      && manualMergedStream?.width === 128 && manualMergedStream?.height === 128
+      && outMergeUp.includes('Upscaled 2 clip(s)'),
+      JSON.stringify({ mergeUpLogs, manualMergedStream, outMergeUp }));
+  });
+
+  console.log('\n== 7. Lossless PNG handoffs, dark-dress anti-halo/deblock, & FFV1/CRF-10 intermediate clips ==');
+  await runWithPolicy(policy, async () => {
+    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const jpgCoercedFirst = await extractVideoFrame({ video: 'ai_videos/v1.mp4', which: 'first', path: '.tmp/forced-handoff.jpg' });
+    const jpgCoercedLast = await getLastTool.handler({ video: 'ai_videos/v1.mp4', path: '.tmp/forced-last.jpeg' });
+    check('extractVideoFrame & get_last_frame coerce .jpg/.jpeg paths to lossless .png',
+      jpgCoercedFirst.outRel.endsWith('.png')
+      && fs.existsSync(jpgCoercedFirst.outAbs)
+      && fs.readFileSync(jpgCoercedFirst.outAbs).subarray(0, 8).equals(pngSig)
+      && !fs.existsSync(path.join(workDir, '.tmp', 'forced-handoff.jpg'))
+      && jpgCoercedLast.includes('.tmp/forced-last.png')
+      && fs.readFileSync(path.join(workDir, '.tmp', 'forced-last.png')).subarray(0, 8).equals(pngSig),
+      JSON.stringify({ jpgCoercedFirst, jpgCoercedLast }));
+
+    // Dark-dress gradient + crisp bright edge -> H.264 encode -> extract + restore -> verify smooth shadows & no halo overshoot
+    const darkAnchor = path.join(workDir, 'dark-dress-anchor.png');
+    const darkClip = path.join(workDir, 'ai_videos', 'dark-dress.mp4');
+    execFileSync('python', ['-c', `
+import cv2, numpy as np
+h, w = 160, 160
+img = np.zeros((h, w, 3), dtype=np.float32)
+# Bright shoulder/skin on left 55px, smooth dark charcoal-black dress gradient on right 105px (RGB ~14..38)
+y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+skin_b = np.full((h, w), 165.0)
+skin_g = np.full((h, w), 192.0)
+skin_r = np.full((h, w), 228.0)
+dress_l = 16.0 + 18.0 * (x / w) + 4.0 * np.sin(y * 0.04)
+mask = (x >= 56).astype(np.float32)
+img[:, :, 0] = skin_b * (1 - mask) + dress_l * mask
+img[:, :, 1] = skin_g * (1 - mask) + dress_l * mask
+img[:, :, 2] = skin_r * (1 - mask) + (dress_l + 2.0) * mask
+cv2.imwrite(${JSON.stringify(darkAnchor)}, np.clip(np.round(img), 0, 255).astype(np.uint8))
+`], { windowsHide: true });
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error', '-loop', '1', '-i', darkAnchor, '-t', '0.3',
+      '-vf', 'colorchannelmixer=rr=0.95:gg=0.98:bb=1.05',
+      '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-crf', '18', darkClip
+    ], { windowsHide: true });
+
+    const darkRestored = await extractVideoFrame({
+      video: 'ai_videos/dark-dress.mp4',
+      which: 'last',
+      anchor: 'dark-dress-anchor.png',
+      path: '.tmp/dark-dress-restored.png',
+      restore: true
+    });
+    const darkStats = JSON.parse(execFileSync('python', ['-c', `
+import json, cv2, numpy as np
+im = cv2.imread(${JSON.stringify(darkRestored.outAbs)})
+gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)
+# Measure smoothness inside dark dress (columns 70..145, well away from step edge at x=56)
+dress = gray[16:144, 70:145]
+dress_lap = float(cv2.Laplacian(dress, cv2.CV_32F).var())
+# Edge halo check: look for overshoot brighter than shoulder max (>235) or bright halo bump right next to boundary (x=48..55 vs x=10..40)
+shoulder_interior_max = float(gray[16:144, 10:40].max())
+edge_left_max = float(gray[16:144, 48:56].max())
+dress_min_edge = float(gray[16:144, 57:64].min())
+dress_interior_min = float(gray[16:144, 70:145].min())
+print(json.dumps({
+    'dress_lap': dress_lap,
+    'bright_overshoot': edge_left_max - shoulder_interior_max,
+    'dark_undershoot': dress_interior_min - dress_min_edge
+}))
+`], { encoding: 'utf8', windowsHide: true }));
+    check('dark-dress restored PNG stays smooth without macroblocking or bright/dark edge halos',
+      fs.readFileSync(darkRestored.outAbs).subarray(0, 8).equals(pngSig)
+      && darkStats.dress_lap < 3.5
+      && darkStats.bright_overshoot < 2.5
+      && darkStats.dark_undershoot < 2.5,
+      JSON.stringify({ darkRestored, darkStats }));
+
+    // Export intermediate FFV1 MKV and CRF-10 MP4, stitch into final CRF-18 MP4
+    const ffv1Clip = await exportIntermediateClip({ src: 'ai_videos/v1.mp4', path: '.tmp/interm-1.mkv', codec: 'ffv1' });
+    const ffv1Clip2 = await exportIntermediateClip({ src: 'ai_videos/v2.mp4', path: '.tmp/interm-2.mkv', codec: 'ffv1' });
+    const crf10Clip = await exportIntermediateClip({ src: 'ai_videos/v1.mp4', path: '.tmp/interm-crf10.mp4', codec: 'crf10' });
+    const ffv1Probe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams', ffv1Clip.abs
+    ], { encoding: 'utf8', windowsHide: true }));
+    const ffv1Final = await mergeVideoFiles({
+      videos: ['.tmp/interm-1.mkv', '.tmp/interm-2.mkv'],
+      path: 'ai_videos/final-from-ffv1.mp4'
+    });
+    const ffv1FinalProbe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams', ffv1Final.abs
+    ], { encoding: 'utf8', windowsHide: true }));
+    check('exportIntermediateClip (-c:v ffv1 / -crf 10) & mergeVideoFiles compresses to final H.264 MP4 only after stitch',
+      ffv1Probe.streams?.find((s) => s.codec_type === 'video')?.codec_name === 'ffv1'
+      && fs.existsSync(crf10Clip.abs) && crf10Clip.codec === 'crf10'
+      && fs.existsSync(ffv1Clip2.abs)
+      && ffv1Final.method === 'reencode'
+      && ffv1FinalProbe.streams?.find((s) => s.codec_type === 'video')?.codec_name === 'h264',
+      JSON.stringify({ ffv1Codec: ffv1Probe.streams?.[0]?.codec_name, crf10Bytes: crf10Clip.bytes, ffv1Final }));
+
+    // process_video_batch with intermediate_codec='ffv1'
+    await removeBatchTool.handler({ all: true });
+    await addBatchTool.handler({ id: 'ff1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/b_ff1.mp4' });
+    await addBatchTool.handler({ id: 'ff2', prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 2.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - continuing.\ndetailed_description:\nStyle.\n[Shot 1] Two.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', use_prev_last_frame: true, path: 'ai_videos/b_ff2.mp4' });
+    const outFfv1Batch = await processBatchTool.handler({
+      intermediate_codec: 'ffv1',
+      merge: true,
+      merged_path: 'ai_videos/batch-ffv1-final.mp4'
+    });
+    const tmpFilesAfterFfv1 = fs.readdirSync(path.join(workDir, '.tmp'));
+    const batchIntermMkvLeft = tmpFilesAfterFfv1.some((f) => f.startsWith('batch-interm-') && f.endsWith('.mkv'));
+    const ffv1LastFramePng = tmpFilesAfterFfv1.find((f) => f.startsWith('batch-interm-') && f.endsWith('.png'));
+    const batchFfv1FinalProbe = JSON.parse(execFileSync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams',
+      path.join(workDir, 'ai_videos', 'batch-ffv1-final.mp4')
+    ], { encoding: 'utf8', windowsHide: true }));
+    check('process_video_batch intermediate_codec="ffv1" chains lossless PNG frames and compresses only on final stitch',
+      outFfv1Batch.includes('Merged video:')
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'batch-ffv1-final.mp4'))
+      && !batchIntermMkvLeft
+      && !!ffv1LastFramePng
+      && fs.readFileSync(path.join(workDir, '.tmp', ffv1LastFramePng)).subarray(0, 8).equals(pngSig)
+      && batchFfv1FinalProbe.streams?.find((s) => s.codec_type === 'video')?.codec_name === 'h264',
+      JSON.stringify({ tmpFilesAfterFfv1, outFfv1Batch }));
+  });
+
+  console.log('\n== 8. Batch pause modes: "Pause after current" (no gufo abort) & "Pause current" (immediate abort) + Resume ==');
+  await runWithPolicy(policy, async () => {
+    const scopeKey = `dir:${path.resolve(workDir).toLowerCase()}`;
+    await removeBatchTool.handler({ all: true });
+    await addBatchTool.handler({ id: 'pa_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pa1.mp4' });
+    await addBatchTool.handler({ id: 'pa_2', prompt: 'subject_definitions:\n<Picture 1> is the pose continuation.\nsummary:\n[reference generation] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', pose_continuation_image: 1, path: 'ai_videos/pa2.mp4' });
+
+    fs.writeFileSync(vidReqsLog, '');
+    fs.writeFileSync(vidCancelLog, '');
+    fs.writeFileSync(vidDelayFile, '900');
+    const runAfterPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pa-merged.mp4' });
+    // Wait until clip #1 is actively submitted to gufo, then request pause after current (must NOT abort gufo!)
+    let pauseAfterRes = { applied: false };
+    for (let t = 0; t < 40; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      const reqLines = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      if (getVideoBatchStatus({ scopeKey }).running && reqLines.length >= 1) {
+        pauseAfterRes = requestBatchPause({ scopeKey, mode: 'after_current' });
+        break;
+      }
+    }
+    const outPauseAfter = await runAfterPromise;
+    const cancelsAfter = fs.readFileSync(vidCancelLog, 'utf8').trim();
+    const stAfter = getVideoBatchStatus({ scopeKey });
+    check('Pause after current lets gufo finish clip #1 untouched (zero DELETE calls), leaves clip #2 pending, and restarts LLM',
+      pauseAfterRes.applied === true
+      && pauseAfterRes.pause_mode === 'after_current'
+      && cancelsAfter === ''
+      && outPauseAfter.includes('paused after clip #1 finished')
+      && outPauseAfter.includes('LLM server was restarted')
+      && stAfter.items.length === 2
+      && stAfter.items[0].status === 'done'
+      && stAfter.items[1].status === 'pending'
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa1.mp4'))
+      && !fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4')),
+      JSON.stringify({ pauseAfterRes, cancelsAfter, stAfter, outPauseAfter }));
+
+    // Resume the paused batch: clip #1 skipped, clip #2 generated referencing #1's last frame, both merged!
+    fs.writeFileSync(vidDelayFile, '0');
+    const outResumed = await processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pa-merged.mp4' });
+    check('Resuming paused batch skips done clip #1, generates clip #2 with index ref, and merges all clips',
+      outResumed.includes('[previously done]')
+      && outResumed.includes('1 newly generated')
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa-merged.mp4')),
+      outResumed);
+
+    // Pause current (immediate): cancels active gufo job via DELETE, reverts clip #1 to pending, restarts LLM
+    await removeBatchTool.handler({ all: true });
+    await addBatchTool.handler({ id: 'pn_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pn1.mp4' });
+    await addBatchTool.handler({ id: 'pn_2', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pn2.mp4' });
+    fs.writeFileSync(vidReqsLog, '');
+    fs.writeFileSync(vidCancelLog, '');
+    fs.writeFileSync(vidDelayFile, '3000');
+    const runNowPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pn-merged.mp4' });
+    let pauseNowRes = { applied: false };
+    for (let t = 0; t < 40; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      const reqLines = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      if (getVideoBatchStatus({ scopeKey }).running && reqLines.length >= 1) {
+        await new Promise((r) => setTimeout(r, 150));
+        pauseNowRes = requestBatchPause({ scopeKey, mode: 'now' });
+        break;
+      }
+    }
+    const outPauseNow = await runNowPromise;
+    fs.writeFileSync(vidDelayFile, '0');
+    const cancelsNow = fs.readFileSync(vidCancelLog, 'utf8').trim();
+    const stNow = getVideoBatchStatus({ scopeKey });
+    check('Pause current stops active clip immediately, keeps item #1 and #2 pending in queue, and restarts LLM',
+      pauseNowRes.applied === true
+      && pauseNowRes.pause_mode === 'now'
+      && cancelsNow.length > 0
+      && outPauseNow.includes('paused during clip #1')
+      && outPauseNow.includes('LLM server was restarted')
+      && stNow.items.length === 2
+      && stNow.items[0].status === 'pending'
+      && stNow.items[1].status === 'pending'
+      && !fs.existsSync(path.join(workDir, 'ai_videos', 'pn1.mp4')),
+      JSON.stringify({ pauseNowRes, cancelsNow, stNow, outPauseNow }));
+  });
+} finally {
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

@@ -1616,6 +1616,444 @@ Status: **done**.
 - **Static-only UI change → page reload** (remember a server restart is still
   needed if not already restarted after the earlier server-side changes).
 
+### 2026-12-07 — MiniMax H3 prompt guide & video progress terminal dialog
+
+> "white generation prompt for video_generation follow the guide.
+> [MiniMax H3 Prompt Guide: Templates & Writing Examples](https://minimax-h3.app/prompt-guide)
+> and when video_generation is in progress show the terminal is dialog along with preogress bar and allow to cancel.
+> the dialog can be hidden and reopended from the button beside mcp_tool_card card
+> the server is current running, so do not distrub it for now. i will let you know when it it okcay to closer the server and rebuild."
+
+Status: **done**.
+
+- **MiniMax H3 Prompt Guide rules & schemas** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Added and exported `MINIMAX_H3_PROMPT_RULES` encoding the official MiniMax H3
+    3-block template (`integrated_multimodal_description`, `overall_soundscape`,
+    `non_diegetic_music`), time-sliced scene breakdown, `<d>[Language] (tone) ... </d>`
+    dialogue tags, double-quoted `"TEXT"` formatting, and camera/motion phrasing.
+  - Updated `generate_video` and `edit_video` descriptions/parameter schemas to
+    instruct models to follow `MINIMAX_H3_PROMPT_RULES`.
+- **Live SSE terminal logs, progress bar, hide/reopen, & cancellation** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [videoServer.js](server/services/builtin/videoServer.js), [index.html](public/index.html), [styles.css](public/styles.css), [app.js](public/app.js)):
+  - Added `createProgressReporter(toolName)` using lazy `currentTurnContext`,
+    ANSI stripping, and 120 ms / 20-line batching to emit `tool_progress` SSE
+    events during `generate_video`, `edit_video`, and `upscale_video`.
+  - Updated `withGpuExclusive()` to take `{ onLog, signal }`, abort cleanly before
+    suspending/restarting LLM, and stream GPU/LLM logs; added `DELETE /v1/videos/{id}`
+    and `abortableSleep()` on cancel; added `spawnExecutable()` so `.cmd`/`.bat`
+    mock executables work via `cmd.exe /d /c` in tests.
+  - Added `#dlg-video-progress` dialog (stage, progress bar, elapsed/ETA/job ID,
+    scrollable terminal output, `Copy logs`, `Hide` / `Close`, and `Cancel generation`),
+    plus the `📺 Terminal` button beside `.tool-chip` showing live `%` and
+    reopening the dialog anytime (including finished/cancelled history).
+- **Left the user's running port-3000 app server & LLM server untouched.**
+- Verified (`node --check` clean on `gpuMedia.js`, `videoServer.js`, `app.js`,
+  `test/video-progress-and-prompt.mjs`; `test/video-progress-and-prompt.mjs`: **15
+  passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **31 passed, 0 failed**;
+  `test/tool-cancel.mjs`: **7 passed, 0 failed**; `test/builtin-tools.mjs`: **59
+  passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; Chrome headless UI
+  test `verify-video-progress-ui.mjs`: **8 passed, 0 failed**, visually inspected
+  dark, light, hidden-chip, and cancelled screenshots).
+- **Requires a server restart + page reload** when the user is ready.
+
+### 2026-12-07 — Extract first and last frame MCP tools
+
+> "also add mcp tools get last and first frame from the last generate or the added video."
+
+Status: **done**.
+
+- Added `get_first_frame` and `get_last_frame` tools to `minimax_video` ([videoServer.js](server/services/builtin/videoServer.js)) plus `describeCall` labels ([policy.js](server/services/builtin/policy.js)).
+- Both tools accept optional `video` and `path` (`.png`/`.jpg`/`.webp`), extract via CPU `ffmpeg` without stopping the LLM server, and when `video` is omitted auto-resolve the newest video between the tracked last generated/edited/upscaled video (`lastVideoByWorkdir`) and video files in the chat folder (`findLatestVideoInDir`).
+- Verified (`node --check` clean; `test/video-and-llm-lifecycle.mjs` **37 passed, 0 failed** including real `ffmpeg` explicit + auto-resolved extraction and empty-folder `PolicyError`; `test/video-progress-and-prompt.mjs` **15 passed, 0 failed**; `test/builtin-tools.mjs` **59 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-07 — Live terminal & progress dialog for image gen/edit and image/video upscaling
+
+> "when image/video upscaling is in progress add a visual and a button to view terminal
+> add terminal for image same as video."
+
+Status: **done**.
+
+- **Shared progress reporter & helpers** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [videoServer.js](server/services/builtin/videoServer.js)):
+  - Centralized `makeAbortError`, `ANSI_RE`, `spawnExecutable`, `pipeLines`, `abortableSleep`, `parseProgressFromLine`, and `createProgressReporter(toolName, explicit?)` in `gpuMedia.js` (supporting both chat-turn `currentTurnContext()` and explicit REST SSE emitters).
+- **Image MCP tools (`qwen_image`) & SeedVR2 upscaling** ([imageServer.js](server/services/builtin/imageServer.js), [files.js](server/routes/files.js)):
+  - `generate_image`, `edit_image`, and `upscaleImage()` now stream `stdout`/`stderr` terminal logs and parsed step/percentage progress via `tool_progress` SSE and support mid-flight cancellation (`killChild` + abortable HTTP request).
+  - `POST /api/conversations/:id/fs/upscale` supports SSE streaming (`stream: true` or `Accept: text/event-stream`) while preserving plain JSON responses for existing callers, and `POST /api/conversations/:id/fs/upscale/cancel` cancels active SeedVR2 image/video upscale jobs.
+- **UI progress visual, `📺 Terminal` buttons, & shared modal** ([index.html](public/index.html), [styles.css](public/styles.css), [app.js](public/app.js)):
+  - Extended `#dlg-video-progress` and `.tool-chip .tool-term-btn` to `generate_image` and `edit_image` (`🎨` icon) as well as `upscale_image` / `upscale_video` (`⬆` icon).
+  - `upscaleBtn()` renders an inline progress visual (`.upscale-live-visual` bar + `%`) and `📺 Terminal` button (`.upscale-term-btn`) right beside the image/video upscale controls, auto-opens the shared terminal dialog, and lets users hide/reopen or cancel upscaling.
+- Verified (`node --check` clean on `gpuMedia.js`, `videoServer.js`, `imageServer.js`, `files.js`, `app.js`; `verify-image-upscale-terminal-ui.mjs`: **9 passed, 0 failed** with inspected screenshots; `test/video-and-llm-lifecycle.mjs`: **37 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **15 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-07 — Integrated LLM terminal beside status indicator & Files browser thumbnails + prev/next
+
+> "hide the llm terminal and inegrate it in add. the terminal button will show up beside "1 model online" label near setting button.
+> in files browser allow to view ins thumbnails. And on image open allow to next and preveius images if any."
+
+Status: **done**.
+
+- **Hidden LLM launcher + integrated terminal** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [settings.js](server/routes/settings.js), [index.html](public/index.html), [styles.css](public/styles.css), [app.js](public/app.js)):
+  - Updated `spawnLlmProcess()` (`cmd.exe /d /c` with `detached: false`, `windowsHide: true`) and `launchLlmServer()` so both `restartLlmServer()` and `POST /api/settings/restart-ai-server` run the LLM script hidden (no popup window) and pipe `stdout`/`stderr` into an in-memory 2000-line buffer (`getLlmLogs`, `subscribeLlmLogs`, `clearLlmLogs`).
+  - Added `/api/settings/llm-logs`, `/api/settings/llm-logs/stream` (SSE), and `/api/settings/llm-logs/clear`.
+  - Added `#btn-llm-terminal` (`📺`) right beside `#server-status` (`"N models online"`) above Settings in the sidebar, opening `#dlg-video-progress` in **LLM Server Terminal** mode (`🖥`).
+- **Files browser thumbnails & image Prev/Next navigation** ([index.html](public/index.html), [styles.css](public/styles.css), [app.js](public/app.js)):
+  - Added `☰ List` / `🖼 Thumbnails` toggle (`#btn-files-view-list`, `#btn-files-view-grid`) and `.file-grid-card` thumbnail grid in `#dlg-files`.
+  - Updated `previewFile()` for images to render `‹ Prev`, `N / M` counter, and `Next ›` buttons (plus `ArrowLeft` / `ArrowRight` keyboard navigation) across images in the current folder.
+- Verified (`node --check` clean on `gpuMedia.js`, `settings.js`, `app.js`; `verify-llm-term-and-files.mjs`: **9 passed, 0 failed** with inspected screenshots `llm-terminal-modal.png`, `files-thumbnails-grid.png`, `files-image-nav.png`; `test/video-and-llm-lifecycle.mjs`: **37 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Image downscale/crop/face detection tools & complete gufo options
+
+> "in qwen image add tool to scale image down and option to crop image and face detection.
+>
+> in video/image gen add all options of gufo allows llm to know what each option does and what are the accpeted values."
+
+Status: **done**.
+
+- **`qwen_image` image utility tools** ([imageServer.js](server/services/builtin/imageServer.js), [policy.js](server/services/builtin/policy.js)):
+  - Added `scale_image` (`scale`, `width`, `height`, `max_side`, `resample` `'lanczos'|'bicubic'|'bilinear'|'nearest'`), `crop_image` (`{x,y,width,height}` or `{left,top,right,bottom}` + `normalized`), and `detect_faces` (OpenCV Haar cascade returning face boxes, centers, `padded_box`, optional `draw_boxes` / `crop_faces`), all running on CPU without stopping the LLM server, plus `describeCall` entries.
+- **Complete `gufo` options & documented schemas** ([imageServer.js](server/services/builtin/imageServer.js), [videoServer.js](server/services/builtin/videoServer.js)):
+  - `qwen_image` (`generate_image`, `edit_image`): added img2img `image` path input on `generate_image`, `size="auto"` support, `guidance_scale` alias, and full parameter ranges/defaults in descriptions & schemas (`size`, `ratio`, `steps` incl. Turbo 8-step rule, `guidance_scale`, `negative_prompt`, `strength`, `seed`, `n`, `background`, `loras`).
+  - `minimax_video` (`generate_video`, `edit_video`): added `GUFO_VIDEO_EXTRA_PROPS` + validation in `buildVideoRequest()` covering all `POST /v1/videos` `gufo` fields (`frames`, `lock_resolution`, `active_blocks`, `reuse_interval`, `step_reuse`, `vae_fp32`, `ref_token_upscale`, `ref_min_long_edge`, `ref_max_vision_tokens`, `disable_teacache`, `dense_attention`, `hf_detail_boost`, `hf_detail_start_ratio`, `face_refine`, `face_refine_denoise`, `face_refine_steps`, `face_refine_size`, `output_format`, `selected_frame`, `save_latents`) with exact ranges & defaults.
+- Verified (`node --check` clean on `imageServer.js`, `videoServer.js`, `policy.js`; `test/video-and-llm-lifecycle.mjs`: **44 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Preserve tool call elapsed time across page refresh
+
+> "the tool call elapse time reset on page refresh."
+
+Status: **done**.
+
+- **Server start timestamp on `tool_call` & `tool_progress`** ([chatService.js](server/services/chatService.js), [gpuMedia.js](server/services/builtin/gpuMedia.js)):
+  - Added `started_at: toolStartedAt` to `emit('tool_call', ...)` in `chatService.js` and `started_at: startedAt` in `createProgressReporter()` in `gpuMedia.js`.
+- **Preserve `startedAt` during replay & refresh** ([app.js](public/app.js)):
+  - `applyToolState()`, `buildToolChip()`, `addStepSubagent()`, `tool_call`, and `tool_progress` handlers now preserve `Number(o.startedAt) || Number(chip.dataset.startedAt) || Date.now()` instead of overwriting with `Date.now()` on reload/replay.
+- Verified (`node --check` clean on `chatService.js`, `gpuMedia.js`, `app.js`; headless Chrome reload test `verify-tool-elapsed-refresh.mjs`: **6 passed, 0 failed** confirming `dataset.startedAt` matches across `Page.reload` and elapsed timer continues `>= 3.2s` without resetting; `test/tool-cancel.mjs`: **7 passed, 0 failed**).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — File explorer listing check
+
+> "the file explorer is listing the files."
+
+Status: **done**.
+
+- Verified in headless Chrome (`check-files-list.mjs`, isolated scratch server): `#dlg-files` opens (`dlgOpen: true`) and lists workspace entries cleanly in List view (`count: 2`, `err: ""`), in addition to Thumbnails grid view (`verify-llm-term-and-files.mjs`). Asked user to confirm if they meant "not listing" after reloading the page.
+
+### 2026-12-08 — Organize uploaded, AI-generated, and temp media into subfolders
+
+> "on images uploaded put them in "uploaded" folder.
+> on image gen put them in "ai_images" folder
+> on video gen put them in "ai_videos" folder
+>
+> and any temp images or other file puth them in ".tmp" folder"
+
+Status: **done**.
+
+- **Uploaded images -> `uploaded/`** ([app.js](public/app.js)):
+  - Chat image attachments (`saveAttachments()`) now upload to `uploaded/<name>`; root Files Explorer image uploads (`uploadHere()` when `!fileBrowser.path`) also save to `uploaded/<name>`.
+- **AI images -> `ai_images/`** ([imageServer.js](server/services/builtin/imageServer.js)):
+  - `generate_image` and `edit_image` default output paths are now `ai_images/generated-image-<timestamp>.png` and `ai_images/edited-image-<timestamp>.png`.
+- **AI videos -> `ai_videos/`** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - `generate_video` and `edit_video` default output paths are now `ai_videos/generated-video-<timestamp>.mp4` and `ai_videos/edited-video-<timestamp>.mp4`.
+  - Updated `findLatestVideoInDir()` to also scan `ai_videos/` and `uploaded/` when auto-resolving the latest video for `get_first_frame` / `get_last_frame`.
+- **Temp/utility images -> `.tmp/`** ([imageServer.js](server/services/builtin/imageServer.js), [videoServer.js](server/services/builtin/videoServer.js)):
+  - `scale_image`, `crop_image`, `detect_faces` (`draw_boxes` / `crop_faces`), `get_first_frame`, and `get_last_frame` now save default outputs inside `.tmp/`.
+- Verified (`node --check` clean on `app.js`, `imageServer.js`, `videoServer.js`; `test/video-and-llm-lifecycle.mjs`: **46 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **15 passed, 0 failed**).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Align and enforce MiniMax H3 official prompt guide
+
+> "it also looks like the prompt guids in not followed by llm for generate video generation prompt
+>
+> [docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md · MiniMaxAI/MiniMax-H3 at main](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)"
+
+Status: **done**.
+
+- **Aligned `MINIMAX_H3_PROMPT_RULES` with `VIDEO_PROMPT_WRITING_GUIDE_base_en.md`** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Added the `<Picture 1>` I2VA first-frame anchor rule, `[Shot N]` timeline structure, `<d>[Language] (tone) exact line</d>` dialogue syntax, `"TEXT"` double-quoted signs, `overall_soundscape`, `non_diegetic_music`, and a concrete 3-block example.
+- **Structured 3-block tool parameters & JSON-to-3-block normalization** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Exposed `integrated_multimodal_description`, `overall_soundscape`, and `non_diegetic_music` directly in `generate_video` and `edit_video` schemas alongside `prompt`, with `formatMiniMaxH3Prompt()` formatting structured fields (or JSON prompts) into the official 3-block text.
+- **System-prompt reinforcement** ([chatService.js](server/services/chatService.js)):
+  - `runChatTurnInner()` injects `MINIMAX_H3_PROMPT_RULES` into the turn's system prompt whenever `minimax_video__generate_video` or `minimax_video__edit_video` is active.
+- Verified (`node --check` clean on `videoServer.js`, `chatService.js`; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **46 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Batch multi-image and multi-video generation MCP tools
+
+> "create another mcp tool for multiple image and video gen.
+> these tools will take array for the paramter. suppose there are 10 items in array, each items can have different params and promtp and also each item can have ref of the previous item output. in case of video each item can lave the last item video generated last frame. The llm will call the tool in one go and the tool will run the gufo model and call item after another wiltout restart gufo inbetween. and for video gen the out will be all videos along with a merged single video."
+
+Status: **done**.
+
+- **`qwen_image__generate_images_batch`** ([imageServer.js](server/services/builtin/imageServer.js), [policy.js](server/services/builtin/policy.js), [app.js](public/app.js)):
+  - Accepts `items` (1–20), pre-registers all item LoRAs once, spawns `gufo serve image` **once**, runs each item sequentially (text2img, img2img, or edit), and supports `use_prev_output: true` plus `"$PREV"` / `"@prev"` / `"$ITEM_N"` / `"@N"` placeholders inside `image` / `images[]`.
+  - Streams live terminal output & batch progress into `#dlg-video-progress` (`🎨 Generate Images Batch`).
+- **`minimax_video__generate_videos_batch`** ([videoServer.js](server/services/builtin/videoServer.js), [policy.js](server/services/builtin/policy.js), [app.js](public/app.js)):
+  - Accepts `items` (1–20), `variant`, `merge` (default `true`), and `merged_path`, pre-registers all LoRAs once, spawns `gufo serve video` **once**, runs each clip sequentially without restarting `gufo` or the LLM in between, and merges all clips into one MP4 via `ffmpeg` (`ai_videos/merged-video-<timestamp>.mp4`).
+  - Supports `use_prev_last_frame: true` (extracts previous clip's last frame into `.tmp/` as `first_frame`) plus `"$PREV_LAST_FRAME"`, `"$PREV_FIRST_FRAME"`, `"$PREV_VIDEO"`, `"$ITEM_N_LAST_FRAME"`, `"$ITEM_N_VIDEO"` placeholders, and streams live progress & terminal output (`🎬 Generate Videos Batch`).
+- Verified (`node --check` clean on `imageServer.js`, `videoServer.js`, `policy.js`, `app.js`, `test/batch-media.mjs`; `test/batch-media.mjs`: **9 passed, 0 failed** proving single `gufo` start per batch, prev-output/last-frame chaining, `.tmp/` extraction, and merged MP4; `test/video-and-llm-lifecycle.mjs`: **46 passed, 0 failed**).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Fix batch video prompt format & reference image attachment
+
+> "for batch video generation the prompt is very wrong format and ref images are also not attached."
+
+Status: **done**.
+
+- **Separated T2VA vs I2VA/Ref2VA prompt rules** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Updated `MINIMAX_H3_PROMPT_RULES` so text-to-video (when no `first_frame` / `last_frame` / `reference_images` are passed) starts directly with `[Shot 1] ...` and never emits `<Picture 1>`, while `<Picture 1>` is reserved strictly for items that actually attach images.
+- **Pre-flight `<Picture N>` / `@ImageN` attachment guard** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Added a fast `PolicyError` check in both `buildVideoRequest()` and `generate_videos_batch` (before stopping the LLM server) whenever a prompt contains `<Picture N>` or `@ImageN` without `first_frame`, `last_frame`, `reference_images`, or `use_prev_last_frame`, forcing the LLM to attach the missing reference image(s) or switch to text-to-video phrasing.
+- Verified (`node --check` clean on `videoServer.js`; `test/batch-media.mjs` **10 passed, 0 failed**; `test/video-progress-and-prompt.mjs` **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs` **46 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Batch video defaults/320p vertical + Stop LLM from terminal
+
+> "and also i asked for 10 sets and 10 seconds for each video. but it was not passed in prompt. neither the resolution as i asked for 320p vertical.
+>
+> also allow to stop llm from terminal."
+
+Status: **done**.
+
+- **Shared batch defaults & explicit 320p vertical guidance** ([videoServer.js](server/services/builtin/videoServer.js), [chatService.js](server/services/chatService.js)):
+  - Updated `size` schema descriptions across `generate_video`, `edit_video`, and `generate_videos_batch` to state that `gufo` accepts any `WIDTHxHEIGHT` with sides multiples of 32 (`32..4096`), including vertical presets (`"320x576"` for 320p vertical, `"480x864"`, `"768x1344"`).
+  - Added top-level shared defaults (`size`, `seconds`, `steps`, `cfg_scale`, `preset`, `seed`, `decode_audio`, plus `GUFO_VIDEO_EXTRA_PROPS`) on `generate_videos_batch` so batch settings apply across all items unless overridden per item.
+  - Updated `chatService.js` system prompt reminder to always pass user-requested `seconds`, `steps`, and `size` (e.g. `"320x576"` for 320p vertical).
+- **Stop LLM from integrated terminal** ([gpuMedia.js](server/services/builtin/gpuMedia.js), [settings.js](server/routes/settings.js), [app.js](public/app.js)):
+  - Added `stopLlmServer()` in `gpuMedia.js` and `POST /api/settings/stop-ai-server` (`requireAdmin`) in `settings.js`.
+  - Updated LLM Server Terminal modal (`#dlg-video-progress`) to show a **Stop LLM** button when active/online, stopping the server and updating sidebar health immediately.
+- Verified (`node --check` clean on all 5 files; `test/batch-media.mjs`: **11 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **46 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; `verify-llm-term-and-files.mjs`: **10 passed, 0 failed**, inspected `llm-terminal-modal.png`).
+- **Requires a server restart + page reload** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — TeaCache & high-quality flags disabled by default, LLM-selectable
+
+> "video generation teacache will be disabled by default. but llm can choose it and enable it for genertion.
+> and if video need higher quality then force enabled
+>
+> -FP32 3D VAE Decoder (slow debug; BF16 default)
+>
+> -Preserve High-Res Reference Latents (≥768px)
+>
+> -Force Dense Attention (every step)
+>
+> they disbaled by default. it will be chosen by llm as per need."
+
+Status: **done**.
+
+- **All four flags disabled by default in `buildVideoRequest()`** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - TeaCache is disabled by default (`gufo.disable_teacache = true`); the LLM can opt in via `enable_teacache: true` (setting `disable_teacache = false`).
+  - `vae_fp32` (FP32 3D VAE Decoder), `ref_token_upscale` (Preserve High-Res Reference Latents >=768px), and `dense_attention` (Force Dense Attention every step) all default to `false`.
+  - Added `high_quality: true` shortcut (and forwarded in `generate_videos_batch` shared defaults + documented in [chatService.js](server/services/chatService.js)) that force-enables `vae_fp32`, `ref_token_upscale`, and `dense_attention` together when higher visual quality is needed.
+- Verified (`node --check` clean on `videoServer.js`, `chatService.js`; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/batch-media.mjs`: **11 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Keep 3-block MiniMax H3 prompt inside `prompt` & simplify batch schema
+
+> ""integrated_multimodal_description" and other from prompt guid should in "prompt" . "integrated_multimodal_description"  should not be a value alone.
+>
+> The batch video generation has issues to genereate the mcp valid call paramtere."
+
+Status: **done**.
+
+- **Removed split prompt properties from tool schemas** ([videoServer.js](server/services/builtin/videoServer.js), [policy.js](server/services/builtin/policy.js)):
+  - Removed standalone `integrated_multimodal_description`, `overall_soundscape`, and `non_diegetic_music` properties from `generate_video`, `edit_video`, and `generate_videos_batch` schemas, restoring `required: ['prompt']` (`['video', 'prompt']` for `edit_video`). The 3-block structured text now lives inside `"prompt"`.
+- **Compacted `generate_videos_batch` JSON schema** ([videoServer.js](server/services/builtin/videoServer.js)):
+  - Removed duplicate `...GUFO_VIDEO_EXTRA_PROPS` spreads from both `items.properties` and top-level `properties` so the tool schema stays concise and local LLMs reliably emit valid MCP call arguments (while the handler still forwards all extra `gufo` options if passed).
+- Verified (`node --check` clean on `videoServer.js`, `policy.js`; `test/batch-media.mjs`: **11 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Fix single & batch video prompting per official MiniMax H3 guide
+
+> "fix the llm video gen prompting 
+> [docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md · MiniMaxAI/MiniMax-H3 at main](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
+>
+> both for single video and batch video 
+> batch video each item will have "prompt"(as per guide then entire prompt in Prompt field.), "resolution",steps,"cfg,, ref images, firtframe, duration, and other option.
+>
+> no field in item for "integrated_multimodal_description"  but in prompt only in guide formatted simple text."
+
+Status: **done** (resumed & verified via `"continue"`).
+- Fetched official [MiniMax-H3 `VIDEO_PROMPT_WRITING_GUIDE_base_en.md`](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md) and aligned `MINIMAX_H3_PROMPT_RULES`, `formatMiniMaxH3Prompt()`, and `chatService.js`'s injected `videoSystemGuide` across both single (`generate_video`, `edit_video`) and batch (`generate_videos_batch`) tools:
+  - Part 1 alignment rule explicitly splits **T2VA** (no alignment header; starts directly with `integrated_multimodal_description: [Shot 1] ...`), **I2VA**, **FL2VA**, and **L2VA** (`S.SS-second` format).
+  - Part 2 enforces blank-line (`\n\n`) separation between `integrated_multimodal_description:`, `overall_soundscape:`, and `non_diegetic_music:` inside the single `prompt` field; `[Shot 1]` omits timestamp and opens with visual style + framing; camera motion specifies Motion Type + Amplitude + Speed; speaker traits go outside `<d>` while only `[Language] exact text` goes inside `<d>...</d>`; `non_diegetic_music` avoids abstract mood adjectives.
+  - `formatMiniMaxH3Prompt()` normalizes single newlines before block headers into `\n\n`, and `buildVideoRequest()` rejects FL2VA `Picture N (from Shot ...)` boilerplate as well as `<Picture N>` when no reference/frame image is attached.
+- Kept **no** standalone `integrated_multimodal_description`, `overall_soundscape`, or `non_diegetic_music` fields on `generate_video`, `edit_video`, or `generate_videos_batch` `items`; updated batch `prompt` / `size` / `seconds` / `cfg_scale` descriptions and normalized item-over-batch precedence for friendly aliases (`resolution` -> `size`, `duration` -> `seconds`, `cfg` -> `cfg_scale`, `ref_images` -> `reference_images`, `firstFrame` -> `first_frame`, `lastFrame` -> `last_frame`).
+- Verified (`node --check` clean on all edited files; `test/batch-media.mjs`: **15 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **all checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Match batch video tool call shape (id, cfg, items array)
+
+> "the batch video tool call should pass something similar
+>
+> {
+>   \"enable_teacache\": true,
+>   \"items\": [
+>     {
+>       \"id\": \"some video id\",
+>       \"prompt\": \"here promto\",
+>       \"reference_images\": [
+>         \"her iamge 1\", \"here image 2\"
+>       ],
+>       \"first_frame\": \"here first fram\",
+>       \"path\": \"video save path\",
+>       \"seconds\": 5,
+>       \"size\": \"320x576\",
+>       \"steps\": 30,
+>       \"cfg\": 1,
+> .... other options if needed,
+>     },
+>     ...
+>   ]
+> }"
+
+Status: **done**.
+- Updated `generate_videos_batch` schema and handler in `server/services/builtin/videoServer.js`:
+  - Exposed `"id"` and `"cfg"` directly in `items.items.properties` (ordered cleanly alongside `prompt`, `reference_images`, `first_frame`, `path`, `seconds`, `size`, `steps`, plus `disable_teacache`, `lock_resolution`, `frames`, and existing options), as well as top-level `enable_teacache` and `cfg` alongside `cfg_scale` on batch, `generate_video`, and `edit_video`.
+  - Recorded `item.id` across progress logs, default filenames when `path` is omitted (`ai_videos/<id>-<stamp>.mp4` disambiguated safely if duplicated), final summary (`[id] path`), and named placeholders (`$<id>_LAST_FRAME`, `$<id>_FIRST_FRAME`, `$<id>_VIDEO`).
+  - Trimmed/filtered empty strings in `first_frame`, `last_frame`, and `reference_images` during `<Picture N>` checks and placeholder resolution.
+- Updated `videoSystemGuide` in `server/services/chatService.js` to include the explicit concrete JSON call shape for `minimax_video__generate_videos_batch` (`enable_teacache`, `items: [{ id, prompt, reference_images, first_frame, path, seconds, size, steps, cfg }]`).
+- Expanded `test/batch-media.mjs` to assert `id`/`cfg`/`enable_teacache` schema properties, named `$clip_one_LAST_FRAME` chaining, multi-reference `reference_images`, `cfg: 1` vs `cfg: 3`, and top-level `enable_teacache: true` (`disable_teacache: false`).
+- Verified (`node --check` clean on `videoServer.js`, `chatService.js`, `batch-media.mjs`; `test/batch-media.mjs`: **15 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Batch prompt formatting mismatch with VIDEO_PROMPT_WRITING_GUIDE_base_en.md
+
+> ""prompt": "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description: [Shot 1] Live-action, cinematic, a vertical low-angle shot preserves the smooth silver electric car from <Picture 1> on the rain-slicked neon city street, keeping its seamless silver bodywork, slim glowing headlights and the blue and magenta signage behind it unchanged. The camera arcs around the front of the car with small amplitude at slow speed as light rain falls, neon reflections sliding across the wet asphalt and the headlights beaming through the mist.\n\noverall_soundscape: Steady rain falls on pavement and roof panels, distant city traffic hums and passes by, and a faint electrical whine rises from the parked car.\n\nnon_diegetic_music: Slow synthesizer pads with a soft sub-bass pulse and sparse electronic percussion, maintaining a steady moderate tempo and even volume.",
+>
+> this is a batch video gen prompt . the prompt value is not formatted as per guide. [docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md · MiniMaxAI/MiniMax-H3 at main](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
+>
+> field is correct that is "prompt":"
+
+> Clarified by user: *"all formatted to ref2va. as the model is running the ref2va."*
+
+Status: **done**.
+- Switched **all** MiniMax H3 video prompting (`MINIMAX_H3_PROMPT_RULES`, `formatMiniMaxH3Prompt()`, `generate_video`, `edit_video`, `generate_videos_batch` schema descriptions in `server/services/builtin/videoServer.js`, and `videoSystemGuide` in `server/services/chatService.js`) to the official **Ref2VA 6-section guide** ([`docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md`](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and `reproducible-768p-ref2va-request.sh`):
+  - Exact 6-section structure inside the single `"prompt"` plain-text parameter (`subject_definitions:\n...\n\nsummary:\n...\n\nretention_analysis:\n...\n\ndetailed_description:\n...\n\noverall_soundscape:\n...\n\nnon_diegetic_music:\n...`), with style sentences placed before `[Shot 1]` inside `detailed_description`, retention markers (`fully_preserved`, `partially_preserved`, `attribute_transfer`, `weak_reference`), bracketed `summary` task-type tags (`[reference generation]`, `[keyframe completion]`, etc., or `[text-to-video]` with `None.` in `subject_definitions:`/`retention_analysis:` when no assets are attached), `<Picture N>` ordering matching `gufo` (`reference_images` first, then `first_frame`, then `last_frame`), and NO Base-mode `"For the target video, at 0.00 seconds..."` / `integrated_multimodal_description:` headers.
+  - Updated `formatMiniMaxH3Prompt()` to accept structured Ref2VA 6-section fields and normalize inline `section: body` lines and single-newline breaks into `section:\nbody` separated by blank lines (`\n\n`).
+- Updated `test/batch-media.mjs` (**15 passed, 0 failed**) and `test/video-progress-and-prompt.mjs` (**16 passed, 0 failed**) to assert Ref2VA 6-section formatting and schema descriptions.
+- Verified (`node --check` clean on `videoServer.js`, `chatService.js`, `batch-media.mjs`, `video-progress-and-prompt.mjs`; `test/batch-media.mjs`: **15 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Add merge_videos tool
+
+> "add amerge videos tools"
+
+Status: **done**.
+- Added `minimax_video__merge_videos` (`server/services/builtin/videoServer.js`) backed by a shared `mergeVideoFiles()` helper (also reused by `generate_videos_batch` to eliminate duplicate concat code):
+  - Accepts `videos` (2–50 video paths in order; aliases `paths`/`clips`/`inputs`/`files` also accepted in handler), optional `path` (default `ai_videos/merged-video-<timestamp>.mp4`), and `reencode` (`false` default).
+  - Runs via CPU `ffmpeg` / `ffprobe` (`probeVideoStream()`) **without** stopping the LLM server (`withGpuExclusive`).
+  - Uses fast lossless stream-copy when all input streams match in dimensions and audio presence, and automatically falls back to `filter_complex` resolution/aspect scaling (`scale` + `pad` + `setsar=1`) and audio normalization (`aformat` + `anullsrc` when mixing silent and audio clips) into `libx264`/`aac` MP4 when streams differ or `reencode=true`; protects against in-place overwrite via staging in `.tmp/`.
+- Added `case 'minimax_video__merge_videos':` in `describeCall()` (`server/services/builtin/policy.js`).
+- Added standalone `merge_videos` tests in `test/batch-media.mjs` covering registration, `describeCall`, `< 2` input validation, matching stream-copy without disturbing `gufo`, and mixed-resolution + silent/audio normalization into `ai_videos/`.
+- Verified (`node --check` clean on `videoServer.js`, `policy.js`, `batch-media.mjs`; `test/batch-media.mjs`: **20 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Accept duration & other shared options at parent level in generate_videos_batch
+
+> "update the viode gen batch tool the accept duration and other option ouside item in parent block."
+> (Followed by 11-item Ref2VA reel JSON passing parent-level `enable_teacache`, `high_quality`, `merge`, `merged_path`, `seconds`, `steps`, `size`, alongside item-level `id`, `prompt`, `reference_images`, `use_prev_last_frame`, `negative_prompt`, etc.)
+
+Status: **done**.
+- Expanded `minimax_video__generate_videos_batch` parent schema & shared default propagation in `server/services/builtin/videoServer.js`:
+  - Declared parent-level `duration`, `seconds`, `resolution`, `size`, `steps`, `cfg`, `cfg_scale`, `negative_prompt`, `reference_images`, `first_frame`, `use_prev_last_frame`, `loras`, `preset`, `seed`, `decode_audio`, `enable_teacache`, `disable_teacache`, `high_quality`, `vae_fp32`, `ref_token_upscale`, `dense_attention`, `face_refine`, `hf_detail_boost`, `lock_resolution`, `frames` in `inputSchema.properties` and added `negative_prompt`, `loras`, `reference_images`/`ref_images`, `first_frame`/`firstFrame`, `last_frame`/`lastFrame`, and `use_prev_last_frame` to parent-level inheritance.
+  - Parent-level `use_prev_last_frame: true` chains clips `2..N` automatically from the previous clip's last frame unless overridden per item (`first_frame` or `use_prev_last_frame: false`), without triggering an error on item 1 (or shadowing chaining with a parent `first_frame`), while still rejecting explicit `items[0].use_prev_last_frame: true`.
+- Updated `videoSystemGuide` in `server/services/chatService.js` so the model places shared options once in the parent block instead of repeating them inside every item.
+- Expanded `test/batch-media.mjs` (**21 passed, 0 failed**) to assert parent-level schema keys and end-to-end inheritance of `duration`, `resolution`, `steps`, `cfg`, `negative_prompt`, `reference_images`, and `use_prev_last_frame`.
+- Verified (`node --check` clean on `videoServer.js`, `chatService.js`, `batch-media.mjs`; `test/batch-media.mjs`: **21 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Fix last-frame extraction color drift & waxy quality degradation
+
+> "on last frame exatraction the frame detoriates in color correction and waxy look. and subsequestly the video becomes very bad. is there any way to fix the last frame color and quality before passing it to next video."
+
+Status: **done**.
+- Diagnosed root cause across real chained clips (`clip_01`..`clip_08`): each diffusion + `yuv420p` H.264 pass drifted LAB `A` up (`135.1 -> 141.6`, magenta shift), `B` down (`134.4 -> 120.3`, cold blue shift), `L` down (`111.6 -> 102.5`), and halved Laplacian edge variance (`184.6 -> 98.1`, waxy smoothing).
+- Added CPU restoration helper `server/services/builtin/frameRestore.py` (invoked via `restoreExtractedFrame()` in `server/services/builtin/videoServer.js`, with lightweight `ffmpeg` `unsharp` fallback if Python/`cv2` is unavailable):
+  - Upgrades `extractVideoFrame()` `ffmpeg` decode flags to `-sws_flags lanczos+accurate_rnd+full_chroma_int+full_chroma_inp`.
+  - Runs 4:2:0 chroma-only bilateral deblocking (`A`/`B` channels), clamped Reinhard LAB color & contrast matching against the chain root anchor frame (guarded by a scene-continuity threshold when `get_last_frame` runs standalone against frame 0), and adaptive multi-scale luminance micro-contrast recovery calibrated to anchor sharpness.
+- Updated `generate_videos_batch` (`chainMetaByClip`) so chained last frames (`use_prev_last_frame`, `$PREV_LAST_FRAME`, `$ITEM_k_LAST_FRAME`, `$<id>_LAST_FRAME`) stay color-anchored back to the chain's opening frame (`item[0].first_frame` or clip 1 frame 0) rather than drifting frame-to-frame; added opt-out flags (`restore_last_frame` in `generate_videos_batch`, `anchor` & `restore` in `get_last_frame`).
+- Added real LAB color + blur restoration tests in `test/batch-media.mjs` (**23 passed, 0 failed**).
+- Verified (`node --check` clean on `videoServer.js`, `batch-media.mjs`; `python -m py_compile` clean on `frameRestore.py`; `test/batch-media.mjs`: **23 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Allow upscaling each video before merge
+
+> "also allow to upscale each video before merge. the llm will tell to upscale or not."
+
+Status: **done**.
+- Refactored `upscaleVideo()` in `server/services/builtin/videoServer.js` into `assertUpscalerReady()` + `runUpscaleVideoOnce()` (without re-entering `withGpuExclusive()`) + public `upscaleVideo()`, preventing GPU-queue deadlocks when generating + upscaling inside a single GPU session.
+- Added shared `BATCH_UPSCALE_PROPS` (`upscale`, `upscale_model`, `upscale_scale`, `upscale_target_height`, `upscale_steps`, `upscale_seed`, with `upscale=false` default; `upscale_before_merge` accepted as alias) to both `generate_videos_batch` (parent + per-item overrides) and `merge_videos`:
+  - `generate_videos_batch`: generates all clips in one MiniMax H3 `gufo serve video` session (preserving fast `use_prev_last_frame` chaining), stops `gufo serve video` cleanly, runs SeedVR2 (`runUpscaleVideoOnce()`) sequentially on every clip with `upscale=true` while VRAM is free, merges the upscaled clips into `merged_path`, and restarts the LLM once at the end.
+  - `merge_videos`: keeps fast CPU `ffmpeg` merging with zero LLM/GPU touch when `upscale=false`, and when `upscale=true` stops the LLM once, upscales every input clip via SeedVR2 sequentially into `ai_videos/`, merges them cleanly, and restarts the LLM.
+- Updated `videoSystemGuide` in `server/services/chatService.js`, `describeCall()` in `server/services/builtin/policy.js`, and `formatVideoToolTitle()` in `public/app.js` (`Merge Videos`).
+- Expanded `test/batch-media.mjs` (**28 passed, 0 failed**) to test `upscale=false` default (0 upscales), `generate_videos_batch` with `upscale: true` (`seedvr2-3b`, `2x`, verified `128x128` merged MP4 via `ffprobe`), and `merge_videos` with `upscale: true` (`seedvr2-7b`, `4x`).
+- Verified (`node --check` clean on `videoServer.js`, `policy.js`, `chatService.js`, `public/app.js`, `batch-media.mjs`; `test/batch-media.mjs`: **28 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; isolated `test/e2e.mjs` on port 3109: **All checks passed**).
+- **Requires a server restart** when the user is ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-08 — Lossless PNG handoffs, near-lossless intermediate clips, and dark-area verification
+> "Configure your pipeline or frame-extraction script to save intermediate handoff frames as lossless .png files instead of .jpg.
+>
+> If you extract frames via FFmpeg from generated clips, export the intermediate clips with a near-lossless setting (-crf 10 or -c:v ffv1) and only compress to standard MP4 after stitching the final sequence.
+>
+> Verification: Inspect the extracted .png at 200% zoom—dark areas like the black dress should show smooth gradients with no 8×8 macroblocking or edge halos."
+
+Status: **done**.
+- **Strictly lossless `.png` handoff & extracted frames (`videoServer.js`, `imageServer.js`, `frameRestore.py`)**:
+  - `extractVideoFrame()` coercively saves extracted / handoff frames as lossless `.png` (`coerceLosslessPngPath` + `-c:v png -compression_level 3`, converting `.jpg`/`.jpeg`/`.webp` requests to `.png`). Updated `get_first_frame` and `get_last_frame` schemas accordingly.
+  - `scaleImage()` and `cropImage()` (`imageServer.js`) default omitted intermediate `.tmp/` paths to `.png` rather than inheriting `.jpg` from source filenames.
+- **Dark-area anti-blocking & anti-halo restoration (`videoServer.js`, `frameRestore.py`)**:
+  - Switched FFmpeg extraction from ringing `lanczos` to `-vf deblock=filter=weak:block=8,scale=flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp` (with bicubic fallback) and replaced `restoreExtractedFrame()`'s FFmpeg `unsharp` fallback with `deblock=filter=weak:block=8,gradfun=strength=1.2:radius=8`.
+  - Upgraded `frameRestore.py` to work in `float32` CIELab (`[0,100]` L*, `[-127,127]` a*/b*), add dark/flat-region bilateral DCT deblocking (`L` `sigmaColor=3.2` weighted to shadows & smooth regions) + 4:2:0 chroma bilateral cleanup, preserve clamped Reinhard LAB color matching, clamp midtone/highlight micro-detail strictly within the `3×3` local luminance extrema `[l_min, l_max]` (no bandpass ringing or shadow boosting below `L <= 22`, preventing edge halos), and apply subtle deterministic TPDF dither before lossless PNG save.
+- **Near-lossless intermediate clips (`-crf 10` / `-c:v ffv1`) & final MP4 stitch (`videoServer.js`, `chatService.js`)**:
+  - Added `exportIntermediateClip()` supporting `crf10` (`-c:v libx264 -preset medium -crf 10 -pix_fmt yuv420p`) and `ffv1` (`-c:v ffv1 -level 3 -g 1 -slicecrc 1` `.mkv`), and added `intermediate_codec` (`none` | `crf10` | `ffv1`) to `generate_videos_batch` and `merge_videos` (plus `intermediate` and `crf` on `merge_videos`).
+  - `mergeVideoFiles()` detects FFV1/non-H.264 intermediate inputs via `probeVideoStream()`, only skips compression via `-c copy` for uniform matching H.264/yuv420p streams when `intermediate=false`, and compresses the final stitched sequence to standard MP4 using explicit `-preset medium -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart`.
+  - Updated `chatService.js` MiniMax H3 guidance to reflect lossless `.png` handoffs and `-crf 10`/`ffv1` intermediate settings before final stitch.
+- **Verified**:
+  - `node --check` clean on `videoServer.js`, `imageServer.js`, `chatService.js`, `test/batch-media.mjs`; `python -m py_compile server/services/builtin/frameRestore.py` clean.
+  - Visual 200% zoom inspection (`clip_01` dark charcoal dress & neckline edge via live `extractVideoFrame()` into lossless `.png`) confirmed smooth dark-dress gradients (Laplacian variance dropped `10.672 -> 3.840`), zero 8×8 macroblocking, and zero edge halos.
+  - `test/batch-media.mjs`: **32 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on scratch port 3108: **All checks passed**.
+- **Requires a server restart** when ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Two-step per-chat video batch queue, pose continuation, and pause controls
+> "split existing video batch generation to 2 steps. add add to batch  and then process batch.  remove the existing  batch video gen tool all together.
+>
+> process batch will generate all the queue bacth items and then upscle of opted and then merge if opted.
+> process batch will take upscale and merge parameters.
+> there will also be view batch list, remove from batch, insert to batch.
+>
+> also add feature to select  image or video (last frame) for pose continuation image.
+>
+> add/insert to bacth will only add one item with a serial index number.
+>
+> also allow to attach last video last frame (by index number) in ref images, last frame, first frame and pose continuation images.
+> each batch will be isolated for the chat.
+>
+> when bacth is processing allow to show terminal and also to pause the current video gen and also pause the video gen after current gen and start llm.. start llm when current video gen si done nothing paused by gufo engine level."
+
+Status: **done**.
+- **Replaced single-call `generate_videos_batch` with 2-step per-chat batch tools (`server/services/builtin/videoServer.js`, `server/db.js`, `server/routes/conversations.js`, `server/services/builtin/policy.js`, `server/services/chatService.js`)**:
+  - Removed `minimax_video__generate_videos_batch` completely.
+  - Added SQLite table `video_batch_items` isolated per chat (`scope_key = conv:<conversationId>`, with `dir:<workdir>` fallback outside turns) and cleaned up on conversation delete.
+  - Added 5 tools:
+    - `add_to_video_batch`: adds ONE item at the next 1-based serial index `#1..#N` (rejects `items` arrays).
+    - `insert_to_video_batch`: inserts ONE item at 1-based `index` (`1..N+1`), shifting subsequent items.
+    - `view_video_batch` (`readOnly`): lists all queued/completed items for this chat in serial order.
+    - `remove_from_video_batch`: removes by 1-based `index`, `completed_only`, or `all`, renumbering sequentially `#1..#N`.
+    - `process_video_batch`: runs pending items sequentially on ONE `gufo` session, then SeedVR2 upscales if `upscale: true`, then merges if `merge !== false` (`upscale`, `upscale_model`, `upscale_scale`, `upscale_target_height`, `upscale_steps`, `upscale_seed`, `merge`, `merged_path`, `intermediate_codec`, `reencode`, `crf`, plus optional batch defaults). Skips already-`done` items by default so paused batches resume cleanly.
+- **Pose continuation image & batch index last-frame references (`videoServer.js`)**:
+  - Added `pose_continuation_image` (aliases `pose_image`, `pose_continuation`) on `generate_video`, `edit_video`, `add_to_video_batch`, and `insert_to_video_batch`, accepting an image path, a video file path (auto-extracts lossless `.png` last frame), or a 1-based earlier batch serial index (`1`, `"#1"`, `"$ITEM_1_LAST_FRAME"`, `"$PREV_LAST_FRAME"`, `"$<id>_LAST_FRAME"`).
+  - Enabled attaching an earlier clip's last frame by 1-based serial index (or video path) in `reference_images`, `first_frame`, `last_frame`, and `pose_continuation_image` (`use_prev_last_frame` / `use_prev_pose_continuation` also supported).
+- **Live Terminal & Pause Controls (`videoServer.js`, `gpuMedia.js`, `server/routes/chat.js`, `public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added `POST /api/chat/video-batch/pause` (`mode: 'now' | 'after_current' | 'resume'`) and `GET /api/chat/:id/video-batch`, both scoped by authenticated conversation ownership.
+  - `Pause current` (`mode: 'now'`): cancels only the active gufo job immediately, reverts that item to `pending` (keeping the queue intact), stops gufo, and restarts the LLM server.
+  - `Pause after current` (`mode: 'after_current'`): does NOT pause or interrupt gufo at engine level; lets the current clip finish and save cleanly as `done`, then stops gufo, leaves remaining items `pending`, and restarts the LLM server.
+  - Added `📺 Terminal`, `⏸ Pause now`, and `⏭ Pause after` controls on both the active tool chip and `#dlg-video-progress` live terminal dialog.
+- **Verified**:
+  - `node --check` clean on `db.js`, `chat.js`, `conversations.js`, `chatService.js`, `gpuMedia.js`, `policy.js`, `videoServer.js`, `public/app.js`, `test/batch-media.mjs`.
+  - `test/batch-media.mjs`: **39 passed, 0 failed** (old tool removal, all 5 queue tools, 1-item enforcement, insert/remove renumbering, per-chat isolation, pose continuation from image/video/index, index refs in all 4 fields, upscale+merge, FFV1/CRF10 intermediates, `Pause after current` with zero gufo `DELETE` calls + resume, and `Pause current` with immediate cancel + queue retention).
+  - `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **49 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on port `3112` (+ REST checks): **All checks passed**.
+  - Headless Chrome UI screenshot verified `#dlg-video-progress` modal (`Process Video Batch`, live terminal logs, `⏭ Pause after current`, `⏸ Pause current`, `Cancel generation`).
+- **Requires a server restart** when ready (running port-3000 & LLM servers left untouched).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has
@@ -1688,3 +2126,10 @@ Status: **done**.
   use `node:http` (never undici `fetch`) for video POST/download. Keep
   `RISRIGPT_LLM_MANAGE=0` (or `RISRIGPT_LLM_PROCESS_NAME`) in automated tests so
   tests never kill a live `gufo.exe` LLM server.
+- Video progress reporter ([videoServer.js](server/services/builtin/videoServer.js)):
+  `createProgressReporter()` must keep `currentTurnContext` lazily imported and
+  always `try/finally` call `reporter.flush()` (never leak timers after
+  `tool_result`/`tool_cancelled`). Frontend `videoJobs` Map keys by `callId`;
+  `.tool-term-btn` stays attached on `generate_video` / `edit_video` /
+  `upscale_video` `.tool-chip` summaries so users can hide/reopen the terminal
+  dialog without interrupting an active run.

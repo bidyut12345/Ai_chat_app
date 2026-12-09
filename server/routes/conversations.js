@@ -335,8 +335,10 @@ router.post('/:id/generate-title', async (req, res) => {
 
 // DELETE /api/conversations/:id
 router.delete('/:id', (req, res) => {
-  const info = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(Number(req.params.id), req.user.id);
+  const id = Number(req.params.id);
+  const info = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(id, req.user.id);
   if (!info.changes) return res.status(404).json({ error: 'conversation not found' });
+  try { db.prepare('DELETE FROM video_batch_items WHERE scope_key = ?').run(`conv:${id}`); } catch {}
   res.json({ ok: true });
 });
 

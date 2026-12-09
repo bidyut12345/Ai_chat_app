@@ -263,6 +263,7 @@ function videoCallExtra(a) {
   if (a.preset) parts.push(`preset ${a.preset}`);
   if (a.first_frame) parts.push('first_frame');
   if (a.last_frame) parts.push('last_frame');
+  if (a.pose_continuation_image || a.pose_image || a.pose_continuation) parts.push('pose_continuation');
   if (Array.isArray(a.reference_images) && a.reference_images.length) {
     parts.push(`${a.reference_images.length} ref image(s)`);
   }
@@ -358,6 +359,36 @@ export function describeCall(qualifiedName, args) {
         extra
       };
     }
+    case 'qwen_image__scale_image':
+      return {
+        kind: 'file',
+        title: 'Scale an image',
+        detail: str(a.image),
+        extra: a.width || a.height ? `${a.width || '?'}x${a.height || '?'}` : (a.max_side ? `max ${a.max_side}px` : `${a.scale ?? 0.5}x`)
+      };
+    case 'qwen_image__crop_image':
+      return {
+        kind: 'file',
+        title: 'Crop an image',
+        detail: str(a.image),
+        extra: ''
+      };
+    case 'qwen_image__detect_faces':
+      return {
+        kind: 'file',
+        title: 'Detect faces in image',
+        detail: str(a.image),
+        extra: ''
+      };
+    case 'qwen_image__generate_images_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : 0;
+      return {
+        kind: 'file',
+        title: `Generate batch of ${count} image${count === 1 ? '' : 's'} (Qwen-Image-2.1)`,
+        detail: count ? str(a.items[0]?.prompt).slice(0, 220) : '',
+        extra: count ? `${count} item(s) in one GPU session` : ''
+      };
+    }
     case 'minimax_video__list_loras':
       return { kind: 'file', title: 'List MiniMax H3 video LoRAs', detail: '' };
     case 'minimax_video__generate_video':
@@ -386,6 +417,73 @@ export function describeCall(qualifiedName, args) {
         title: 'Upscale a video (SeedVR2)',
         detail: str(a.video),
         extra: parts.join(' · ')
+      };
+    }
+    case 'minimax_video__get_first_frame':
+      return {
+        kind: 'file',
+        title: 'Extract first frame from video',
+        detail: str(a.video) || '(latest generated/added video in chat folder)',
+        extra: str(a.path) ? `-> ${str(a.path)}` : ''
+      };
+    case 'minimax_video__get_last_frame':
+      return {
+        kind: 'file',
+        title: 'Extract last frame from video',
+        detail: str(a.video) || '(latest generated/added video in chat folder)',
+        extra: str(a.path) ? `-> ${str(a.path)}` : ''
+      };
+    case 'minimax_video__add_to_video_batch':
+      return {
+        kind: 'file',
+        title: 'Add 1 clip to video batch queue',
+        detail: str(a.prompt).slice(0, 260),
+        extra: [a.id ? `[${a.id}]` : '', videoCallExtra(a)].filter(Boolean).join(' · ')
+      };
+    case 'minimax_video__insert_to_video_batch':
+      return {
+        kind: 'file',
+        title: `Insert 1 clip into video batch at #${a.index ?? '?'}`,
+        detail: str(a.prompt).slice(0, 260),
+        extra: [a.id ? `[${a.id}]` : '', videoCallExtra(a)].filter(Boolean).join(' · ')
+      };
+    case 'minimax_video__view_video_batch':
+      return {
+        kind: 'file',
+        title: 'View video batch queue',
+        detail: 'List queued/completed video batch items for this chat'
+      };
+    case 'minimax_video__remove_from_video_batch':
+      return {
+        kind: 'file',
+        title: a.all ? 'Clear video batch queue' : (a.completed_only ? 'Remove completed video batch items' : `Remove video batch item #${a.index ?? '?'}`),
+        detail: a.all ? 'Remove all queued items for this chat' : (a.completed_only ? 'Remove completed items only' : `Serial index #${a.index ?? '?'}`)
+      };
+    case 'minimax_video__process_video_batch': {
+      const upscaling = a.upscale === true || a.upscale_before_merge === true;
+      return {
+        kind: 'file',
+        title: 'Process video batch queue (MiniMax H3)',
+        detail: a.merged_path ? `-> ${a.merged_path}` : 'Generate queued clips for this chat',
+        extra: [
+          upscaling ? `SeedVR2 ${a.upscale_scale || 2}x upscale` : '',
+          a.merge === false ? 'no merge' : 'merged MP4',
+          a.intermediate_codec && a.intermediate_codec !== 'none' ? `intermediate: ${a.intermediate_codec}` : ''
+        ].filter(Boolean).join(' · ')
+      };
+    }
+    case 'minimax_video__merge_videos': {
+      const vids = Array.isArray(a.videos) ? a.videos : (Array.isArray(a.paths) ? a.paths : []);
+      const outPath = str(a.path).trim();
+      const upscaling = a.upscale === true || a.upscale_before_merge === true;
+      return {
+        kind: 'file',
+        title: `Merge ${vids.length || '?'} video${vids.length === 1 ? '' : 's'} into MP4`,
+        detail: vids.slice(0, 6).join(', ') + (vids.length > 6 ? `, +${vids.length - 6} more` : ''),
+        extra: [
+          upscaling ? `SeedVR2 ${a.upscale_scale || 2}x upscale before merge` : '',
+          outPath ? `-> ${outPath}` : '-> ai_videos/merged-video-<timestamp>.mp4'
+        ].filter(Boolean).join(' · ')
       };
     }
     default:

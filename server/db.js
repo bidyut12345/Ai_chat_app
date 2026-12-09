@@ -144,6 +144,21 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 
 export function initDb() {
   db.exec(SCHEMA);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS video_batch_items (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_key     TEXT NOT NULL,
+      seq_index     INTEGER NOT NULL,
+      status        TEXT NOT NULL DEFAULT 'pending',
+      item_json     TEXT NOT NULL,
+      output_path   TEXT,
+      upscaled_path TEXT,
+      error         TEXT,
+      created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_video_batch_scope ON video_batch_items(scope_key, seq_index);
+  `);
 
   // Lightweight column migrations for databases created by earlier versions.
   const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);

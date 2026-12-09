@@ -14,6 +14,7 @@ import { getInteractiveTools, handleQuestionTool } from './questions.js';
 import { toolNeedsApproval, runWithConversation, resolvePath, fileRoot } from './builtin/policy.js';
 import { runWithFileChanges } from './fileChanges.js';
 import { maybeCompress, trimMessagesInPlace, generateTitle, pruneToolCallPayload } from './context.js';
+import { MINIMAX_H3_PROMPT_RULES } from './builtin/videoServer.js';
 
 const MAX_TOOL_RESULT_CHARS = 8000;
 // A model that keeps asking for tools we do not have (llama.cpp wrappers inject
@@ -528,9 +529,34 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     /* compression is best-effort; proceed with full history on failure */
   }
 
+  const mcpToolList = useTools ? allTools(conversation) : [];
+  const hasMinimaxVideo = mcpToolList.some((t) =>
+    t.qualifiedName === 'minimax_video__generate_video'
+    || t.qualifiedName === 'minimax_video__edit_video'
+    || t.qualifiedName === 'minimax_video__add_to_video_batch'
+    || t.qualifiedName === 'minimax_video__insert_to_video_batch'
+    || t.qualifiedName === 'minimax_video__process_video_batch'
+  );
+  const videoSystemGuide =
+    `When calling minimax_video__generate_video, minimax_video__edit_video, minimax_video__add_to_video_batch, minimax_video__insert_to_video_batch, or minimax_video__process_video_batch:\n` +
+    `- The running video model is MiniMax-H3 Ref2VA. ALWAYS put ALL 6 Ref2VA sections in exact order ("subject_definitions:", "summary:", "retention_analysis:", "detailed_description:", "overall_soundscape:", "non_diegetic_music:") inside the single "prompt" parameter as plain text (never create separate tool fields for those sections, and NEVER use Base-mode lines like "For the target video, at 0.00 seconds..." or "integrated_multimodal_description:").\n` +
+    `- ALWAYS pass user-requested duration ("seconds"), denoising steps ("steps"), CFG ("cfg" or "cfg_scale"), and resolution/orientation ("size" as WIDTHxHEIGHT multiples of 32 between 32 and 4096, e.g. "320x576" for 320p vertical, "480x864" for 480p vertical, "768x1344" for 720p vertical).\n` +
+    `- TeaCache, FP32 3D VAE Decoder (vae_fp32), Preserve High-Res Reference Latents (ref_token_upscale), and Force Dense Attention (dense_attention) are ALL disabled by default. Set enable_teacache=true only when faster speed is desired; set high_quality=true (or enable vae_fp32, ref_token_upscale, dense_attention) whenever higher visual quality is needed.\n` +
+    `- Two-step per-chat video batch workflow (each chat has its own isolated queue; there is no single-call generate_videos_batch):\n` +
+    `  1) Queue clips ONE BY ONE using \`minimax_video__add_to_video_batch\` (appends next 1-based serial index #1, #2, ...) or \`minimax_video__insert_to_video_batch\` (inserts 1 item at 1-based \`index\`). Inspect/manage the queue anytime with \`minimax_video__view_video_batch\` and \`minimax_video__remove_from_video_batch\`.\n` +
+    `  2) Run the queued items on one gufo session with \`minimax_video__process_video_batch\`, passing \`upscale\` (false by default; plus optional \`upscale_model\`: "3b"|"7b", \`upscale_scale\`: 2|4, \`upscale_target_height\`, \`upscale_steps\`) and \`merge\` (true by default; plus \`merged_path\`, \`intermediate_codec\`), plus any batch-wide defaults (\`seconds\`, \`size\`, \`steps\`, \`cfg\`, \`negative_prompt\`, \`reference_images\`, \`enable_teacache\`, \`high_quality\`).\n` +
+    `- Pose continuation & index references: \`pose_continuation_image\` accepts an image path, a video file path (auto-extracts its lossless .png last frame), or an earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME"). You can also attach an earlier clip's last frame by 1-based serial index in \`reference_images\`, \`first_frame\`, \`last_frame\`, and \`pose_continuation_image\`, or set \`use_prev_last_frame: true\` / \`use_prev_pose_continuation: true\`.\n` +
+    `- Reference label numbering matches attached inputs in order: \`reference_images\` first (\`<Picture 1>\`, ...), then \`pose_continuation_image\`, then \`first_frame\`, then \`last_frame\`. If NO images or videos are attached (text-only), write \`None.\` under \`subject_definitions:\` and \`retention_analysis:\`, use \`[text-to-video]\` in \`summary:\`, and NEVER mention \`<Picture 1>\`.\n` +
+    `- Pre-merge SeedVR2 upscaling ("upscale": false by default) is also available on \`minimax_video__merge_videos\`.\n` +
+    `- Extracted/handoff frames (get_first_frame, get_last_frame, batch chaining) are ALWAYS saved as lossless .png files (never .jpg). When exporting intermediate clips via FFmpeg before stitching, use near-lossless intermediate settings ("intermediate_codec": "crf10" for -crf 10, or "ffv1" for -c:v ffv1 MKV) and only compress to standard MP4 (-crf 18) after stitching the final sequence.\n` +
+    `- ALWAYS follow the ${MINIMAX_H3_PROMPT_RULES}`;
+  const effectiveExtraSystem = hasMinimaxVideo
+    ? [extraSystem, videoSystemGuide].filter(Boolean).join('\n\n')
+    : extraSystem;
+
   const messages = buildMessages(conversation.id, {
     systemPrompt: conversation.prompt_content,
-    extraSystem,
+    extraSystem: effectiveExtraSystem,
     summary: conversation.summary,
     summarizedUpto: conversation.summarized_upto
   });
@@ -539,7 +565,6 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   // across turns (OpenAI `user` + `prompt_cache_key`; ignored by servers that lack them).
   const cacheKey = `conv-${conversation.id}`;
 
-  const mcpToolList = useTools ? allTools(conversation) : [];
   const interactiveTools = getInteractiveTools();
   const allAvailableTools = [...mcpToolList, ...interactiveTools];
   const toolSchemas = allAvailableTools.length ? [
@@ -765,7 +790,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
       }
 
       const toolStartedAt = Date.now();
-      emit('tool_call', { id: tc.id, name, arguments: args });
+      emit('tool_call', { id: tc.id, name, arguments: args, started_at: toolStartedAt });
       addSeg({ t: 'tc', id: tc.id });
       let resultText;
       let denied = null;

@@ -6,6 +6,7 @@ import { getAllSettings, getSetting, setSetting } from '../db.js';
 import { listModels, runtimeConfig, REASONING_EFFORTS } from '../services/openai.js';
 import { policySnapshot } from '../services/builtin/policy.js';
 import { requireAdmin } from '../services/auth.js';
+import { launchLlmServer, stopLlmServer, getLlmLogs, subscribeLlmLogs, clearLlmLogs } from '../services/builtin/gpuMedia.js';
 
 const router = Router();
 
@@ -198,8 +199,8 @@ router.get('/models', async (req, res) => {
 
 const DEFAULT_RESTART_SCRIPT = 'C:\\AI\\gufo-build-start.cmd';
 
-// POST /api/settings/restart-ai-server -> starts C:\AI\gufo-build-start.cmd (admin)
-router.post('/restart-ai-server', requireAdmin, (req, res) => {
+// POST /api/settings/restart-ai-server -> starts LLM launcher hidden and pipes output into app terminal (admin)
+router.post('/restart-ai-server', requireAdmin, async (req, res) => {
   const scriptPath = (getSetting('llm_model_script') || '').trim() ||
     process.env.RISRIGPT_AI_RESTART_SCRIPT ||
     DEFAULT_RESTART_SCRIPT;
@@ -208,18 +209,60 @@ router.post('/restart-ai-server', requireAdmin, (req, res) => {
   }
 
   try {
-    const child = spawn('cmd.exe', ['/c', 'start', 'Gufo AI Server', scriptPath], {
-      detached: true,
-      stdio: 'ignore',
-      cwd: path.dirname(scriptPath),
-      windowsHide: false
-    });
-    child.unref();
-
-    res.json({ ok: true, message: `Executed ${path.basename(scriptPath)}` });
+    await launchLlmServer(scriptPath);
+    res.json({ ok: true, message: `Executed ${path.basename(scriptPath)} (hidden in app terminal)` });
   } catch (e) {
     res.status(500).json({ error: `Failed to execute restart script: ${e.message}` });
   }
+});
+
+// POST /api/settings/stop-ai-server -> stops the running LLM server (admin)
+router.post('/stop-ai-server', requireAdmin, async (req, res) => {
+  try {
+    await stopLlmServer();
+    res.json({ ok: true, message: 'LLM server stopped' });
+  } catch (e) {
+    res.status(500).json({ error: `Failed to stop LLM server: ${e.message}` });
+  }
+});
+
+// GET /api/settings/llm-logs -> snapshot of integrated LLM terminal logs
+router.get('/llm-logs', (req, res) => {
+  res.json(getLlmLogs());
+});
+
+// POST /api/settings/llm-logs/clear -> clear integrated LLM terminal buffer (admin)
+router.post('/llm-logs/clear', requireAdmin, (req, res) => {
+  clearLlmLogs();
+  res.json({ ok: true });
+});
+
+// GET /api/settings/llm-logs/stream -> live SSE stream of LLM terminal logs
+router.get('/llm-logs/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const writeSse = (event, data) => {
+    if (res.writableEnded || res.destroyed) return;
+    try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch {}
+  };
+
+  writeSse('snapshot', getLlmLogs());
+  const unsub = subscribeLlmLogs((line) => writeSse('log', { line }));
+  const hb = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) {
+      try { res.write(': ping\n\n'); } catch {}
+    }
+  }, 15000);
+  hb.unref?.();
+
+  req.on('close', () => {
+    clearInterval(hb);
+    unsub();
+    if (!res.writableEnded) res.end();
+  });
 });
 
 export default router;

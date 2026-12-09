@@ -56,8 +56,11 @@
       </div>
       <nav id="conv-list" class="conv-list" aria-label="Conversations"></nav>
       <div class="sidebar-foot">
-        <div id="server-status" class="status-pill" title="AI server status">
-          <span class="dot dot-grey"></span><span id="server-status-text">checking…</span>
+        <div class="status-row">
+          <div id="server-status" class="status-pill" title="AI server status">
+            <span class="dot dot-grey"></span><span id="server-status-text">checking…</span>
+          </div>
+          <button type="button" id="btn-llm-terminal" class="llm-term-btn" title="Show LLM server terminal">📺</button>
         </div>
         <div class="foot-buttons">
           <button id="btn-open-settings" class="side-link">⚙ Settings</button>
@@ -537,6 +540,10 @@
           <button type="button" class="btn" id="btn-files-mkdir">＋ Folder</button>
           <button type="button" class="btn" id="btn-files-upload">⬆ Upload</button>
           <input id="files-upload" type="file" class="hidden" />
+          <div class="seg files-view-seg" role="group" aria-label="View mode">
+            <button type="button" class="btn sm active" id="btn-files-view-list" title="List view">☰ List</button>
+            <button type="button" class="btn sm" id="btn-files-view-grid" title="Thumbnails view">🖼 Thumbnails</button>
+          </div>
           <span class="muted" id="files-count"></span>
         </div>
         <div id="files-list" class="file-list"></div>
@@ -636,6 +643,48 @@
         <button type="button" class="btn sm" id="btn-refresh-tasks">🔄 Refresh</button>
       </div>
       <div id="tasks-list" class="tasks-list modal-body"></div>
+    </form>
+  </dialog>
+
+  <!-- ───────── Video generation progress & terminal dialog ───────── -->
+  <dialog id="dlg-video-progress" class="modal video-progress-modal">
+    <form method="dialog" id="video-progress-form">
+      <header class="modal-head">
+        <div class="vp-head-left">
+          <span id="vp-ico" class="vp-ico">🎬</span>
+          <h3 id="vp-title">Video Generation</h3>
+          <span id="vp-badge" class="vp-badge">Running</span>
+        </div>
+        <button type="button" class="icon-btn plain" id="btn-vp-close" title="Hide (keeps running in background)">✕</button>
+      </header>
+      <div class="modal-body vp-body">
+        <div class="vp-progress-box">
+          <div class="vp-progress-top">
+            <span id="vp-stage" class="vp-stage">Starting…</span>
+            <span id="vp-pct" class="vp-pct">0%</span>
+          </div>
+          <div class="vp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="vp-bar-fill" class="vp-bar-fill" style="width: 0%"></div>
+          </div>
+          <div id="vp-meta" class="vp-meta"></div>
+        </div>
+        <div class="vp-term-wrap">
+          <div class="vp-term-bar">
+            <span>Live Terminal Output</span>
+            <button type="button" class="btn sm" id="btn-vp-copy">Copy logs</button>
+          </div>
+          <pre id="vp-terminal" class="vp-terminal"></pre>
+        </div>
+      </div>
+      <div class="row modal-actions vp-actions">
+        <span class="vp-hint">Hiding keeps the job running. Reopen from the 📺 Terminal button.</span>
+        <div class="row vp-btn-group">
+          <button type="button" class="btn" id="btn-vp-hide">Hide</button>
+          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-after" title="Let current video finish cleanly in gufo, then stop batch and restart LLM">⏭ Pause after current</button>
+          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-now" title="Stop current video immediately, keep remaining items queued, and restart LLM">⏸ Pause current</button>
+          <button type="button" class="btn btn-danger" id="btn-vp-cancel">Cancel</button>
+        </div>
+      </div>
     </form>
   </dialog>
 

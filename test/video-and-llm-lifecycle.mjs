@@ -113,12 +113,14 @@ try {
   const mod = BUILTIN_SERVERS.minimax_video;
   check('minimax_video is registered in BUILTIN_SERVERS', !!mod);
   const names = (mod?.tools || []).map((t) => t.name);
-  check('exposes all 4 tools', ['list_loras', 'generate_video', 'edit_video', 'upscale_video'].every((n) => names.includes(n)), names.join(','));
+  check('exposes all 6 tools', ['list_loras', 'generate_video', 'edit_video', 'upscale_video', 'get_first_frame', 'get_last_frame'].every((n) => names.includes(n)), names.join(','));
   const listTool = mod.tools.find((t) => t.name === 'list_loras');
   const genTool = mod.tools.find((t) => t.name === 'generate_video');
   const editTool = mod.tools.find((t) => t.name === 'edit_video');
   const upTool = mod.tools.find((t) => t.name === 'upscale_video');
-  check('list_loras is readOnly', listTool?.readOnly === true);
+  const firstTool = mod.tools.find((t) => t.name === 'get_first_frame');
+  const lastTool = mod.tools.find((t) => t.name === 'get_last_frame');
+  check('list_loras, get_first_frame, get_last_frame are readOnly', listTool?.readOnly === true && firstTool?.readOnly === true && lastTool?.readOnly === true);
   check('generate/edit/upscale are destructive', genTool?.destructive && editTool?.destructive && upTool?.destructive);
 
   const dGen = describeCall('minimax_video__generate_video', { prompt: 'fox in snow', size: '1344x768', seconds: 5, cfg_scale: 3, first_frame: 'frame.png', loras: [{ name: 'h3_character_swap_v1.5', scale: 0.8 }] });
@@ -305,6 +307,176 @@ try {
     setSetting('image_model_script', customImgModel);
     const iCfgDir = resolveImageConfig();
     check('resolveImageConfig() accepts direct model directory path', iCfgDir.modelDir === customImgModel, JSON.stringify(iCfgDir));
+  }
+
+  console.log('\n== 6. get_first_frame & get_last_frame extraction ==');
+  const dFirst = describeCall('minimax_video__get_first_frame', { path: 'f.png' });
+  const dLast = describeCall('minimax_video__get_last_frame', { video: 'clip.mp4' });
+  check('describeCall formats get_first_frame & get_last_frame',
+    dFirst.title.includes('first frame') && dLast.title.includes('last frame') && dLast.detail === 'clip.mp4');
+
+  const frameWorkDir = path.join(tmpDir, 'frames-work');
+  const emptyWorkDir = path.join(tmpDir, 'empty-work');
+  fs.mkdirSync(frameWorkDir, { recursive: true });
+  fs.mkdirSync(emptyWorkDir, { recursive: true });
+  const realMp4 = path.join(frameWorkDir, 'two-tone.mp4');
+  const { execFileSync } = await import('node:child_process');
+  let ffmpegReady = false;
+  try {
+    execFileSync('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=duration=1.2:size=64x64:rate=10',
+      '-pix_fmt', 'yuv420p', realMp4
+    ], { windowsHide: true });
+    ffmpegReady = fs.existsSync(realMp4);
+  } catch { /* ignore if ffmpeg missing */ }
+
+  if (ffmpegReady) {
+    const framePolicy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: frameWorkDir };
+    await runWithPolicy(framePolicy, async () => {
+      const out1 = await firstTool.handler({ video: 'two-tone.mp4', path: 'explicit-first.png' });
+      const out2 = await lastTool.handler({ video: 'two-tone.mp4', path: 'explicit-last.png' });
+      const buf1 = fs.readFileSync(path.join(frameWorkDir, 'explicit-first.png'));
+      const buf2 = fs.readFileSync(path.join(frameWorkDir, 'explicit-last.png'));
+      const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      check('get_first_frame extracts valid PNG from explicit video',
+        out1.includes('explicit-first.png') && buf1.subarray(0, 8).equals(pngSig));
+      check('get_last_frame extracts valid distinct PNG from explicit video',
+        out2.includes('explicit-last.png') && buf2.subarray(0, 8).equals(pngSig) && !buf1.equals(buf2));
+
+      // Auto-resolve newest video when "video" argument is omitted
+      const autoFirst = await firstTool.handler({ path: 'auto-first.png' });
+      const autoLast = await lastTool.handler({ path: 'auto-last.png' });
+      check('get_first_frame auto-resolves newest video in chat folder when omitted',
+        autoFirst.includes('two-tone.mp4') && fs.existsSync(path.join(frameWorkDir, 'auto-first.png')));
+      check('get_last_frame auto-resolves newest video in chat folder when omitted',
+        autoLast.includes('two-tone.mp4') && fs.existsSync(path.join(frameWorkDir, 'auto-last.png')));
+    });
+
+    await runWithPolicy({ approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: emptyWorkDir }, async () => {
+      let emptyErr = null;
+      try { await firstTool.handler({}); } catch (e) { emptyErr = e; }
+      check('get_first_frame throws PolicyError when chat folder has no videos', emptyErr instanceof PolicyError);
+    });
+  } else {
+    console.log('  (skipped real ffmpeg extraction checks: ffmpeg not on PATH)');
+  }
+
+  console.log('\n== 7. qwen_image scale_image, crop_image, detect_faces & gufo options ==');
+  const imgMod = BUILTIN_SERVERS.qwen_image;
+  const imgNames = (imgMod?.tools || []).map((t) => t.name);
+  check('qwen_image exposes all 5 tools (generate, edit, scale, crop, detect_faces)',
+    ['generate_image', 'edit_image', 'scale_image', 'crop_image', 'detect_faces'].every((n) => imgNames.includes(n)),
+    imgNames.join(','));
+  const imgGenTool = imgMod.tools.find((t) => t.name === 'generate_image');
+  check('generate_image schema documents guidance_scale, image (img2img), background, steps, size="auto"',
+    !!imgGenTool?.inputSchema?.properties?.guidance_scale
+    && !!imgGenTool?.inputSchema?.properties?.image
+    && imgGenTool?.inputSchema?.properties?.size?.description?.includes('auto'));
+
+  const vidGenTool = mod.tools.find((t) => t.name === 'generate_video');
+  check('generate_video schema documents all gufo options (face_refine, hf_detail_boost, lock_resolution, vae_fp32, disable_teacache, active_blocks)',
+    ['face_refine', 'hf_detail_boost', 'lock_resolution', 'vae_fp32', 'disable_teacache', 'active_blocks', 'reuse_interval', 'ref_min_long_edge']
+      .every((k) => !!vidGenTool?.inputSchema?.properties?.[k]));
+
+  await runWithPolicy(policy, async () => {
+    const defSpec = buildVideoRequest({ prompt: 'Default flags test' });
+    check('TeaCache, vae_fp32, ref_token_upscale, dense_attention are all disabled by default',
+      defSpec.payload.gufo.disable_teacache === true
+      && defSpec.payload.gufo.vae_fp32 === false
+      && defSpec.payload.gufo.ref_token_upscale === false
+      && defSpec.payload.gufo.dense_attention === false,
+      JSON.stringify(defSpec.payload.gufo));
+
+    const tcSpec = buildVideoRequest({ prompt: 'TeaCache enabled', enable_teacache: true });
+    check('enable_teacache=true sets disable_teacache=false', tcSpec.payload.gufo.disable_teacache === false);
+
+    const hqSpec = buildVideoRequest({ prompt: 'High quality mode', high_quality: true });
+    check('high_quality=true force-enables vae_fp32, ref_token_upscale, and dense_attention',
+      hqSpec.payload.gufo.vae_fp32 === true
+      && hqSpec.payload.gufo.ref_token_upscale === true
+      && hqSpec.payload.gufo.dense_attention === true
+      && hqSpec.payload.gufo.disable_teacache === true,
+      JSON.stringify(hqSpec.payload.gufo));
+
+    const fullSpec = buildVideoRequest({
+      prompt: 'Portrait close-up',
+      size: '1344x768',
+      seconds: 5,
+      frames: 73,
+      steps: 20,
+      cfg_scale: 3.0,
+      lock_resolution: true,
+      vae_fp32: true,
+      disable_teacache: true,
+      dense_attention: true,
+      active_blocks: 40,
+      reuse_interval: 2,
+      hf_detail_boost: 0.25,
+      hf_detail_start_ratio: 0.65,
+      face_refine: true,
+      face_refine_denoise: 0.4,
+      face_refine_steps: 8,
+      face_refine_size: 512,
+      ref_min_long_edge: 1024,
+      ref_max_vision_tokens: 8192
+    });
+    check('buildVideoRequest forwards all gufo tuning options into payload.gufo',
+      fullSpec.payload.gufo.frames === 73
+      && fullSpec.payload.gufo.lock_resolution === true
+      && fullSpec.payload.gufo.vae_fp32 === true
+      && fullSpec.payload.gufo.disable_teacache === true
+      && fullSpec.payload.gufo.active_blocks === 40
+      && fullSpec.payload.gufo.hf_detail_boost === 0.25
+      && fullSpec.payload.gufo.face_refine === true
+      && fullSpec.payload.gufo.face_refine_size === 512,
+      JSON.stringify(fullSpec.payload.gufo));
+  });
+
+  const imgUtilWork = path.join(tmpDir, 'img-util-work');
+  fs.mkdirSync(imgUtilWork, { recursive: true });
+  const srcBig = path.join(imgUtilWork, 'big.png');
+  // Create a 200x100 PNG via Python PIL (which also confirms PIL/cv2 availability)
+  let pyImgReady = false;
+  try {
+    execFileSync('python', [
+      '-c',
+      `from PIL import Image; Image.new('RGB', (200, 100), (40, 140, 220)).save(${JSON.stringify(srcBig)})`
+    ], { windowsHide: true });
+    pyImgReady = fs.existsSync(srcBig);
+  } catch { /* ignore */ }
+
+  if (pyImgReady) {
+    const scaleTool = imgMod.tools.find((t) => t.name === 'scale_image');
+    const cropTool = imgMod.tools.find((t) => t.name === 'crop_image');
+    const faceTool = imgMod.tools.find((t) => t.name === 'detect_faces');
+    const imgPolicy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: imgUtilWork };
+    await runWithPolicy(imgPolicy, async () => {
+      const sOut = await scaleTool.handler({ image: 'big.png', scale: 0.5, path: 'half.png' });
+      const { pngSize } = await import('../server/services/builtin/imageServer.js');
+      const halfDim = pngSize(path.join(imgUtilWork, 'half.png'));
+      check('scale_image downscales 200x100 by 0.5 -> 100x50',
+        sOut.includes('100x50') && halfDim?.width === 100 && halfDim?.height === 50,
+        `${sOut} ${JSON.stringify(halfDim)}`);
+
+      const cOut = await cropTool.handler({ image: 'big.png', x: 20, y: 10, width: 80, height: 40, path: 'cropped.png' });
+      const cropDim = pngSize(path.join(imgUtilWork, 'cropped.png'));
+      check('crop_image crops [20,10,100,50] -> 80x40',
+        cOut.includes('80x40') && cropDim?.width === 80 && cropDim?.height === 40,
+        `${cOut} ${JSON.stringify(cropDim)}`);
+
+      const fOut = JSON.parse(await faceTool.handler({ image: 'big.png' }));
+      check('detect_faces returns structured dimensions & count=0 on solid image',
+        fOut.image_width === 200 && fOut.image_height === 100 && fOut.count === 0 && Array.isArray(fOut.faces),
+        JSON.stringify(fOut));
+
+      const tmpScaleOut = await scaleTool.handler({ image: 'big.png', scale: 0.5 });
+      check('scale_image default output goes into .tmp/', tmpScaleOut.includes('.tmp/') && fs.existsSync(path.join(imgUtilWork, '.tmp')));
+
+      check('generate_image & generate_video default paths use ai_images/ and ai_videos/',
+        imgGenTool.inputSchema.properties.path.description.includes('ai_images/')
+        && vidGenTool.inputSchema.properties.path.description.includes('ai_videos/'));
+    });
   }
 } finally {
   killPidFile();
