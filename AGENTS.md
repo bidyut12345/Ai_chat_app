@@ -2054,6 +2054,11 @@ Status: **done**.
   - Headless Chrome UI screenshot verified `#dlg-video-progress` modal (`Process Video Batch`, live terminal logs, `⏭ Pause after current`, `⏸ Pause current`, `Cancel generation`).
 - **Requires a server restart** when ready (running port-3000 & LLM servers left untouched).
 
+### 2026-12-09 — Fix left panel UI/UX and add CPU/RAM/GPU/VRAM usage
+> "fix the left panel UI UX and add cpu/ram/gpu/gpu memory usage."
+
+Status: **in progress**.
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has
