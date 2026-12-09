@@ -2122,7 +2122,40 @@ Status: **done**.
 ### 2026-12-09 — Auto-start LLM or confirm closing running gufo process on new message
 > "on new message if any gufo process is not running, then  start llm server.  if any gufo process i running but not llm, then show a dialog to user that llm is not runing, do you want to close the running process and start llm."
 
-Status: **in progress**.
+Status: **done**.
+- **Gufo process inspection & LLM auto-start coordinator (`server/services/builtin/gpuMedia.js`)**:
+  - Added `isLocalUrl()`, `isLlmEndpointReady()` (parallel `/ready` + `/models` probe for fast-fail on closed local ports), `classifyGufoCommand()` (quote-aware positional subcommand tokenizer that distinguishes `llm`, `image`, `video`, `upscale` (SeedVR2), and `bench` without being fooled by `"llm"` inside model paths), `listGufoProcesses()` (Windows `Win32_Process`), `inspectGufoLlmState()`, and deduplicated `ensureLlmReady({ forceKillOthers, signal })`.
+  - When LLM is already up (or remote/unmanaged), fast-paths in ~2 ms without spawning PowerShell.
+  - When no `gufo` process is running, starts `resolveLlmStartCmd()` (`llm_model_script` / `C:\AI\gufo-build-start.cmd`) and waits until `/ready` or `/models` answers 200.
+  - When an LLM `gufo` process is already booting, waits for readiness without spawning a duplicate.
+  - When a non-LLM `gufo` process (video/image/upscaler/bench) is running, refuses to kill it unless `forceKillOthers: true` is confirmed.
+- **API routes (`server/routes/chat.js`)**:
+  - Added `GET /api/chat/llm-preflight` (scrubs full command lines for non-admins) and `POST /api/chat/ensure-llm` (`{ force_kill_others }`, returns `409 other_gufo_running` when unconfirmed, enforces admin gate `403` before starting/killing host processes, aborts wait cleanly if client disconnects).
+- **UI dialog & pre-send flow (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#dlg-gufo-conflict` modal and `ensureLlmBeforeSend()` wired into both `sendMessage()` (before creating a chat or clearing the composer draft) and `continueReply()`.
+  - If no `gufo` process is running, auto-starts the LLM server with a live progress dialog (`📺 View LLM Logs` + `Cancel`) and sends the message automatically once ready.
+  - If a non-LLM `gufo` process is running, opens the confirmation dialog listing the running process(es) + PID and asks whether to close the running process and start the LLM server. **Cancel** preserves the typed message and leaves the process running; **Close process & start LLM** closes the running process, starts the LLM server, and sends the message once ready.
+- **Verified**:
+  - `node --check` clean on `gpuMedia.js`, `chat.js`, `public/app.js`, `test/llm-preflight.mjs`.
+  - New `test/llm-preflight.mjs`: **17 passed, 0 failed** (command classification for all 5 modes, `none_running` -> real `.cmd` auto-start & readiness wait, `ready` fast-path, real dummy `gufo` video process detection -> `409` guard -> Headless Chrome UI conflict dialog screenshot, Cancel preserving draft & process, and Confirm killing dummy process, starting mock LLM, and completing the chat turn).
+  - `test/auth.mjs`: **44 passed, 0 failed**; `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs`: **All checks passed**.
+- **Requires a server restart** when ready (server-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Fix duplicate last thinking block in chat conversation
+> "In chat conversation the last thinking block is displaying twice."
+
+Status: **done**.
+- **Root cause (`server/services/chatService.js`)**:
+  - `lastRoundReasoning` was assigned after each round (`line 700`) and persisted onto tool-calling assistant rows (`lines 755 & 774`), but was never cleared afterwards or at the start of the next round. Whenever the following round stopped, errored, or ended without new reasoning, the trailing assistant row fell back to `partialThink || lastRoundReasoning` and saved an identical second copy of the previous round's thinking block (confirmed 25 times in `data/app.db`). Additionally, an aborted trailing round with no new content/reasoning still created an empty phantom assistant row whenever earlier rounds had populated `producedFiles`.
+  - **Fix**: Reset `lastRoundReasoning = ''` at the top of every round and immediately after persisting each tool-call assistant row; only insert the trailing assistant row when the final round actually produced content, segments, reasoning, or a persisted error (`hasFinalOutput`).
+- **Client defensive dedupe for existing chats (`public/app.js`)**:
+  - `buildRenderIndex()` now detects adjacent assistant rows within the same user turn that carry identical persisted `reasoning` (`duplicateReasoningIds`) and suppresses the duplicate `<details class="thinking">` block in `renderMessage()` / `renderSegments()` so already-persisted legacy chats also render cleanly once.
+  - Also updated `reloadConversation()` to request `?limit_turns=...&include_changes=1` so post-turn reload matches `openConversation()` speed.
+- **Verified**:
+  - `node --check` clean on `server/services/chatService.js` and `public/app.js`.
+  - Focused repro test verified: (1) Round 1 thinking + tool call followed by Round 2 upstream 500 error now stores `reasoning: null` on the error row instead of duplicating Round 1's thinking; (2) Headless Chrome opening a legacy chat with two identical persisted thinking rows renders exactly 1 `<details class="thinking">` block while preserving the error box.
+  - All 4 suites passed: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and isolated `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart** when ready (server-side `chatService.js` changed; running port-3000 & LLM servers left untouched).
 
 ## Open watch list
 

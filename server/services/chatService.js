@@ -623,6 +623,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     const roundStartMs = Date.now() - 1000;
     roundText = '';
     roundThink = '';
+    lastRoundReasoning = '';
 
     // Check if any steering directives arrived for the orchestrator
     if (runObj && Array.isArray(runObj.steeringQueue) && runObj.steeringQueue.length) {
@@ -753,6 +754,9 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     if (!runnable.length) {
       for (const tc of assistant.tool_calls) addSeg({ t: 'tc', id: tc.id });
       insertAssistant(conversation.id, assistant.content || '', JSON.stringify(assistant.tool_calls), roundReasoning, JSON.stringify(roundSegs), roundFiles.length ? JSON.stringify(roundFiles) : null);
+      // Reasoning for this round is already persisted on the tool-call row above;
+      // clear it so a later error/stop/break never duplicates it onto the final row.
+      lastRoundReasoning = '';
       messages.push({ role: 'assistant', content: assistant.content || '', tool_calls: assistant.tool_calls });
       for (const tc of assistant.tool_calls) {
         const resultText = unavailableToolResult(tc.function.name);
@@ -772,6 +776,9 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
 
     // Persist the assistant tool-call message, then execute each call.
     const toolCallRow = insertAssistant(conversation.id, assistant.content || '', JSON.stringify(assistant.tool_calls), roundReasoning, JSON.stringify(roundSegs), null);
+    // Reasoning for this round is already persisted on toolCallRow; clear it so
+    // a subsequent error, abort, or max-rounds break never writes it a second time.
+    lastRoundReasoning = '';
     messages.push({ role: 'assistant', content: assistant.content || '', tool_calls: assistant.tool_calls });
 
     let firedSubagent = false;
@@ -981,15 +988,19 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   // on its last round (each round re-sends the whole history, so the last round
   // is the fullest). This is what the context meter shows.
   const contextTokens = stats.rounds.reduce((m, r) => Math.max(m, r.prompt), 0);
-  // Don't store a completely empty assistant row when nothing was produced —
-  // unless the turn failed, where the reason itself is the only output and
-  // must survive a reload. User stops are not persisted.
+  // Don't store a completely empty assistant row when nothing new was produced
+  // in the final round — unless the turn failed, where the reason itself is the
+  // only output and must survive a reload. Earlier rounds' produced files are
+  // already persisted on their own tool-call rows, so an aborted/empty trailing
+  // round must not create a phantom duplicate row.
   const keepError = !!(finalError && !aborted);
+  const finalReasoning = partialThink || lastRoundReasoning || null;
+  const hasFinalOutput = !!(finalContent || segsJson || finalReasoning || keepError);
   let saved = null;
-  if (finalContent || segsJson || filesJson || keepError) {
+  if (hasFinalOutput) {
     const info = msgInserter(db).run(conversation.id, 'assistant', finalContent, null, null, null);
     setExtras(info.lastInsertRowid, {
-      reasoning: partialThink || lastRoundReasoning || null,
+      reasoning: finalReasoning,
       segments: segsJson,
       files: filesJson,
       durationMs,

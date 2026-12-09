@@ -1021,8 +1021,10 @@ function buildRenderIndex(msgs, fileChanges) {
   let lastAssistantId = -1;
   const lastAssistantInTurnIds = new Set();
   const priorUserByAssistantId = new Map();
+  const duplicateReasoningIds = new Set();
   let currentUser = null;
   let lastAssistantInCurTurn = null;
+  let prevAssistantReasoning = '';
 
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
@@ -1032,8 +1034,15 @@ function buildRenderIndex(msgs, fileChanges) {
       if (lastAssistantInCurTurn) lastAssistantInTurnIds.add(lastAssistantInCurTurn.id);
       currentUser = m;
       lastAssistantInCurTurn = null;
+      prevAssistantReasoning = '';
     } else if (m.role === 'assistant') {
       if (m.id > lastAssistantId) lastAssistantId = m.id;
+      const rTrim = typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
+      if (rTrim && prevAssistantReasoning && rTrim === prevAssistantReasoning) {
+        duplicateReasoningIds.add(m.id);
+      } else if (rTrim) {
+        prevAssistantReasoning = rTrim;
+      }
       lastAssistantInCurTurn = m;
       if (currentUser) priorUserByAssistantId.set(m.id, currentUser);
     }
@@ -1050,7 +1059,7 @@ function buildRenderIndex(msgs, fileChanges) {
     arr.push(fc);
   }
 
-  return { toolResultByCallId, lastAssistantId, lastAssistantInTurnIds, priorUserByAssistantId, fileChangesByMsgId };
+  return { toolResultByCallId, lastAssistantId, lastAssistantInTurnIds, priorUserByAssistantId, duplicateReasoningIds, fileChangesByMsgId };
 }
 
 function renderMessages(preserveScroll = false) {
@@ -1438,13 +1447,14 @@ function renderMessage(m) {
 
   const files = parseFiles(m.files);
   const segs = parseSegments(m.segments);
+  const hideDupReasoning = !!(renderIndex && renderIndex.duplicateReasoningIds.has(m.id));
   if (m.role === 'assistant' && segs.length) {
     // Ordered layout saved by the server: thinking / text / tool calls / files
     // interleaved exactly as they were streamed.
-    renderSegments(bubble, m, segs, files);
+    renderSegments(bubble, m, segs, files, { hideReasoning: hideDupReasoning });
   } else {
     // Legacy rows (or rows without a stored layout): thinking, text, files, tools.
-    if (m.reasoning) {
+    if (m.reasoning && !hideDupReasoning) {
       bubble.append(
         el('details', { class: 'thinking' },
           el('summary', {}, `🧠 Thinking (${m.reasoning.length.toLocaleString()} characters)`),
@@ -1570,12 +1580,12 @@ function toolChip(tc) {
  * thinking/text segments render the whole string at the first occurrence and
  * later ones are skipped (a round's thinking/text is contiguous in practice).
  */
-function renderSegments(bubble, m, segs, files) {
+function renderSegments(bubble, m, segs, files, { hideReasoning = false } = {}) {
   const calls = new Map(parseToolCalls(m.tool_calls).map((tc) => [tc.id, tc]));
   let thinkDone = false;
   let textDone = false;
   const addThinking = () => {
-    if (thinkDone || !m.reasoning) return;
+    if (thinkDone || hideReasoning || !m.reasoning) return;
     thinkDone = true;
     bubble.append(
       el('details', { class: 'thinking' },
@@ -4953,13 +4963,15 @@ async function finishRun(r, d) {
 async function reloadConversation(convId) {
   if (convId !== state.currentId) return;
   try {
-    const fresh = await api(`/conversations/${convId}`);
+    const keepTurns = Math.max(INITIAL_USER_TURNS, visibleUserTurns);
+    const fresh = await api(`/conversations/${convId}?limit_turns=${keepTurns}&include_changes=1`);
     // The user may have switched conversations while the fetch was in flight.
     // Re-check before painting — otherwise a slow response for the OLD chat
     // overwrites the NEW chat currently on screen (message bleed).
     if (convId !== state.currentId) return;
     state.messages = fresh.messages || [];
-    state.fileChanges = await fetchFileChanges(convId);
+    state.pagination = fresh.pagination || null;
+    state.fileChanges = Array.isArray(fresh.file_changes) ? fresh.file_changes : await fetchFileChanges(convId);
     if (convId !== state.currentId) return;
     renderMessages();
   } catch {
