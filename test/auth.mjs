@@ -158,6 +158,12 @@ async function main() {
   check('bob cannot call MCP tools directly (403)', bobMcpCall.status === 403, `status=${bobMcpCall.status}`);
   const bobFs = await bob.req('/fs/browse');
   check('bob cannot browse the server disk (403)', bobFs.status === 403, `status=${bobFs.status}`);
+  const outsideImg = path.join(tmp, 'thumb-secret.png');
+  fs.writeFileSync(outsideImg, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
+  const bobThumb = await bob.raw(`/fs/thumb?path=${encodeURIComponent(outsideImg)}`);
+  check('bob cannot fetch admin server thumbnails (403)', bobThumb.status === 403, `status=${bobThumb.status}`);
+  const aliceThumb = await alice.raw(`/fs/thumb?path=${encodeURIComponent(outsideImg)}`);
+  check('admin alice can fetch server image thumbnails (200)', aliceThumb.status === 200 && /image\/png/.test(aliceThumb.headers.get('content-type') || ''), `status=${aliceThumb.status}`);
 
   const outsideFile = path.join(tmp, 'server-only.txt');
   fs.writeFileSync(outsideFile, 'admin-only server asset\n');

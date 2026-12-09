@@ -15,6 +15,7 @@ import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
 import { imageTools, stopImageServer } from './imageServer.js';
 import { videoTools } from './videoServer.js';
+import { memoryTools } from './memoryServer.js';
 import { backgroundTasks } from '../backgroundTasks.js';
 import { stopBrowsers } from './cdp.js';
 
@@ -72,6 +73,12 @@ export const BUILTIN_SERVERS = {
     version: '1.0.0',
     description: 'Generate and edit MP4 videos (with LoRAs, CFG, reference images, first/last frames) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
     tools: videoTools
+  },
+  memory: {
+    label: 'Built-in persistent memory',
+    version: '1.0.0',
+    description: 'Remember facts and preferences across chats in separate Manual (user-requested) and Auto (automatically learned) memory stores, and forget or clear memories on demand.',
+    tools: memoryTools
   }
 };
 

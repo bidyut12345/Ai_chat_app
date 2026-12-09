@@ -13,6 +13,7 @@ import mcpRouter from './routes/mcp.js';
 import approvalsRouter from './routes/approvals.js';
 import questionsRouter from './routes/questions.js';
 import tasksRouter from './routes/tasks.js';
+import memoriesRouter from './routes/memories.js';
 import authRouter from './routes/auth.js';
 import { attachUser, requireAuth, requireAdmin } from './services/auth.js';
 import { connectAll, stopAll } from './services/mcpManager.js';
@@ -92,6 +93,7 @@ app.use('/api/mcp', mcpRouter);
 app.use('/api/approvals', approvalsRouter);
 app.use('/api/questions', questionsRouter);
 app.use('/api/tasks', tasksRouter);
+app.use('/api/memories', memoriesRouter);
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 

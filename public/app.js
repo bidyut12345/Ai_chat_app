@@ -62,7 +62,7 @@ function saveActiveConvId(id) {
   try {
     const wantHash = id ? `#chat=${id}` : '';
     if (window.location.hash !== wantHash) {
-      history.replaceState(null, '', wantHash || (window.location.pathname + window.location.search));
+      history.replaceState(history.state, '', wantHash || (window.location.pathname + window.location.search));
     }
   } catch { /* ignore */ }
 }
@@ -283,14 +283,32 @@ function current() {
   return state.conversations.find((c) => c.id === state.currentId) || null;
 }
 
-/** Reflect a new title in the header input and sidebar (used by AI titling). */
-function applyTitle(title) {
+/** Reflect a new title (and optional renamed default workdir) in header, sidebar, and chat options. */
+function applyTitle(title, workdir) {
   if (!title) return;
   const c = current();
-  if (c) c.title = title;
+  if (c) {
+    c.title = title;
+    if (workdir) {
+      const oldDir = c.workdir;
+      c.workdir = workdir;
+      if (oldDir && oldDir !== workdir) {
+        for (const other of state.conversations) {
+          if (other.id !== c.id && other.workdir === oldDir) other.workdir = workdir;
+        }
+      }
+    }
+  }
   const input = $('#chat-title');
   if (input && document.activeElement !== input) input.value = title;
+  if (workdir) {
+    const co = $('#co-workdir');
+    if (co) co.value = workdir;
+    updateToolsHint();
+  }
+  renderParentCrumb();
   renderConvList();
+  updateTabTitle();
 }
 
 /* ───────────────────────── Sidebar ───────────────────────── */
@@ -311,18 +329,122 @@ function toggleSidebar(force) {
   }
 }
 
+const TREE_COLLAPSED_KEY = 'risrigpt_tree_collapsed';
+function loadCollapsedTreeIds() {
+  try {
+    const raw = localStorage.getItem(TREE_COLLAPSED_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.map(Number).filter((n) => Number.isFinite(n) && n > 0) : []);
+  } catch {
+    return new Set();
+  }
+}
+const collapsedTreeIds = loadCollapsedTreeIds();
+function saveCollapsedTreeIds() {
+  try { localStorage.setItem(TREE_COLLAPSED_KEY, JSON.stringify([...collapsedTreeIds])); } catch { /* ignore */ }
+}
+
+function expandAncestorChain(id) {
+  if (!id) return;
+  const byId = new Map(state.conversations.map((c) => [c.id, c]));
+  const seen = new Set();
+  let cur = byId.get(id);
+  let changed = false;
+  while (cur && cur.parent_id && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (collapsedTreeIds.delete(Number(cur.parent_id))) changed = true;
+    cur = byId.get(Number(cur.parent_id));
+  }
+  if (changed) saveCollapsedTreeIds();
+}
+
+function renderParentCrumb() {
+  const bar = $('#chat-parent-crumb');
+  if (!bar) return;
+  const subBtn = $('#btn-new-subchat');
+  if (subBtn) subBtn.disabled = !state.currentId;
+  const c = current();
+  if (!c || !c.parent_id) {
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    return;
+  }
+  const byId = new Map(state.conversations.map((x) => [x.id, x]));
+  const ancestors = [];
+  const seen = new Set([c.id]);
+  let pid = Number(c.parent_id);
+  while (pid && !seen.has(pid)) {
+    seen.add(pid);
+    const p = byId.get(pid);
+    if (!p) break;
+    ancestors.unshift(p);
+    pid = Number(p.parent_id);
+  }
+  if (!ancestors.length) {
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.innerHTML = '';
+  bar.classList.remove('hidden');
+  ancestors.forEach((p, idx) => {
+    if (idx > 0) bar.append(el('span', { class: 'chat-parent-sep', 'aria-hidden': 'true' }, '›'));
+    const label = p.title || 'Untitled';
+    bar.append(el('button', {
+      type: 'button',
+      class: 'chat-parent-link',
+      title: `Open parent chat: ${label}`,
+      onclick: () => openConversation(p.id)
+    }, idx === 0 ? `📁 ${label}` : label));
+  });
+  bar.append(el('span', { class: 'chat-parent-sep', 'aria-hidden': 'true' }, '›'));
+}
+
 function renderConvList() {
   const list = $('#conv-list');
   list.innerHTML = '';
   const clearBtn = $('#btn-clear-search');
   if (clearBtn) clearBtn.classList.toggle('hidden', !state.search);
 
+  const all = state.conversations || [];
+  if (!all.length) {
+    list.append(el('div', { class: 'conv-empty' }, 'No conversations yet.'));
+    return;
+  }
+
+  const byId = new Map(all.map((c) => [c.id, c]));
+  const childrenOf = new Map();
+  for (const c of all) {
+    const pid = c.parent_id && byId.has(Number(c.parent_id)) && Number(c.parent_id) !== c.id
+      ? Number(c.parent_id)
+      : null;
+    if (pid != null) {
+      let arr = childrenOf.get(pid);
+      if (!arr) { arr = []; childrenOf.set(pid, arr); }
+      arr.push(c);
+    }
+  }
+
   const q = state.search.trim().toLowerCase();
-  const items = state.conversations.filter(
-    (c) => !q || (c.title || '').toLowerCase().includes(q) || (c.preview || '').toLowerCase().includes(q)
-  );
-  if (!items.length) {
-    if (q) {
+  const visibleIds = new Set();
+  const forceExpandIds = new Set();
+
+  if (q) {
+    for (const c of all) {
+      if ((c.title || '').toLowerCase().includes(q) || (c.preview || '').toLowerCase().includes(q)) {
+        visibleIds.add(c.id);
+        let cur = c;
+        const seen = new Set();
+        while (cur && cur.parent_id && byId.has(Number(cur.parent_id)) && !seen.has(cur.id)) {
+          seen.add(cur.id);
+          const pid = Number(cur.parent_id);
+          visibleIds.add(pid);
+          forceExpandIds.add(pid);
+          cur = byId.get(pid);
+        }
+      }
+    }
+    if (!visibleIds.size) {
       list.append(el('div', { class: 'conv-empty' },
         el('span', {}, `No chats match "${state.search.trim()}".`),
         el('button', {
@@ -336,26 +458,60 @@ function renderConvList() {
           }
         }, 'Clear search')
       ));
-    } else {
-      list.append(el('div', { class: 'conv-empty' }, 'No conversations yet.'));
+      return;
     }
-    return;
+  } else {
+    for (const c of all) visibleIds.add(c.id);
+    if (state.currentId) expandAncestorChain(state.currentId);
   }
 
-  const pinned = items.filter((c) => !!c.pinned);
-  const recent = items.filter((c) => !c.pinned);
+  const buildNode = (c, depth = 0, visited = new Set()) => {
+    if (!visibleIds.has(c.id) || visited.has(c.id)) return null;
+    const nextVisited = new Set(visited);
+    nextVisited.add(c.id);
 
-  const appendRow = (c) => {
+    const kids = (childrenOf.get(c.id) || []).filter((k) => visibleIds.has(k.id));
+    const hasKids = kids.length > 0;
+    const collapsed = hasKids && collapsedTreeIds.has(c.id) && !forceExpandIds.has(c.id);
     const running = runningIds.has(c.id);
     const title = c.title || 'Untitled';
+
+    const toggleEl = hasKids
+      ? el('button', {
+          type: 'button',
+          class: `conv-tree-toggle${collapsed ? ' is-collapsed' : ''}`,
+          title: collapsed ? 'Expand sub-chats' : 'Collapse sub-chats',
+          'aria-label': collapsed ? 'Expand sub-chats' : 'Collapse sub-chats',
+          'aria-expanded': collapsed ? 'false' : 'true',
+          onclick: (ev) => {
+            ev.stopPropagation();
+            if (collapsedTreeIds.has(c.id)) collapsedTreeIds.delete(c.id);
+            else collapsedTreeIds.add(c.id);
+            saveCollapsedTreeIds();
+            renderConvList();
+          }
+        }, '▾')
+      : (depth > 0 ? el('span', { class: 'conv-tree-branch', 'aria-hidden': 'true' }, '↳') : null);
+
     const main = el('div', { class: 'conv-main' },
       el('div', { class: 'conv-title' },
         el('span', { class: 'conv-title-text', title }, title),
+        hasKids ? el('span', { class: 'conv-sub-badge', title: `${kids.length} sub-chat${kids.length === 1 ? '' : 's'}` }, String(kids.length)) : null,
         running ? el('span', { class: 'conv-spinner', title: 'Generating…', 'aria-label': 'Generating…' }) : null
       ),
       c.workdir ? el('div', { class: 'conv-path', title: c.workdir }, shortPath(c.workdir)) : null
     );
     const actions = el('div', { class: 'conv-actions' },
+      el('button', {
+        type: 'button',
+        class: 'conv-add-sub',
+        title: 'New sub-chat inside this chat',
+        'aria-label': 'New sub-chat inside this chat',
+        onclick: (ev) => {
+          ev.stopPropagation();
+          newConversation(c.id);
+        }
+      }, '＋'),
       el('button', {
         type: 'button',
         class: `conv-pin${c.pinned ? ' on' : ''}`,
@@ -369,7 +525,7 @@ function renderConvList() {
       el('button', {
         type: 'button',
         class: 'conv-del',
-        title: 'Delete conversation',
+        title: depth > 0 ? 'Delete sub-chat' : (hasKids ? 'Delete project & sub-chats' : 'Delete conversation'),
         'aria-label': 'Delete conversation',
         onclick: (ev) => {
           ev.stopPropagation();
@@ -377,19 +533,37 @@ function renderConvList() {
         }
       }, '🗑')
     );
-    list.append(el('div', {
-      class: `conv-item${c.id === state.currentId ? ' active' : ''}`,
+    const row = el('div', {
+      class: `conv-item${c.id === state.currentId ? ' active' : ''}${depth > 0 ? ' is-child' : ''}${hasKids ? ' is-parent' : ''}`,
       'data-conv-id': String(c.id),
       onclick: () => openConversation(c.id)
-    }, main, actions));
+    }, toggleEl, main, actions);
+
+    const wrap = el('div', { class: 'conv-tree-node' }, row);
+    if (hasKids) {
+      const childWrap = el('div', { class: `conv-tree-children${collapsed ? ' hidden' : ''}` });
+      for (const k of kids) {
+        const kNode = buildNode(k, depth + 1, nextVisited);
+        if (kNode) childWrap.append(kNode);
+      }
+      wrap.append(childWrap);
+    }
+    return wrap;
   };
+
+  const roots = all.filter((c) => (!c.parent_id || !byId.has(Number(c.parent_id)) || Number(c.parent_id) === c.id) && visibleIds.has(c.id));
+  const pinned = roots.filter((c) => !!c.pinned);
+  const recent = roots.filter((c) => !c.pinned);
 
   if (pinned.length) {
     list.append(el('div', { class: 'conv-group-label' },
       el('span', {}, 'Pinned'),
       el('span', { class: 'conv-group-count' }, String(pinned.length))
     ));
-    for (const c of pinned) appendRow(c);
+    for (const c of pinned) {
+      const n = buildNode(c, 0);
+      if (n) list.append(n);
+    }
   }
   if (recent.length) {
     if (pinned.length) {
@@ -398,7 +572,10 @@ function renderConvList() {
         el('span', { class: 'conv-group-count' }, String(recent.length))
       ));
     }
-    for (const c of recent) appendRow(c);
+    for (const c of recent) {
+      const n = buildNode(c, 0);
+      if (n) list.append(n);
+    }
   }
 }
 
@@ -422,16 +599,34 @@ function setSysBar(elBar, pct, baseCls) {
   else if (clamped >= 70) elBar.classList.add('is-warn');
 }
 
+function setSysTemp(elTemp, tempC) {
+  if (!elTemp) return;
+  const n = tempC != null && tempC !== '' ? Number(tempC) : NaN;
+  if (!Number.isFinite(n) || n <= 0) {
+    elTemp.textContent = '';
+    elTemp.classList.add('hidden');
+    elTemp.classList.remove('is-warm', 'is-hot');
+    return;
+  }
+  const r = Math.round(n);
+  elTemp.textContent = `${r}°C`;
+  elTemp.classList.remove('hidden', 'is-warm', 'is-hot');
+  if (r >= 90) elTemp.classList.add('is-hot');
+  else if (r >= 75) elTemp.classList.add('is-warm');
+}
+
 function renderSystemMetrics(m) {
   if (!m) return;
   const cpuPct = Math.round(Number(m.cpu?.percent) || 0);
   const cpuVal = $('#sys-cpu-val');
   if (cpuVal) cpuVal.textContent = `${cpuPct}%`;
+  setSysTemp($('#sys-cpu-temp'), m.cpu?.temperature_c);
   setSysBar($('#sys-cpu-bar'), m.cpu?.percent, '');
   const cpuTile = $('#sys-tile-cpu');
   if (cpuTile) {
+    const temp = m.cpu?.temperature_c != null ? ` · ${Math.round(m.cpu.temperature_c)}°C` : '';
     const model = m.cpu?.model ? ` · ${m.cpu.model}` : '';
-    cpuTile.title = `CPU: ${m.cpu?.percent ?? 0}% (${m.cpu?.cores || '?'} threads${model})`;
+    cpuTile.title = `CPU: ${m.cpu?.percent ?? 0}%${temp} (${m.cpu?.cores || '?'} threads${model})`;
   }
 
   const ramUsedGb = fmtGbShort(m.ram?.used_bytes);
@@ -454,10 +649,11 @@ function renderSystemMetrics(m) {
     const gpuPct = Math.round(Number(gpu.utilization_percent) || 0);
     const gpuVal = $('#sys-gpu-val');
     if (gpuVal) gpuVal.textContent = `${gpuPct}%`;
+    setSysTemp($('#sys-gpu-temp'), gpu.temperature_c);
     setSysBar($('#sys-gpu-bar'), gpu.utilization_percent, 'is-gpu');
     if (gpuTile) {
       gpuTile.classList.remove('is-na');
-      const temp = gpu.temperature_c != null ? ` · ${gpu.temperature_c}°C` : '';
+      const temp = gpu.temperature_c != null ? ` · ${Math.round(gpu.temperature_c)}°C` : '';
       gpuTile.title = `${gpu.name || 'GPU'}: ${gpu.utilization_percent ?? 0}%${temp}`;
     }
 
@@ -474,6 +670,7 @@ function renderSystemMetrics(m) {
   } else {
     if (gpuTag) gpuTag.textContent = '';
     if ($('#sys-gpu-val')) $('#sys-gpu-val').textContent = 'N/A';
+    setSysTemp($('#sys-gpu-temp'), null);
     if ($('#sys-vram-val')) $('#sys-vram-val').textContent = 'N/A';
     setSysBar($('#sys-gpu-bar'), 0, 'is-gpu');
     setSysBar($('#sys-vram-bar'), 0, 'is-vram');
@@ -565,13 +762,14 @@ async function deleteConversation(id) {
     renderMessages();
     renderChatOptions();
     updateContextMeterFromMessages();
+    updateTabTitle();
   }
   await loadConversations();
   toast('Conversation deleted');
 }
 
 /* ───────────────────────── Conversation ───────────────────────── */
-async function newConversation() {
+async function newConversation(parentId = null) {
   if (state.currentId) {
     chatDrafts.set(state.currentId, $('#input').value);
   }
@@ -588,11 +786,18 @@ async function newConversation() {
   lastContext = { tokens: 0, window: Number(state.settings.context_window) || 0, trigger: 0, fresh: false };
   renderContextMeter({ processed: 0, generated: 0, context: 0 }, lastContext.window);
 
-  const defaultPrompt = state.prompts.find((p) => p.is_default);
+  const pid = parentId ? Number(parentId) : null;
+  const body = pid
+    ? { parent_id: pid }
+    : { prompt_id: state.prompts.find((p) => p.is_default)?.id ?? null, model: state.settings.model || null };
   const conv = await api('/conversations', {
     method: 'POST',
-    body: { prompt_id: defaultPrompt?.id ?? null, model: state.settings.model || null }
+    body
   });
+  if (pid) {
+    collapsedTreeIds.delete(pid);
+    saveCollapsedTreeIds();
+  }
   state.conversations.unshift(conv);
   renderConvList();
   await openConversation(conv.id);
@@ -614,6 +819,7 @@ async function openConversation(id, opts = {}) {
 
   // Switching away must NOT stop the generation — just detach the viewer.
   detachRun();
+  clearQuestionPrompts();
   setRunningBadge(state.currentId, runningIds.has(state.currentId));
 
   // Reset context meter and clear stale state immediately so the old chat's tokens/messages never leak
@@ -689,14 +895,16 @@ async function openConversation(id, opts = {}) {
   $('#chat-title').value = conv.title || 'New chat';
   $('#sel-prompt').value = conv.prompt_id ?? '';
   if ($('#sel-effort')) $('#sel-effort').value = conv.reasoning_effort || state.settings.reasoning_effort || 'auto';
+  renderParentCrumb();
   renderMessages();
   updateChatSub();
   renderChatOptions();
+  updateTabTitle();
   if (conv.context) applyContextStatus(conv.context);
   else updateContextMeterFromMessages();
 
-  // If this chat is generating, resume watching it live.
-  if (runningIds.has(id)) attachToRun(id, 0, runStartedAt.get(id));
+  // If this chat is generating, resume watching it live (skipping rounds already in DB).
+  if (runningIds.has(id)) attachToRun(id, 0, runStartedAt.get(id), { sinceMsgId: maxLoadedMsgId() });
   loadPendingQuestions(id);
 }
 
@@ -925,6 +1133,7 @@ async function compactNow() {
   btn.classList.add('compacting');
   const prev = btn.textContent;
   btn.textContent = '⏳ Compacting…';
+  const tabOp = beginTabOp('Compacting');
   try {
     const r = await api('/chat/compact', { method: 'POST', body: { conversation_id: state.currentId, level } });
     if (r.compressed) {
@@ -945,6 +1154,7 @@ async function compactNow() {
   } catch (e) {
     toast(e.message || 'Compaction failed.', true);
   } finally {
+    endTabOp(tabOp);
     btn.disabled = false;
     btn.classList.remove('compacting');
     btn.textContent = prev;
@@ -1170,6 +1380,11 @@ function renderMessages(preserveScroll = false) {
     }
   } finally {
     renderIndex = null;
+  }
+  // Never wipe an active live-streaming bubble when re-rendering the transcript
+  // (e.g. clicking "Load earlier", refreshing file changes, or background sync).
+  if (run && run.conversationId === state.currentId && run.node) {
+    box.append(run.node);
   }
   if (preserveScroll) {
     const newScrollHeight = box.scrollHeight;
@@ -1714,23 +1929,34 @@ function tokenBreakdown(m) {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
-const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv)$/i;
 const isImageFile = (f) => !!f && !f.dir && IMAGE_EXT_RE.test(f.name || '');
 const isVideoFile = (f) => !!f && !f.dir && VIDEO_EXT_RE.test(f.name || '');
 
-/** A produced video file: inline player with download + SeedVR2 upscale buttons. */
+/** A produced video file: inline player with dialog popup + download + SeedVR2 upscale buttons. */
 function videoChip(f) {
-  return el('figure', { class: 'file-chip file-chip-video', title: f.path },
+  const inlineUrl = fileUrl(f.path, false);
+  const dlUrl = fileUrl(f.path);
+  return el('figure', {
+    class: 'file-chip file-chip-video',
+    title: `${f.path || f.name} — click to open in video dialog`,
+    'data-video-src': inlineUrl,
+    'data-video-dl': dlUrl,
+    'data-video-name': f.name || 'video',
+    'data-video-path': f.path || '',
+    'data-video-size': f.size != null ? String(f.size) : ''
+  },
     el('video', {
       class: 'file-video',
-      src: fileUrl(f.path, false),
+      src: inlineUrl,
       controls: true,
       preload: 'metadata'
     }),
     el('figcaption', {},
-      el('span', { class: 'file-chip-name' }, f.name),
+      el('span', { class: 'file-chip-name', title: 'Click to open video in dialog' }, f.name),
       el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
-      el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save'),
+      el('button', { type: 'button', class: 'file-chip-open', title: 'Open video in dialog window' }, '⛶ Open'),
+      el('a', { class: 'file-chip-dl', href: dlUrl, download: f.name, title: 'Download' }, '⬇ save'),
       upscaleBtn(f, '3b'),
       upscaleBtn(f, '7b')
     )
@@ -1751,6 +1977,16 @@ function imageChip(f) {
       el('span', { class: 'file-chip-name' }, f.name),
       el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
       el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save'),
+      el('button', {
+        class: 'file-chip-dl',
+        type: 'button',
+        title: 'Remember this image, face, or object in Persistent Memory',
+        onclick: (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          rememberImageFromChat(f);
+        }
+      }, '🧠'),
       upscaleBtn(f, '3b'),
       upscaleBtn(f, '7b')
     )
@@ -1878,6 +2114,7 @@ function upscaleBtn(f, model) {
       }
 
       if (!job.userHidden) openVideoProgressModal(jobId);
+      const upscaleTabOp = beginTabOp('Upscaling');
 
       try {
         const res = await fetch(`/api/conversations/${convId}/fs/upscale`, {
@@ -1919,6 +2156,7 @@ function upscaleBtn(f, model) {
             if (d.job_id) job.jobId = d.job_id;
             appendVideoJobLogs(job, d.logs);
             updateUpscaleVisual(visualEl, termBtn, job);
+            updateAppBusy();
             const dlg = $('#dlg-video-progress');
             if (!job.userHidden && !job.done && !job.cancelled && dlg && !dlg.open) {
               openVideoProgressModal(jobId);
@@ -1964,6 +2202,7 @@ function upscaleBtn(f, model) {
         if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
         toast(err.message || String(err), true);
       } finally {
+        endTabOp(upscaleTabOp);
         btn.disabled = false;
         btn.textContent = prev;
       }
@@ -1979,12 +2218,102 @@ function applyUpscaled(figure, r) {
   if (img) { img.src = fileUrl(r.path, false); img.alt = r.name; }
   const vid = figure.querySelector('video');
   if (vid) { vid.src = fileUrl(r.path, false); vid.load(); }
+  if (figure.classList.contains('file-chip-video')) {
+    figure.dataset.videoSrc = fileUrl(r.path, false);
+    figure.dataset.videoDl = fileUrl(r.path);
+    figure.dataset.videoName = r.name || 'video';
+    figure.dataset.videoPath = r.path || '';
+    figure.dataset.videoSize = r.size != null ? String(r.size) : '';
+    figure.title = `${r.path || r.name} — click to open in video dialog`;
+  }
   const nameEl = figure.querySelector('.file-chip-name, .img-tile-name, .file-preview-head strong');
   if (nameEl) nameEl.textContent = r.name;
   const sizeEl = figure.querySelector('.file-chip-size');
   if (sizeEl) sizeEl.textContent = fmtSize(r.size);
   const dl = figure.querySelector('a.file-chip-dl') || (figure.classList.contains('file-preview') ? figure.querySelector('.file-preview-head a') : null);
   if (dl) { dl.href = fileUrl(r.path); dl.download = r.name; }
+}
+
+// ── Video player dialog state (opened by clicking any video in .file-chips) ──
+const VIDEO_PLAYER = { items: [], index: 0 };
+
+function readVideoChipItem(chipEl) {
+  if (!chipEl) return null;
+  const vid = chipEl.querySelector('video');
+  const dl = chipEl.querySelector('a.file-chip-dl');
+  const nameEl = chipEl.querySelector('.file-chip-name');
+  const sizeEl = chipEl.querySelector('.file-chip-size');
+  const src = chipEl.dataset.videoSrc || vid?.currentSrc || vid?.getAttribute('src') || '';
+  const dlHref = chipEl.dataset.videoDl || dl?.getAttribute('href') || src;
+  const name = chipEl.dataset.videoName || nameEl?.textContent?.trim() || dl?.getAttribute('download') || 'Video';
+  const sizeText = chipEl.dataset.videoSize
+    ? fmtSize(Number(chipEl.dataset.videoSize))
+    : (sizeEl?.textContent?.trim() || '');
+  if (!src) return null;
+  return { src, dlHref, name, sizeText };
+}
+
+function showVideoDialogIndex(index, startTime = 0) {
+  const dlg = $('#dlg-video-player');
+  const videoEl = $('#vp-dlg-video');
+  const titleEl = $('#vp-dlg-title');
+  const counterEl = $('#vp-dlg-counter');
+  const sizeEl = $('#vp-dlg-size');
+  const dlEl = $('#vp-dlg-dl');
+  const prevBtn = $('#vp-dlg-prev');
+  const nextBtn = $('#vp-dlg-next');
+  const item = VIDEO_PLAYER.items[index];
+  if (!dlg || !videoEl || !item) return;
+
+  VIDEO_PLAYER.index = index;
+  const n = VIDEO_PLAYER.items.length;
+  if (titleEl) {
+    titleEl.textContent = item.name;
+    titleEl.title = item.name;
+  }
+  if (counterEl) {
+    counterEl.textContent = n > 1 ? `${index + 1} / ${n}` : '';
+    counterEl.classList.toggle('hidden', n < 2);
+  }
+  if (sizeEl) {
+    sizeEl.textContent = item.sizeText || '';
+    sizeEl.classList.toggle('hidden', !item.sizeText);
+  }
+  if (dlEl) {
+    dlEl.href = item.dlHref || item.src;
+    dlEl.download = item.name || 'video.mp4';
+  }
+  if (prevBtn) prevBtn.classList.toggle('hidden', n < 2);
+  if (nextBtn) nextBtn.classList.toggle('hidden', n < 2);
+
+  videoEl.pause();
+  videoEl.src = item.src;
+  const seekTo = Number.isFinite(Number(startTime)) && Number(startTime) > 0 ? Number(startTime) : 0;
+  const startPlayback = () => {
+    if (seekTo > 0) {
+      try { videoEl.currentTime = seekTo; } catch { /* ignore */ }
+    }
+    videoEl.play().catch(() => { /* autoplay may be blocked until user clicks play */ });
+  };
+  if (seekTo > 0) {
+    videoEl.addEventListener('loadedmetadata', startPlayback, { once: true });
+  }
+  videoEl.load();
+  if (!dlg.open) dlg.showModal();
+  if (seekTo === 0) startPlayback();
+}
+
+function openVideoDialog(items, index = 0, startTime = 0) {
+  if (!Array.isArray(items) || !items.length) return;
+  VIDEO_PLAYER.items = items;
+  const safeIdx = Math.max(0, Math.min(items.length - 1, Number(index) || 0));
+  showVideoDialogIndex(safeIdx, startTime);
+}
+
+function stepVideoDialog(delta) {
+  const n = VIDEO_PLAYER.items.length;
+  if (n < 2) return;
+  showVideoDialogIndex((VIDEO_PLAYER.index + delta + n) % n, 0);
 }
 
 // ── Lightbox state: the group of images the viewer is currently paging ──
@@ -2089,14 +2418,30 @@ function fileChips(files) {
   for (const f of videos) box.append(videoChip(f));
 
   for (const f of others) {
-    box.append(el('span', { class: 'file-chip', title: f.path },
+    const chip = el('span', {
+      class: 'file-chip is-clickable',
+      role: 'button',
+      tabindex: '0',
+      title: `${f.path || f.name} — click to ${f.dir ? 'open folder' : 'open in editor'}`,
+      onclick: (ev) => {
+        if (ev.target.closest('a.file-chip-dl, button')) return;
+        openFileInEditorDialog(f);
+      },
+      onkeydown: (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          openFileInEditorDialog(f);
+        }
+      }
+    },
       el('span', {}, f.dir ? '📁' : '📄'),
       el('span', { class: 'file-chip-name' }, f.name),
       f.dir ? null : el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
       f.dir
-        ? el('a', { class: 'file-chip-dl', href: folderZipUrl(f.path), download: `${f.name}.zip`, title: `Download "${f.name}" folder as .zip` }, '⬇ zip')
-        : el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download' }, '⬇ save')
-    ));
+        ? el('a', { class: 'file-chip-dl', href: folderZipUrl(f.path), download: `${f.name}.zip`, title: `Download "${f.name}" folder as .zip`, onclick: (ev) => ev.stopPropagation() }, '⬇ zip')
+        : el('a', { class: 'file-chip-dl', href: fileUrl(f.path), download: f.name, title: 'Download', onclick: (ev) => ev.stopPropagation() }, '⬇ save')
+    );
+    box.append(chip);
   }
   return box;
 }
@@ -3411,8 +3756,41 @@ const serverFilePicker = {
   entries: [],
   selected: new Map(), // absPath -> entry
   filter: '',
-  adminMode: false
+  adminMode: false,
+  view: (() => {
+    try { return localStorage.getItem('risrigpt_sf_view') === 'list' ? 'list' : 'tiles'; } catch { return 'tiles'; }
+  })()
 };
+
+function serverFileThumbUrl(entryPath) {
+  if (!entryPath) return '';
+  if (serverFilePicker.adminMode) {
+    return `/api/fs/thumb?path=${encodeURIComponent(entryPath)}`;
+  }
+  return `/api/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(entryPath)}&inline=1`;
+}
+
+function setServerFileView(mode) {
+  const next = mode === 'list' ? 'list' : 'tiles';
+  serverFilePicker.view = next;
+  try { localStorage.setItem('risrigpt_sf_view', next); } catch { /* ignore */ }
+  syncServerFileViewButtons();
+  renderServerFileList();
+}
+
+function syncServerFileViewButtons() {
+  const isTiles = serverFilePicker.view === 'tiles';
+  const bTiles = $('#btn-sf-view-tiles');
+  const bList = $('#btn-sf-view-list');
+  if (bTiles) {
+    bTiles.classList.toggle('active', isTiles);
+    bTiles.setAttribute('aria-pressed', isTiles ? 'true' : 'false');
+  }
+  if (bList) {
+    bList.classList.toggle('active', !isTiles);
+    bList.setAttribute('aria-pressed', !isTiles ? 'true' : 'false');
+  }
+}
 
 function serverFileError(msg) {
   const elErr = $('#sf-error');
@@ -3443,12 +3821,16 @@ function updateServerFileSelectionUi() {
 function renderServerFileList() {
   const list = $('#sf-list');
   if (!list) return;
+  const isTiles = serverFilePicker.view === 'tiles';
+  list.classList.toggle('is-tiles', isTiles);
+  syncServerFileViewButtons();
   list.innerHTML = '';
   const q = serverFilePicker.filter.trim().toLowerCase();
   const visible = (serverFilePicker.entries || []).filter(
     (e) => !q || (e.name || '').toLowerCase().includes(q)
   );
   if (!visible.length) {
+    list.classList.remove('is-tiles');
     list.append(el('div', { class: 'muted', style: 'padding:16px;text-align:center;' },
       q ? `No matches for "${serverFilePicker.filter.trim()}"` : 'Empty folder'
     ));
@@ -3458,26 +3840,64 @@ function renderServerFileList() {
 
   for (const e of visible) {
     if (e.dir) {
-      list.append(el('div', {
-        class: 'sf-row is-dir',
-        onclick: () => browseServerFiles(e.path)
-      },
-      el('span', { class: 'sf-row-ico' }, '📁'),
-      el('span', { class: 'sf-row-name', title: e.path }, e.name),
-      el('span', { class: 'sf-row-meta' }, 'folder')));
-    } else {
-      const checked = serverFilePicker.selected.has(e.path);
-      const isImg = PREVIEW_IMAGE.test(e.name || '');
-      const isVid = PREVIEW_VIDEO.test(e.name || '');
-      const ico = isImg ? '🖼️' : isVid ? '🎬' : '📄';
-      const chk = el('input', { type: 'checkbox', class: 'sf-row-chk', tabindex: '-1' });
+      if (isTiles) {
+        list.append(el('div', {
+          class: 'sf-tile is-dir',
+          title: e.path,
+          onclick: () => browseServerFiles(e.path)
+        },
+        el('div', { class: 'sf-tile-media' }, el('span', { class: 'sf-tile-ico' }, '📁')),
+        el('div', { class: 'sf-tile-info' },
+          el('span', { class: 'sf-tile-name' }, e.name),
+          el('span', { class: 'sf-tile-meta' }, 'folder')
+        )));
+      } else {
+        list.append(el('div', {
+          class: 'sf-row is-dir',
+          onclick: () => browseServerFiles(e.path)
+        },
+        el('span', { class: 'sf-row-ico' }, '📁'),
+        el('span', { class: 'sf-row-name', title: e.path }, e.name),
+        el('span', { class: 'sf-row-meta' }, 'folder')));
+      }
+      continue;
+    }
+
+    const checked = serverFilePicker.selected.has(e.path);
+    const isImg = PREVIEW_IMAGE.test(e.name || '');
+    const isVid = PREVIEW_VIDEO.test(e.name || '');
+    const ico = isImg ? '🖼️' : isVid ? '🎬' : '📄';
+    const sizeText = e.size != null ? fmtSize(e.size) : '';
+
+    if (isTiles) {
+      const chk = el('input', { type: 'checkbox', class: 'sf-tile-chk', tabindex: '-1' });
       chk.checked = checked;
-      list.append(el('div', {
-        class: `sf-row is-file${checked ? ' is-selected' : ''}`,
+      const media = el('div', { class: 'sf-tile-media' });
+      if (isImg) {
+        const img = el('img', {
+          class: 'sf-tile-img',
+          src: serverFileThumbUrl(e.path),
+          alt: e.name,
+          loading: 'lazy',
+          onerror: () => {
+            img.remove();
+            media.append(el('span', { class: 'sf-tile-ico' }, '🖼️'));
+          }
+        });
+        media.append(img);
+      } else {
+        media.append(el('span', { class: 'sf-tile-ico' }, ico));
+      }
+      const tile = el('div', {
+        class: `sf-tile is-file${checked ? ' is-selected' : ''}`,
+        title: e.path,
         onclick: () => {
-          if (serverFilePicker.selected.has(e.path)) serverFilePicker.selected.delete(e.path);
-          else serverFilePicker.selected.set(e.path, e);
-          renderServerFileList();
+          const nowSelected = !serverFilePicker.selected.has(e.path);
+          if (nowSelected) serverFilePicker.selected.set(e.path, e);
+          else serverFilePicker.selected.delete(e.path);
+          tile.classList.toggle('is-selected', nowSelected);
+          chk.checked = nowSelected;
+          updateServerFileSelectionUi();
         },
         ondblclick: async () => {
           serverFilePicker.selected.set(e.path, e);
@@ -3485,9 +3905,47 @@ function renderServerFileList() {
         }
       },
       chk,
-      el('span', { class: 'sf-row-ico' }, ico),
+      media,
+      el('div', { class: 'sf-tile-info' },
+        el('span', { class: 'sf-tile-name' }, e.name),
+        el('span', { class: 'sf-tile-meta' }, sizeText)
+      ));
+      list.append(tile);
+    } else {
+      const chk = el('input', { type: 'checkbox', class: 'sf-row-chk', tabindex: '-1' });
+      chk.checked = checked;
+      let lead;
+      if (isImg) {
+        lead = el('img', {
+          class: 'sf-row-thumb',
+          src: serverFileThumbUrl(e.path),
+          alt: '',
+          loading: 'lazy',
+          onerror: (ev) => { ev.currentTarget.replaceWith(el('span', { class: 'sf-row-ico' }, '🖼️')); }
+        });
+      } else {
+        lead = el('span', { class: 'sf-row-ico' }, ico);
+      }
+      const row = el('div', {
+        class: `sf-row is-file${checked ? ' is-selected' : ''}`,
+        onclick: () => {
+          const nowSelected = !serverFilePicker.selected.has(e.path);
+          if (nowSelected) serverFilePicker.selected.set(e.path, e);
+          else serverFilePicker.selected.delete(e.path);
+          row.classList.toggle('is-selected', nowSelected);
+          chk.checked = nowSelected;
+          updateServerFileSelectionUi();
+        },
+        ondblclick: async () => {
+          serverFilePicker.selected.set(e.path, e);
+          await attachSelectedServerFiles();
+        }
+      },
+      chk,
+      lead,
       el('span', { class: 'sf-row-name', title: e.path }, e.name),
-      el('span', { class: 'sf-row-meta' }, e.size != null ? fmtSize(e.size) : '')));
+      el('span', { class: 'sf-row-meta' }, sizeText));
+      list.append(row);
     }
   }
   updateServerFileSelectionUi();
@@ -3563,32 +4021,37 @@ async function attachSelectedServerFiles() {
   serverFileError('');
   let attached = 0;
   const errors = [];
-  for (const f of chosen) {
-    try {
-      const res = await api(`/conversations/${state.currentId}/fs/attach-server`, {
-        method: 'POST',
-        body: { path: f.path }
-      });
-      const entry = res.entry;
-      entry.attachmentKind = res.kind;
-      const isImg = res.kind === 'image';
-      const previewUrl = isImg
-        ? `/api/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(entry.path)}&inline=1`
-        : '';
-      state.attachments.push({
-        name: entry.name,
-        size: entry.size ?? f.size ?? 0,
-        mime: res.mime || 'application/octet-stream',
-        kind: res.kind || 'file',
-        data: res.data_base64 || '',
-        previewUrl,
-        serverEntry: entry,
-        fromServer: true
-      });
-      attached++;
-    } catch (e) {
-      errors.push(`${f.name}: ${e.message}`);
+  const attachTabOp = beginTabOp('Attaching');
+  try {
+    for (const f of chosen) {
+      try {
+        const res = await api(`/conversations/${state.currentId}/fs/attach-server`, {
+          method: 'POST',
+          body: { path: f.path }
+        });
+        const entry = res.entry;
+        entry.attachmentKind = res.kind;
+        const isImg = res.kind === 'image';
+        const previewUrl = isImg
+          ? `/api/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(entry.path)}&inline=1`
+          : '';
+        state.attachments.push({
+          name: entry.name,
+          size: entry.size ?? f.size ?? 0,
+          mime: res.mime || 'application/octet-stream',
+          kind: res.kind || 'file',
+          data: res.data_base64 || '',
+          previewUrl,
+          serverEntry: entry,
+          fromServer: true
+        });
+        attached++;
+      } catch (e) {
+        errors.push(`${f.name}: ${e.message}`);
+      }
     }
+  } finally {
+    endTabOp(attachTabOp);
   }
   renderAttachments();
   if (errors.length) {
@@ -3640,71 +4103,383 @@ async function createFolder() {
 }
 
 /* ───────────────────────── Chat file manager ───────────────────────── */
-const fileBrowser = { path: '', root: '', parent: null, view: 'list', entries: [], previewImage: null };
+const FILES_VIEW_STORAGE_KEY = 'risrigpt_files_view';
+function readSavedFilesView() {
+  try {
+    const v = localStorage.getItem(FILES_VIEW_STORAGE_KEY);
+    if (v === 'list' || v === 'grid') return v;
+  } catch { /* ignore */ }
+  return 'grid';
+}
+
+const fileBrowser = {
+  path: '',
+  root: '',
+  parent: null,
+  view: readSavedFilesView(),
+  entries: [],
+  filter: '',
+  kind: 'all',
+  sort: 'name',
+  previewEntry: null,
+  previewNav: null,
+  previewCv: null
+};
+
+const PREVIEW_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
+const PREVIEW_VIDEO = /\.(mp4|m4v|webm|mov|mkv)$/i;
+const PREVIEW_MD = /\.(md|markdown)$/i;
+const PREVIEW_HTML = /\.(html?|xhtml)$/i;
+const PREVIEW_CODE = /\.(js|mjs|cjs|ts|tsx|jsx|py|json|css|scss|less|html?|xhtml|md|markdown|txt|log|sql|sh|bash|ps1|cmd|bat|yml|yaml|toml|ini|cfg|env|xml|csv|c|cc|cpp|h|hpp|cs|java|go|rs|rb|php|swift|kt)$/i;
+const PREVIEW_ARCHIVE = /\.(zip|tar|gz|tgz|7z|rar)$/i;
+
+function fileTypeMeta(e) {
+  if (e.dir) return { kind: 'folders', badge: 'DIR', tone: '', ico: '📁' };
+  const name = e.name || '';
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toUpperCase().slice(0, 5) : 'FILE';
+  if (PREVIEW_IMAGE.test(name)) return { kind: 'images', badge: ext, tone: 'is-img', ico: '🖼' };
+  if (PREVIEW_VIDEO.test(name)) return { kind: 'videos', badge: ext, tone: 'is-vid', ico: '🎬' };
+  if (PREVIEW_MD.test(name)) return { kind: 'code', badge: ext, tone: 'is-md', ico: '📝' };
+  if (/\.json$/i.test(name)) return { kind: 'code', badge: 'JSON', tone: 'is-json', ico: '{}' };
+  if (PREVIEW_ARCHIVE.test(name)) return { kind: 'other', badge: ext, tone: 'is-zip', ico: '🗜' };
+  if (PREVIEW_CODE.test(name)) return { kind: 'code', badge: ext, tone: 'is-code', ico: '📄' };
+  return { kind: 'other', badge: ext, tone: '', ico: '📄' };
+}
+
+function fmtShortDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return d.toLocaleDateString([], sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function relPathFromRoot(fullPath, rootPath) {
+  if (!fullPath) return '';
+  if (!rootPath) return fullPath;
+  const norm = (s) => String(s).replace(/\\/g, '/').replace(/\/+$/, '');
+  const f = norm(fullPath);
+  const r = norm(rootPath);
+  if (f.toLowerCase() === r.toLowerCase()) return '';
+  if (f.toLowerCase().startsWith(r.toLowerCase() + '/')) return f.slice(r.length + 1);
+  return fullPath;
+}
 
 function setFilesView(mode) {
-  fileBrowser.view = mode === 'grid' ? 'grid' : 'list';
+  fileBrowser.view = mode === 'list' ? 'list' : 'grid';
+  try { localStorage.setItem(FILES_VIEW_STORAGE_KEY, fileBrowser.view); } catch { /* ignore */ }
+  syncFilesViewButtons();
+  if (!fileBrowser.previewEntry) renderFilesEntries();
+}
+
+function syncFilesViewButtons() {
   $('#btn-files-view-list')?.classList.toggle('active', fileBrowser.view === 'list');
   $('#btn-files-view-grid')?.classList.toggle('active', fileBrowser.view === 'grid');
-  if (!fileBrowser.previewImage) renderFilesEntries();
+}
+
+function setFilesKindFilter(kind) {
+  fileBrowser.kind = kind || 'all';
+  for (const b of document.querySelectorAll('#files-kind-pills .fb-kind-pill')) {
+    b.classList.toggle('active', b.dataset.kind === fileBrowser.kind);
+  }
+  if (!fileBrowser.previewEntry) renderFilesEntries();
+}
+
+function setFilesPreviewState(on) {
+  const dlg = $('#dlg-files');
+  if (dlg) dlg.classList.toggle('is-previewing', !!on);
+}
+
+function toggleFilesMkdirBar(show) {
+  const bar = $('#files-mkdir-bar');
+  if (!bar) return;
+  const next = typeof show === 'boolean' ? show : bar.classList.contains('hidden');
+  bar.classList.toggle('hidden', !next);
+  if (next) {
+    const inp = $('#files-new');
+    if (inp) { inp.value = ''; inp.focus(); }
+  }
+}
+
+function renderFileBreadcrumbs() {
+  const nav = $('#files-breadcrumbs');
+  if (!nav) return;
+  nav.innerHTML = '';
+  const root = fileBrowser.root || '';
+  const cur = fileBrowser.path || root;
+  const sep = (cur || root).includes('\\') && !(cur || root).includes('/') ? '\\' : '/';
+  const rel = relPathFromRoot(cur, root);
+  const parts = rel ? rel.split('/').filter(Boolean) : [];
+  const rootLabel = root ? (root.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Workspace') : 'Workspace';
+
+  const makeCrumb = (label, targetPath, isCurrent, title) => el('button', {
+    type: 'button',
+    class: `fb-crumb${isCurrent ? ' is-current' : ''}`,
+    title: title || targetPath || root,
+    onclick: () => {
+      if (isCurrent && !fileBrowser.previewEntry) return;
+      exitFilePreviewOrBrowse(targetPath);
+    }
+  }, label);
+
+  nav.append(makeCrumb(`🏠 ${rootLabel}`, '', parts.length === 0 && !fileBrowser.previewEntry, root));
+  let acc = root.replace(/[\\/]+$/, '');
+  parts.forEach((seg, idx) => {
+    acc = acc ? `${acc}${sep}${seg}` : seg;
+    const target = acc;
+    const isLast = idx === parts.length - 1 && !fileBrowser.previewEntry;
+    nav.append(el('span', { class: 'fb-crumb-sep', 'aria-hidden': 'true' }, '›'));
+    nav.append(makeCrumb(seg, target, isLast, target));
+  });
+  if (fileBrowser.previewEntry) {
+    nav.append(el('span', { class: 'fb-crumb-sep', 'aria-hidden': 'true' }, '›'));
+    nav.append(el('span', { class: 'fb-crumb is-current', title: fileBrowser.previewEntry.path }, fileBrowser.previewEntry.name));
+  }
+  nav.scrollLeft = nav.scrollWidth;
+
+  const upBtn = $('#btn-files-up');
+  if (upBtn) upBtn.disabled = !fileBrowser.parent && !fileBrowser.previewEntry;
+}
+
+function exitFilePreviewOrBrowse(targetPath) {
+  if (fileBrowser.previewCv && typeof fileBrowser.previewCv.isDirty === 'function' && fileBrowser.previewCv.isDirty()) {
+    if (!confirm('You have unsaved changes. Discard and leave this file?')) return;
+  }
+  fileBrowser.previewEntry = null;
+  fileBrowser.previewNav = null;
+  fileBrowser.previewCv = null;
+  setFilesPreviewState(false);
+  browseFiles(targetPath);
+}
+
+function filteredSortedFileEntries() {
+  const all = fileBrowser.entries || [];
+  const q = (fileBrowser.filter || '').trim().toLowerCase();
+  const kind = fileBrowser.kind || 'all';
+  const filtered = all.filter((e) => {
+    if (q && !(e.name || '').toLowerCase().includes(q)) return false;
+    if (kind !== 'all') {
+      const m = fileTypeMeta(e);
+      if (kind === 'folders' && !e.dir) return false;
+      if (kind !== 'folders' && (e.dir || m.kind !== kind)) return false;
+    }
+    return true;
+  });
+  const sortBy = fileBrowser.sort || 'name';
+  return [...filtered].sort((a, b) => {
+    if (a.dir !== b.dir) return a.dir ? -1 : 1;
+    if (sortBy === 'mtime') {
+      const ta = a.mtime ? Date.parse(a.mtime) : 0;
+      const tb = b.mtime ? Date.parse(b.mtime) : 0;
+      if (tb !== ta) return tb - ta;
+    } else if (sortBy === 'size') {
+      const sa = Number(a.size) || 0;
+      const sb = Number(b.size) || 0;
+      if (sb !== sa) return sb - sa;
+    } else if (sortBy === 'type') {
+      const ea = fileTypeMeta(a).badge;
+      const eb = fileTypeMeta(b).badge;
+      if (ea !== eb) return ea.localeCompare(eb);
+    }
+    return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+  });
+}
+
+async function attachWorkspaceFileToChat(e) {
+  if (!e || e.dir || !state.currentId) return;
+  const attachTabOp = beginTabOp('Attaching');
+  try {
+    const res = await api(`/conversations/${state.currentId}/fs/attach-server`, {
+      method: 'POST',
+      body: { path: e.path }
+    });
+    const entry = res.entry;
+    entry.attachmentKind = res.kind;
+    const isImg = res.kind === 'image';
+    const previewUrl = isImg
+      ? `/api/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(entry.path)}&inline=1`
+      : '';
+    state.attachments.push({
+      name: entry.name,
+      size: entry.size ?? e.size ?? 0,
+      mime: res.mime || 'application/octet-stream',
+      kind: res.kind || 'file',
+      data: res.data_base64 || '',
+      previewUrl,
+      serverEntry: entry,
+      fromServer: true
+    });
+    renderAttachments();
+    $('#dlg-files')?.close();
+    toast(`Attached ${entry.name} to chat`);
+    $('#input')?.focus();
+  } catch (err) {
+    filesError(err.message || 'Could not attach file');
+  } finally {
+    endTabOp(attachTabOp);
+  }
+}
+
+function updateFilesCountPill(shownCount) {
+  const pill = $('#files-count');
+  if (!pill) return;
+  const all = fileBrowser.entries || [];
+  const totalBytes = all.reduce((s, x) => s + (x.dir ? 0 : (Number(x.size) || 0)), 0);
+  const sizePart = totalBytes > 0 ? ` · ${fmtSize(totalBytes)}` : '';
+  if (shownCount !== all.length) {
+    pill.textContent = `${shownCount} / ${all.length} items${sizePart}`;
+  } else {
+    pill.textContent = `${all.length} item${all.length === 1 ? '' : 's'}${sizePart}`;
+  }
 }
 
 function renderFilesEntries() {
   const list = $('#files-list');
   if (!list) return;
-  fileBrowser.previewImage = null;
-  list.classList.toggle('is-grid', fileBrowser.view === 'grid');
+  fileBrowser.previewEntry = null;
+  fileBrowser.previewNav = null;
+  fileBrowser.previewCv = null;
+  setFilesPreviewState(false);
+  syncFilesViewButtons();
+  renderFileBreadcrumbs();
+
+  const all = fileBrowser.entries || [];
+  const entries = filteredSortedFileEntries();
+  updateFilesCountPill(entries.length);
+
+  list.classList.toggle('is-grid', fileBrowser.view === 'grid' && entries.length > 0);
   list.innerHTML = '';
-  const entries = fileBrowser.entries || [];
+
+  if (!all.length) {
+    list.append(
+      el('div', { class: 'fb-empty' },
+        el('div', { class: 'fb-empty-ico' }, '📂'),
+        el('div', { class: 'fb-empty-title' }, 'This folder is empty'),
+        el('div', { class: 'fb-empty-sub' }, 'Upload files, drag & drop here, or create a subfolder.'),
+        el('div', { class: 'fb-empty-acts' },
+          el('button', { type: 'button', class: 'btn btn-primary sm', onclick: () => $('#files-upload')?.click() }, '⬆ Upload files'),
+          el('button', { type: 'button', class: 'btn sm', onclick: () => toggleFilesMkdirBar(true) }, '＋ New folder')
+        )
+      )
+    );
+    return;
+  }
+
   if (!entries.length) {
-    list.append(el('div', { class: 'muted' }, 'Empty folder'));
+    list.append(
+      el('div', { class: 'fb-empty' },
+        el('div', { class: 'fb-empty-ico' }, '🔍'),
+        el('div', { class: 'fb-empty-title' }, 'No matching files'),
+        el('div', { class: 'fb-empty-sub' }, 'Try a different search term or type filter.'),
+        el('div', { class: 'fb-empty-acts' },
+          el('button', {
+            type: 'button',
+            class: 'btn sm',
+            onclick: () => {
+              fileBrowser.filter = '';
+              const s = $('#files-search');
+              if (s) s.value = '';
+              $('#btn-files-search-clear')?.classList.add('hidden');
+              setFilesKindFilter('all');
+            }
+          }, 'Clear filters')
+        )
+      )
+    );
     return;
   }
 
   for (const e of entries) {
+    const meta = fileTypeMeta(e);
+    const openItem = e.dir ? () => browseFiles(e.path) : () => previewFile(e);
+    const stop = (fn) => (ev) => { ev.stopPropagation(); fn(ev); };
+
+    const attachBtn = e.dir ? null : el('button', {
+      type: 'button',
+      class: 'btn btn-ghost icon-btn',
+      title: 'Attach to chat',
+      onclick: stop(() => attachWorkspaceFileToChat(e))
+    }, '📎');
+    const copyBtn = el('button', {
+      type: 'button',
+      class: 'btn btn-ghost icon-btn',
+      title: 'Copy path',
+      onclick: stop(async () => {
+        const rel = relPathFromRoot(e.path, fileBrowser.root) || e.path;
+        toast((await copyText(rel)) ? `Copied: ${rel}` : 'Copy failed');
+      })
+    }, '📋');
     const dlBtn = e.dir
-      ? el('a', { class: 'btn btn-ghost icon-btn', href: folderZipUrl(e.path), download: `${e.name}.zip`, title: `Download "${e.name}" folder as .zip` }, '⬇')
-      : el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), download: e.name, title: 'Download file' }, '⬇');
+      ? el('a', { class: 'btn btn-ghost icon-btn', href: folderZipUrl(e.path), download: `${e.name}.zip`, title: `Download "${e.name}" folder as .zip`, onclick: (ev) => ev.stopPropagation() }, '⬇')
+      : el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), download: e.name, title: 'Download file', onclick: (ev) => ev.stopPropagation() }, '⬇');
 
     if (fileBrowser.view === 'grid') {
-      const openItem = e.dir ? () => browseFiles(e.path) : () => previewFile(e);
       let media;
+      let mediaCls = 'file-grid-media';
       if (e.dir) {
+        mediaCls += ' is-folder';
         media = el('span', { class: 'file-grid-ico' }, '📁');
-      } else if (PREVIEW_IMAGE.test(e.path)) {
+      } else if (meta.kind === 'images') {
         media = el('img', { class: 'file-grid-thumb', src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' });
-      } else if (PREVIEW_VIDEO.test(e.path)) {
+      } else if (meta.kind === 'videos') {
+        mediaCls += ' is-video';
         media = el('span', { class: 'file-grid-ico' }, '🎬');
       } else {
-        media = el('span', { class: 'file-grid-ico' }, '📄');
+        media = el('span', { class: `fb-ext-badge ${meta.tone}` }, meta.badge);
       }
-      const card = el('div', { class: 'file-grid-card' },
-        el('div', { class: 'file-grid-media', title: e.path, onclick: openItem }, media),
+
+      const card = el('div', { class: 'file-grid-card', onclick: openItem });
+      const mediaBox = el('div', { class: mediaCls, title: e.path }, media);
+      if (!e.dir && (meta.kind === 'images' || meta.kind === 'videos')) {
+        mediaBox.append(el('span', { class: 'file-grid-badge' }, meta.badge));
+      }
+      card.append(
+        mediaBox,
         el('div', { class: 'file-grid-body' },
-          el('div', { class: 'file-grid-name', title: e.path, onclick: openItem }, e.name),
+          el('div', { class: 'file-grid-name', title: e.name }, e.name),
           el('div', { class: 'file-grid-foot' },
-            el('span', { class: 'file-grid-meta' }, e.dir ? 'Folder' : fmtSize(e.size)),
-            el('span', { class: 'file-grid-acts' },
+            el('span', { class: 'file-grid-meta', title: e.mtime ? `${fmtSize(e.size)} · ${fmtShortDate(e.mtime)}` : '' }, e.dir ? 'Folder' : fmtSize(e.size)),
+            el('span', { class: 'file-grid-acts', onclick: (ev) => ev.stopPropagation() },
+              attachBtn,
+              copyBtn,
               dlBtn,
-              el('button', { class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: () => renameEntry(e, card) }, '✎'),
-              el('button', { class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: (ev) => deleteEntry(e, ev.currentTarget) }, '🗑')
+              el('button', { type: 'button', class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: stop(() => renameEntry(e, card)) }, '✎'),
+              el('button', { type: 'button', class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: stop((ev) => deleteEntry(e, ev.currentTarget)) }, '🗑')
             )
           )
         )
       );
       list.append(card);
     } else {
-      const row = el('div', { class: 'file-row' },
-        el('span', { class: 'file-ico' }, e.dir ? '📁' : '📄'),
-        el('span', {
-          class: 'file-name', title: e.path,
-          onclick: e.dir ? () => browseFiles(e.path) : () => previewFile(e)
-        }, e.name),
-        el('span', { class: 'file-meta' }, e.dir ? '' : fmtSize(e.size)),
-        el('span', { class: 'file-acts' },
+      let visual;
+      if (e.dir) {
+        visual = el('div', { class: 'fb-row-visual is-folder' }, '📁');
+      } else if (meta.kind === 'images') {
+        visual = el('div', { class: 'fb-row-visual' },
+          el('img', { class: 'fb-row-thumb', src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' })
+        );
+      } else {
+        visual = el('div', { class: 'fb-row-visual' },
+          el('span', { class: `fb-ext-badge ${meta.tone}` }, meta.badge)
+        );
+      }
+      const row = el('div', { class: 'file-row', onclick: openItem });
+      row.append(
+        visual,
+        el('span', { class: 'file-name', title: e.path }, e.name),
+        el('span', { class: 'fb-row-mtime', title: e.mtime || '' }, fmtShortDate(e.mtime)),
+        el('span', { class: 'file-meta' }, e.dir ? 'Folder' : fmtSize(e.size)),
+        el('span', { class: 'file-acts', onclick: (ev) => ev.stopPropagation() },
+          attachBtn,
+          copyBtn,
           dlBtn,
-          el('button', { class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: () => renameEntry(e, row) }, '✎'),
-          el('button', { class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: (ev) => deleteEntry(e, ev.currentTarget) }, '🗑'))
+          el('button', { type: 'button', class: 'btn btn-ghost icon-btn', title: 'Rename', onclick: stop(() => renameEntry(e, row)) }, '✎'),
+          el('button', { type: 'button', class: 'btn btn-ghost icon-btn', title: 'Delete', onclick: stop((ev) => deleteEntry(e, ev.currentTarget)) }, '🗑')
+        )
       );
       list.append(row);
     }
@@ -3713,6 +4488,7 @@ function renderFilesEntries() {
 
 function filesError(msg) {
   const pre = $('#files-error');
+  if (!pre) return;
   pre.textContent = msg || '';
   pre.classList.toggle('hidden', !msg);
 }
@@ -3746,8 +4522,9 @@ async function browseFiles(p) {
     fileBrowser.root = r.root;
     fileBrowser.parent = r.parent;
     fileBrowser.entries = r.entries || [];
-    $('#files-path').value = r.path;
-    $('#files-count').textContent = `${r.entries.length}${r.truncated ? ` of ${r.total}` : ''} items`;
+    const pathInp = $('#files-path');
+    if (pathInp) pathInp.value = r.path;
+    toggleFilesMkdirBar(false);
     renderFilesEntries();
     filesError('');
   } catch (e) {
@@ -3755,43 +4532,71 @@ async function browseFiles(p) {
   }
 }
 
-const PREVIEW_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
-const PREVIEW_VIDEO = /\.(mp4|webm|mov)$/i;
-const PREVIEW_MD = /\.(md|markdown)$/i;
-const PREVIEW_HTML = /\.(html?|xhtml)$/i;
-
 async function previewFile(e) {
   filesError('');
   const list = $('#files-list');
   list.classList.remove('is-grid');
-  fileBrowser.previewImage = null;
-  const sizeSpan = el('span', { class: 'muted' }, fmtSize(e.size));
-  const head = (extra = [], cv = null) =>
-    el('div', { class: 'row file-preview-head' },
-      el('strong', {}, e.name),
-      sizeSpan,
-      ...extra,
-      el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), title: 'Download' }, '⬇'),
-      el('button', {
-        class: 'btn',
-        onclick: () => {
-          fileBrowser.previewImage = null;
-          if (cv && typeof cv.isDirty === 'function' && cv.isDirty() && !confirm('You have unsaved changes. Discard and go back?')) return;
-          browseFiles(fileBrowser.path);
-        }
-      }, '⬅ back')
+  fileBrowser.previewEntry = e;
+  fileBrowser.previewNav = null;
+  fileBrowser.previewCv = null;
+  setFilesPreviewState(true);
+  renderFileBreadcrumbs();
+
+  const meta = fileTypeMeta(e);
+  const sizeSpan = el('span', { class: 'fb-preview-meta' }, `${fmtSize(e.size)}${e.mtime ? ` · ${fmtShortDate(e.mtime)}` : ''}`);
+  const goBack = (cv = null) => {
+    const activeCv = cv || fileBrowser.previewCv;
+    if (activeCv && typeof activeCv.isDirty === 'function' && activeCv.isDirty() && !confirm('You have unsaved changes. Discard and go back?')) return;
+    fileBrowser.previewEntry = null;
+    fileBrowser.previewNav = null;
+    fileBrowser.previewCv = null;
+    setFilesPreviewState(false);
+    browseFiles(fileBrowser.path);
+  };
+
+  const head = (extra = [], cv = null) => {
+    fileBrowser.previewCv = cv;
+    return el('div', { class: 'file-preview-head' },
+      el('button', { type: 'button', class: 'btn sm', onclick: () => goBack(cv) }, '← Back'),
+      el('div', { class: 'fb-preview-title-group' },
+        el('span', { class: `fb-ext-badge ${meta.tone}` }, meta.badge),
+        el('strong', { title: e.path }, e.name),
+        sizeSpan
+      ),
+      el('div', { class: 'fb-preview-tools' },
+        ...extra,
+        el('button', { type: 'button', class: 'btn sm', title: 'Attach to chat', onclick: () => attachWorkspaceFileToChat(e) }, '📎 Attach'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost icon-btn',
+          title: 'Copy path',
+          onclick: async () => {
+            const rel = relPathFromRoot(e.path, fileBrowser.root) || e.path;
+            toast((await copyText(rel)) ? `Copied: ${rel}` : 'Copy failed');
+          }
+        }, '📋'),
+        el('a', { class: 'btn btn-ghost icon-btn', href: fileUrl(e.path), download: e.name, title: 'Download' }, '⬇'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost icon-btn',
+          title: 'Delete file',
+          onclick: (ev) => deleteEntry(e, ev.currentTarget, { onDeleted: () => goBack(null) })
+        }, '🗑')
+      )
     );
+  };
   list.innerHTML = '';
 
   // Images are served inline by the raw endpoint; render them directly instead
   // of reading the binary through the JSON API.
   if (PREVIEW_IMAGE.test(e.path)) {
-    const imgs = (fileBrowser.entries || []).filter((x) => !x.dir && PREVIEW_IMAGE.test(x.path));
+    const imgs = filteredSortedFileEntries().filter((x) => !x.dir && PREVIEW_IMAGE.test(x.path));
     const idx = imgs.findIndex((x) => x.path === e.path);
     const navExtras = [];
+    let stepImage = null;
     if (imgs.length > 1 && idx >= 0) {
-      const stepImage = (delta) => previewFile(imgs[(idx + delta + imgs.length) % imgs.length]);
-      fileBrowser.previewImage = { step: stepImage };
+      stepImage = (delta) => previewFile(imgs[(idx + delta + imgs.length) % imgs.length]);
+      fileBrowser.previewNav = { step: stepImage };
       navExtras.push(
         el('div', { class: 'file-preview-nav' },
           el('button', { type: 'button', class: 'btn sm', id: 'btn-file-prev-img', title: 'Previous image (←)', onclick: () => stepImage(-1) }, '‹ Prev'),
@@ -3800,10 +4605,25 @@ async function previewFile(e) {
         )
       );
     }
+    const imgStage = el('div', { class: 'file-preview-image' });
+    const imgEl = el('img', { src: fileUrl(e.path, false), alt: e.name });
+    const zoomBtn = el('button', { type: 'button', class: 'btn sm', title: 'Toggle Fit / 100% zoom' }, '🔍 100%');
+    const toggleZoom = () => {
+      const zoomed = imgStage.classList.toggle('is-zoomed');
+      zoomBtn.textContent = zoomed ? '🔍 Fit' : '🔍 100%';
+    };
+    zoomBtn.onclick = toggleZoom;
+    imgEl.onclick = toggleZoom;
+    imgStage.append(imgEl);
+    if (stepImage) {
+      imgStage.append(
+        el('button', { type: 'button', class: 'fb-stage-arrow prev', title: 'Previous (←)', onclick: (ev) => { ev.stopPropagation(); stepImage(-1); } }, '‹'),
+        el('button', { type: 'button', class: 'fb-stage-arrow next', title: 'Next (→)', onclick: (ev) => { ev.stopPropagation(); stepImage(1); } }, '›')
+      );
+    }
     list.append(
-      el('div', { class: 'file-preview' }, head(navExtras),
-        el('div', { class: 'file-preview-image' },
-          el('img', { src: fileUrl(e.path, false), alt: e.name, loading: 'lazy' })),
+      el('div', { class: 'file-preview' }, head([...navExtras, zoomBtn]),
+        imgStage,
         el('div', { class: 'file-preview-upscale' },
           upscaleBtn(e, '3b'),
           upscaleBtn(e, '7b'))
@@ -3813,8 +4633,22 @@ async function previewFile(e) {
   }
 
   if (PREVIEW_VIDEO.test(e.path)) {
+    const vids = filteredSortedFileEntries().filter((x) => !x.dir && PREVIEW_VIDEO.test(x.path));
+    const idx = vids.findIndex((x) => x.path === e.path);
+    const navExtras = [];
+    if (vids.length > 1 && idx >= 0) {
+      const stepVid = (delta) => previewFile(vids[(idx + delta + vids.length) % vids.length]);
+      fileBrowser.previewNav = { step: stepVid };
+      navExtras.push(
+        el('div', { class: 'file-preview-nav' },
+          el('button', { type: 'button', class: 'btn sm', title: 'Previous video (←)', onclick: () => stepVid(-1) }, '‹ Prev'),
+          el('span', { class: 'file-preview-counter' }, `${idx + 1} / ${vids.length}`),
+          el('button', { type: 'button', class: 'btn sm', title: 'Next video (→)', onclick: () => stepVid(1) }, 'Next ›')
+        )
+      );
+    }
     list.append(
-      el('div', { class: 'file-preview' }, head(),
+      el('div', { class: 'file-preview' }, head(navExtras),
         el('div', { class: 'file-preview-video' },
           el('video', { src: fileUrl(e.path, false), controls: true, preload: 'metadata' })),
         el('div', { class: 'file-preview-upscale' },
@@ -3827,7 +4661,7 @@ async function previewFile(e) {
 
   try {
     const r = await api(`/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(e.path)}`);
-    if (r.text == null) return browseFiles(fileBrowser.path);
+    if (r.text == null) return goBack(null);
 
     const saveHandler = async (newCode) => {
       await api(`/conversations/${state.currentId}/fs/write`, {
@@ -3842,8 +4676,6 @@ async function previewFile(e) {
     const isMd = PREVIEW_MD.test(e.path);
     const isHtml = PREVIEW_HTML.test(e.path);
     if (!isMd && !isHtml) {
-      // Code / plain text: scrollable code view with syntax coloring,
-      // line numbers, copy button, editing support, and JSON formatting.
       const cv = typeof createCodeViewer === 'function'
         ? createCodeViewer(r.text, e.name, { onSave: saveHandler })
         : null;
@@ -3900,6 +4732,7 @@ async function previewFile(e) {
     };
     for (const [m, label] of [['preview', 'Preview'], ['code', 'Code']]) {
       tabs.append(el('button', {
+        type: 'button',
         class: `btn sm${m === 'preview' ? ' on' : ''}`,
         'data-mode': m,
         onclick: () => {
@@ -3916,13 +4749,23 @@ async function previewFile(e) {
 }
 
 async function renameEntry(e, row) {
-  const nameEl = $('.file-name', row);
-  const input = el('input', { class: 'file-rename', value: e.name, type: 'text', spellcheck: 'false' });
+  const nameEl = $('.file-name, .file-grid-name', row);
+  if (!nameEl) return;
+  const input = el('input', {
+    class: 'file-rename',
+    value: e.name,
+    type: 'text',
+    spellcheck: 'false',
+    onclick: (ev) => ev.stopPropagation()
+  });
   nameEl.replaceWith(input);
   input.focus();
   const dot = e.name.lastIndexOf('.');
   input.setSelectionRange(0, dot > 0 && !e.dir ? dot : e.name.length);
+  let committed = false;
   const commit = async () => {
+    if (committed) return;
+    committed = true;
     const name = input.value.trim();
     if (!name || name === e.name) return browseFiles(fileBrowser.path);
     try {
@@ -3934,8 +4777,9 @@ async function renameEntry(e, row) {
     }
   };
   input.addEventListener('keydown', (ev) => {
+    ev.stopPropagation();
     if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-    if (ev.key === 'Escape') browseFiles(fileBrowser.path);
+    if (ev.key === 'Escape') { ev.preventDefault(); committed = true; browseFiles(fileBrowser.path); }
   });
   input.addEventListener('blur', () => { if (input.isConnected) commit(); });
 }
@@ -3946,12 +4790,14 @@ function parentDirOf(p) {
   return i === -1 ? '' : p.slice(0, i + 1);
 }
 
-async function deleteEntry(e, btn) {
+async function deleteEntry(e, btn, opts = {}) {
   // Two-step confirm, so nothing vanishes on a stray click.
   if (btn.dataset.armed) {
     try {
       await api(`/conversations/${state.currentId}/fs/delete`, { method: 'POST', body: { path: e.path } });
-      await browseFiles(fileBrowser.path);
+      toast(`Deleted ${e.name}`);
+      if (typeof opts.onDeleted === 'function') opts.onDeleted();
+      else await browseFiles(fileBrowser.path);
     } catch (err) {
       filesError(err.message);
     }
@@ -3985,36 +4831,115 @@ async function mkdirHere() {
     await api(`/conversations/${state.currentId}/fs/mkdir`, { method: 'POST', body: { path: pathJoin(fileBrowser.path, name) } });
     input.value = '';
     filesError('');
+    toggleFilesMkdirBar(false);
     await browseFiles(fileBrowser.path);
   } catch (e) {
     filesError(e.message);
   }
 }
 
-async function uploadHere(file) {
-  const b64 = await new Promise((resolve, reject) => {
-    const fr = new FileReader();
-    fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
-    fr.onerror = () => reject(new Error('Could not read the file'));
-    fr.readAsDataURL(file);
-  });
+async function uploadHere(filesOrFile) {
+  const list = filesOrFile instanceof File ? [filesOrFile] : [...(filesOrFile || [])];
+  if (!list.length) return;
+  const uploadTabOp = beginTabOp('Uploading');
+  let okCount = 0;
   try {
-    const targetDir = (!fileBrowser.path && PREVIEW_IMAGE.test(file.name)) ? 'uploaded' : fileBrowser.path;
-    await api(`/conversations/${state.currentId}/fs/upload`, {
-      method: 'POST',
-      body: { path: pathJoin(targetDir, file.name), content_base64: b64 }
-    });
-    toast(`Uploaded ${file.name}`);
+    for (const file of list) {
+      const b64 = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+        fr.onerror = () => reject(new Error(`Could not read ${file.name}`));
+        fr.readAsDataURL(file);
+      });
+      const targetDir = (!fileBrowser.path && PREVIEW_IMAGE.test(file.name)) ? 'uploaded' : fileBrowser.path;
+      await api(`/conversations/${state.currentId}/fs/upload`, {
+        method: 'POST',
+        body: { path: pathJoin(targetDir, file.name), content_base64: b64 }
+      });
+      okCount++;
+    }
+    if (okCount === 1) toast(`Uploaded ${list[0].name}`);
+    else if (okCount > 1) toast(`Uploaded ${okCount} files`);
     await browseFiles(fileBrowser.path);
   } catch (e) {
     filesError(e.message);
+    if (okCount > 0) await browseFiles(fileBrowser.path);
+  } finally {
+    endTabOp(uploadTabOp);
   }
+}
+
+async function openFileInEditorDialog(f) {
+  if (!state.currentId || !f?.path) return;
+  setPlusMenu(false);
+  filesError('');
+  fileBrowser.filter = '';
+  fileBrowser.kind = 'all';
+  fileBrowser.previewEntry = null;
+  fileBrowser.previewNav = null;
+  fileBrowser.previewCv = null;
+  const search = $('#files-search');
+  if (search) search.value = '';
+  $('#btn-files-search-clear')?.classList.add('hidden');
+  for (const b of document.querySelectorAll('#files-kind-pills .fb-kind-pill')) {
+    b.classList.toggle('active', b.dataset.kind === 'all');
+  }
+  const sortSel = $('#files-sort');
+  if (sortSel) sortSel.value = fileBrowser.sort;
+  syncFilesViewButtons();
+  toggleFilesMkdirBar(false);
+  openModal('#dlg-files');
+
+  if (f.dir) {
+    setFilesPreviewState(false);
+    await browseFiles(f.path);
+    return;
+  }
+
+  const entry = {
+    name: f.name || String(f.path).split(/[\\/]/).pop() || 'file',
+    path: f.path,
+    dir: false,
+    size: f.size ?? null,
+    mtime: f.mtime || null
+  };
+  const dirPath = parentDirOf(f.path).replace(/[\\/]+$/, '');
+  if (dirPath) {
+    try {
+      const r = await api(`/conversations/${state.currentId}/fs?path=${encodeURIComponent(dirPath)}`);
+      fileBrowser.path = r.path;
+      fileBrowser.root = r.root;
+      fileBrowser.parent = r.parent;
+      fileBrowser.entries = r.entries || [];
+      const pathInp = $('#files-path');
+      if (pathInp) pathInp.value = r.path;
+    } catch {
+      fileBrowser.path = dirPath;
+    }
+  }
+  await previewFile(entry);
 }
 
 function openFileManager() {
   if (!state.currentId) return toast('Start a chat first', true);
   setPlusMenu(false);
   filesError('');
+  fileBrowser.filter = '';
+  fileBrowser.kind = 'all';
+  fileBrowser.previewEntry = null;
+  fileBrowser.previewNav = null;
+  fileBrowser.previewCv = null;
+  const search = $('#files-search');
+  if (search) search.value = '';
+  $('#btn-files-search-clear')?.classList.add('hidden');
+  for (const b of document.querySelectorAll('#files-kind-pills .fb-kind-pill')) {
+    b.classList.toggle('active', b.dataset.kind === 'all');
+  }
+  const sortSel = $('#files-sort');
+  if (sortSel) sortSel.value = fileBrowser.sort;
+  syncFilesViewButtons();
+  setFilesPreviewState(false);
+  toggleFilesMkdirBar(false);
   browseFiles('');
   openModal('#dlg-files');
 }
@@ -4169,7 +5094,9 @@ async function refreshRunning() {
     renderConvList();
     updateAppBusy();
     // Resume watching if the chat now on screen is generating and we're not.
-    if (ids.has(state.currentId) && !run) attachToRun(state.currentId, 0, runStartedAt.get(state.currentId));
+    if (ids.has(state.currentId) && !run) {
+      attachToRun(state.currentId, 0, runStartedAt.get(state.currentId), { sinceMsgId: maxLoadedMsgId() });
+    }
   } catch {
     /* server not reachable */
   }
@@ -4291,6 +5218,7 @@ async function ensureLlmBeforeSend() {
 
       const ac = new AbortController();
       gufoEnsureAbort = ac;
+      const llmTabOp = beginTabOp(forceKillOthers ? 'Switching LLM' : 'Starting LLM');
       try {
         const res = await fetch('/api/chat/ensure-llm', {
           method: 'POST',
@@ -4328,6 +5256,7 @@ async function ensureLlmBeforeSend() {
         btnConfirm.disabled = false;
         btnConfirm.textContent = 'Retry';
       } finally {
+        endTabOp(llmTabOp);
         if (gufoEnsureAbort === ac) gufoEnsureAbort = null;
       }
     };
@@ -4431,24 +5360,47 @@ async function sendMessage(regenerate = false) {
     toast(e.message, true);
     return;
   }
-  // The user row (and any truncation) now lives in the DB — resync from it.
+  // The user row (and any truncation) now lives in the DB. Render immediately
+  // from the ack when available so we attach to the SSE stream right away
+  // without blocking on a full /conversations/:id round-trip (which would delay
+  // or swallow fast streamed tokens).
   clearAttachments();
   input.value = '';
   autoresize();
-  try {
-    const keepTurns = Math.max(INITIAL_USER_TURNS, visibleUserTurns);
-    const fresh = await api(`/conversations/${convId}?limit_turns=${keepTurns}&include_changes=1`);
-    if (convId === state.currentId) {
-      state.messages = fresh.messages || [];
-      state.pagination = fresh.pagination || null;
-      state.fileChanges = Array.isArray(fresh.file_changes) ? fresh.file_changes : await fetchFileChanges(convId);
-      if (convId === state.currentId) renderMessages();
+  if (convId === state.currentId) {
+    const c = current();
+    if (c) {
+      if (ack?.title) c.title = ack.title;
+      if (ack?.workdir) c.workdir = ack.workdir;
     }
-  } catch {
-    /* keep optimistic view */
+    if (ack?.title) applyTitle(ack.title, ack.workdir);
+    else if (ack?.workdir) {
+      const co = $('#co-workdir');
+      if (co) co.value = ack.workdir;
+      updateToolsHint();
+    }
+    if (ack && ack.user_message) {
+      if (!state.messages.some((m) => m.id === ack.user_message.id)) {
+        state.messages.push(ack.user_message);
+      }
+      renderMessages();
+    } else if (regenerate) {
+      // Regenerate already truncated state.messages; keep it crisp without waiting.
+      renderMessages();
+    }
   }
   if (ack && ack.started_at) runStartedAt.set(convId, ack.started_at);
+  setRunningBadge(convId, true);
   attachToRun(convId, 0, ack && ack.started_at);
+}
+
+function maxLoadedMsgId() {
+  let maxId = 0;
+  for (const m of state.messages || []) {
+    const id = Number(m?.id);
+    if (Number.isFinite(id) && id > maxId) maxId = id;
+  }
+  return maxId;
 }
 
 /**
@@ -4457,7 +5409,7 @@ async function sendMessage(regenerate = false) {
  * `startedAt` is the server's start time, so the elapsed clock survives a
  * refresh instead of restarting when the viewer re-attaches.
  */
-function attachToRun(conversationId, lastEventId = 0, startedAt = 0) {
+function attachToRun(conversationId, lastEventId = 0, startedAt = 0, opts = {}) {
   if (conversationId !== state.currentId) return; // stale attach
   detachRun();
 
@@ -4478,11 +5430,14 @@ function attachToRun(conversationId, lastEventId = 0, startedAt = 0) {
     conversationId,
     es: null,
     lastEventId: lastEventId || 0,
+    sinceMsgId: Number(opts?.sinceMsgId) || 0,
+    resynced: !!opts?.resynced,
     node,
     bubble,
     live,
     contentEl,
     textBuf: '',
+    textQueued: false,
     currentTextEl: contentEl,
     activeThinking: null,
     gotText: false,
@@ -4548,23 +5503,51 @@ function noteToken(r) {
   r.lastTokenAt = now;
 }
 
-function openRunStream(r) {  const url = `/api/chat/stream?conversation_id=${r.conversationId}&last_event_id=${r.lastEventId}`;
+const RUN_STREAM_EVENTS = [
+  'delta', 'reasoning', 'notice', 'tool_generating', 'tool_call', 'tool_progress',
+  'tool_result', 'tool_cancelled', 'tool_denied', 'tool_unavailable', 'file_created',
+  'question_prompt', 'question_resolved', 'compressed', 'title', 'memory_updated', 'stats', 'done',
+  'error', 'resync', 'idle',
+  'task_plan', 'subagent_start', 'subagent_thought', 'subagent_tool_call',
+  'subagent_tool_result', 'subagent_done', 'steer_applied', 'steer_queued',
+  'task_started', 'task_finished', 'task_killed'
+];
+
+function openRunStream(r) {
+  const params = new URLSearchParams({
+    conversation_id: String(r.conversationId),
+    last_event_id: String(r.lastEventId)
+  });
+  if ((r.lastEventId === 0 || r.resynced) && r.sinceMsgId > 0) params.set('since_msg_id', String(r.sinceMsgId));
+  if (r.resynced) params.set('resynced', '1');
+  const url = `/api/chat/stream?${params.toString()}`;
   const es = new EventSource(url);
   r.es = es;
-  for (const name of ['delta', 'reasoning', 'notice', 'tool_generating', 'tool_call', 'tool_progress', 'tool_result', 'tool_cancelled', 'tool_denied', 'tool_unavailable', 'file_created', 'question_prompt', 'question_resolved', 'compressed', 'title', 'stats', 'done', 'error', 'resync', 'idle']) {
+  for (const name of RUN_STREAM_EVENTS) {
     es.addEventListener(name, (e) => {
-      // Track our cursor so a reconnect resumes in the right place. Events
-      // without an id (resync/idle) must not zero the cursor.
+      if (run !== r) return;
+      // Track our cursor so a reconnect resumes in the right place and duplicate
+      // event ids are never applied twice. Events without an id (resync/idle)
+      // must not zero the cursor.
       if (e.lastEventId) {
         const id = Number(e.lastEventId);
-        if (Number.isFinite(id) && run === r) run.lastEventId = id;
+        if (Number.isFinite(id)) {
+          if (id <= r.lastEventId) return;
+          r.lastEventId = id;
+        }
       }
-      handleRunEvent(r, name, e.data ? JSON.parse(e.data) : {});
+      r.resynced = false;
+      let payload = {};
+      if (e.data) {
+        try { payload = JSON.parse(e.data); } catch { payload = {}; }
+      }
+      handleRunEvent(r, name, payload);
     });
   }
   // The server tells us where the replayed backlog ends (and the true start
   // time) before sending it.
   es.addEventListener('hello', (e) => {
+    if (run !== r) return;
     let d = {};
     try { d = JSON.parse(e.data); } catch { /* ignore */ }
     if (Number.isFinite(Number(d.seq))) r.replayUntil = Number(d.seq);
@@ -4573,10 +5556,10 @@ function openRunStream(r) {  const url = `/api/chat/stream?conversation_id=${r.c
   // A dropped connection is fine — the server run continues. Reconnect after a
   // beat, resuming from the last event id we processed.
   es.onerror = () => {
-    if (run !== r) return;
+    if (run !== r || r.es !== es) return;
     es.close();
     setTimeout(() => {
-      if (run === r) openRunStream(r);
+      if (run === r && r.es === es) openRunStream(r);
     }, 1200);
   };
 }
@@ -4595,8 +5578,23 @@ function sealThinking(r) {
   t.box.removeAttribute('open');
   r.activeThinking = null;
 }
+function renderText(r) {
+  if (!r || !r.currentTextEl) return;
+  r.currentTextEl.innerHTML = renderMarkdown(r.textBuf) + TYPING;
+  scrollToBottomIfFollowing();
+}
+function queueTextRender(r) {
+  if (!r || !r.currentTextEl || r.textQueued) return;
+  r.textQueued = true;
+  requestAnimationFrame(() => {
+    if (run !== r) return;
+    r.textQueued = false;
+    renderText(r);
+  });
+}
 /** Seal the active text block: drop the typing cursor; remove it if empty. */
 function sealText(r) {
+  r.textQueued = false;
   if (r.currentTextEl) {
     if (r.textBuf) r.currentTextEl.innerHTML = renderMarkdown(r.textBuf);
     else r.currentTextEl.remove();
@@ -4625,6 +5623,7 @@ function handleRunEvent(r, event, d) {
   const bubble = r.bubble;
   if (event === 'delta') {
     if (!r.gotText) r.gotText = true;
+    delete r.live.dataset.notice;
     sealThinking(r);
     if (!r.currentTextEl) {
       r.currentTextEl = el('div', { class: 'content' });
@@ -4635,8 +5634,7 @@ function handleRunEvent(r, event, d) {
       noteToken(r);
     }
     r.textBuf += d.text || '';
-    r.currentTextEl.innerHTML = renderMarkdown(r.textBuf) + TYPING;
-    scrollToBottomIfFollowing();
+    queueTextRender(r);
   } else if (event === 'notice') {
     // Notices are folded into the live line so the transcript stays clean.
     r.live.dataset.notice = d.message || '';
@@ -4645,12 +5643,13 @@ function handleRunEvent(r, event, d) {
     const a = d.after_tokens || 0;
     r.live.dataset.notice = `Context compressed: ${b.toLocaleString()} → ${a.toLocaleString()} tokens`;
   } else if (event === 'title') {
-    // AI generated a title for the first turn — update the header + sidebar.
-    applyTitle(d.title);
+    // AI generated a title for the first turn — update the header, sidebar, and workdir.
+    applyTitle(d.title, d.workdir);
   } else if (event === 'reasoning') {
     // Reasoning tokens are the first thing a thinking model generates, so they
     // seed the live speed timer and count toward the estimated rate — unless
     // they are being replayed from the backlog.
+    delete r.live.dataset.notice;
     if (!isReplay(r)) {
       r.reasonChars += (d.text || '').length;
       noteToken(r);
@@ -4788,6 +5787,7 @@ function handleRunEvent(r, event, d) {
       } else if (activeVideoModalId === d.id && dlg?.open) {
         renderVideoProgressModal();
       }
+      updateAppBusy();
     }
   } else if (event === 'tool_denied') {
     const chip = findChip(bubble, d.id);
@@ -4910,10 +5910,19 @@ function handleRunEvent(r, event, d) {
     updateTasksBadge();
     const dlg = $('#dlg-tasks');
     if (dlg && dlg.open) loadBackgroundTasks();
+  } else if (event === 'memory_updated') {
+    applyMemoryBadge(d?.counts);
+    const dlg = $('#dlg-memory');
+    if (dlg && dlg.open) loadMemories();
   } else if (event === 'question_prompt') {
-    openQuestionDialog(d);
+    // Replayed prompts are skipped here because openConversation() loads only
+    // currently-pending questions via /api/questions/pending (and the server also
+    // filters resolved prompts out of SSE replay).
+    if (!isReplay(r) && (!d.conversationId || Number(d.conversationId) === state.currentId)) {
+      openQuestionDialog(d);
+    }
   } else if (event === 'question_resolved') {
-    removeQuestionPrompt(d.id, d.cancelled ? 'cancelled' : 'answered');
+    handleQuestionResolved(d);
   } else if (event === 'file_created') {
     appendLiveFile(bubble, r, d);
     scrollToBottomIfFollowing();
@@ -4933,8 +5942,8 @@ function handleRunEvent(r, event, d) {
     finishRun(r, { error: d.message || 'stream error' });
   } else if (event === 'resync') {
     // Buffer gap after a long disconnect — reload persisted state and re-attach
-    // right after the oldest event the server still holds.
-    reloadAndReattach(r.conversationId, d.oldest);
+    // right after the oldest event the server still holds (never looping).
+    reloadAndReattach(r.conversationId, d);
   } else if (event === 'idle') {
     // Nothing is running (e.g. we attached late). Drop the live bubble quietly.
     detachRun();
@@ -4950,6 +5959,8 @@ async function finishRun(r, d) {
   const convId = r.conversationId;
   setRunningBadge(convId, false);
   if (run !== r) return;
+  sealThinking(r);
+  sealText(r);
   detachRun();
   if (d.error) toast(d.error, true);
   await reloadConversation(convId);
@@ -4984,13 +5995,20 @@ async function reloadConversation(convId) {
  * `oldest` is the first event the server still retains, so resuming from
  * `oldest - 1` continues without re-rendering the truncated prefix.
  */
-async function reloadAndReattach(convId, oldest = 0) {
+async function reloadAndReattach(convId, info = {}) {
   if (convId !== state.currentId) return;
   const wasLastId = run ? run.lastEventId : 0;
-  const resumeFrom = Number(oldest) > 0 ? Number(oldest) - 1 : wasLastId;
+  const nextFrom = typeof info === 'number'
+    ? (info > 0 ? info - 1 : wasLastId)
+    : (Number(info?.next_from) > 0
+      ? Number(info.next_from)
+      : (Number(info?.oldest) > 0 ? Number(info.oldest) - 1 : wasLastId));
+  const startedAt = run ? run.startedAt : runStartedAt.get(convId);
   detachRun();
   await reloadConversation(convId);
-  if (runningIds.has(convId)) attachToRun(convId, resumeFrom, runStartedAt.get(convId));
+  if (convId !== state.currentId) return;
+  setRunningBadge(convId, true);
+  attachToRun(convId, nextFrom, startedAt, { resynced: true, sinceMsgId: maxLoadedMsgId() });
 }
 
 /** Tear down the live viewer (does NOT stop the server-side run). */
@@ -5041,12 +6059,108 @@ function setStreaming(on) {
   }
 }
 
-// The header spinner reflects ANY in-flight generation, not just the chat on
-// screen — background chats (started here or elsewhere) keep it spinning too.
+/* ───────────────────────── Browser Tab Progress Animation ───────────────────────── */
+const TAB_APP_NAME = 'RiSriGPT';
+const TAB_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const tabBusyOps = new Map(); // token -> label
+let tabBusyNextId = 1;
+let tabSpinnerTimer = null;
+let tabSpinnerFrame = 0;
+let runningTasksCount = 0;
+
+function beginTabOp(label = 'Working') {
+  const token = tabBusyNextId++;
+  tabBusyOps.set(token, String(label || 'Working'));
+  updateAppBusy();
+  return token;
+}
+
+function endTabOp(token) {
+  if (token == null) return;
+  if (tabBusyOps.delete(token)) updateAppBusy();
+}
+
+function activeMediaProgressJob() {
+  for (const job of videoJobs.values()) {
+    if (!job || job.isLlmTerminal) continue;
+    if (job.done || job.cancelled || job.denied || job.error || job.paused) continue;
+    return job;
+  }
+  return null;
+}
+
+function getTabProgressLabel() {
+  const mediaJob = activeMediaProgressJob();
+  if (mediaJob) {
+    if (typeof mediaJob.progress === 'number' && !Number.isNaN(mediaJob.progress) && mediaJob.progress > 0 && mediaJob.progress <= 100) {
+      return `${Math.round(mediaJob.progress)}%`;
+    }
+    const tool = String(mediaJob.tool || '');
+    if (tool.includes('upscale')) return 'Upscaling';
+    if (tool.includes('image')) return 'Image';
+    return 'Video';
+  }
+  if (tabBusyOps.size > 0) {
+    let last = 'Working';
+    for (const v of tabBusyOps.values()) last = v;
+    return last;
+  }
+  if (state.streaming || runningIds.size > 0) {
+    if (run && run.activeThinking) return 'Thinking';
+    if (run && run.bubble && run.bubble.querySelector('.tool-chip.is-running')) return 'Tool';
+    if (runningIds.size > 1) return `${runningIds.size} chats`;
+    return 'Generating';
+  }
+  if (runningTasksCount > 0) {
+    return `${runningTasksCount} task${runningTasksCount === 1 ? '' : 's'}`;
+  }
+  return null;
+}
+
+function baseTabTitle() {
+  const c = current();
+  const title = (c?.title || '').trim();
+  if (title && title !== 'New chat') {
+    const short = title.length > 42 ? `${title.slice(0, 41)}…` : title;
+    return `${short} · ${TAB_APP_NAME}`;
+  }
+  return TAB_APP_NAME;
+}
+
+function updateTabTitle() {
+  const label = getTabProgressLabel();
+  if (!label) {
+    if (tabSpinnerTimer) {
+      clearInterval(tabSpinnerTimer);
+      tabSpinnerTimer = null;
+    }
+    tabSpinnerFrame = 0;
+    const idle = baseTabTitle();
+    if (document.title !== idle) document.title = idle;
+    return;
+  }
+  const frame = TAB_SPINNER_FRAMES[tabSpinnerFrame % TAB_SPINNER_FRAMES.length];
+  document.title = `${frame} ${label} · ${TAB_APP_NAME}`;
+  if (!tabSpinnerTimer) {
+    tabSpinnerTimer = setInterval(() => {
+      const curLabel = getTabProgressLabel();
+      if (!curLabel) {
+        updateTabTitle();
+        return;
+      }
+      tabSpinnerFrame = (tabSpinnerFrame + 1) % TAB_SPINNER_FRAMES.length;
+      document.title = `${TAB_SPINNER_FRAMES[tabSpinnerFrame]} ${curLabel} · ${TAB_APP_NAME}`;
+    }, 220);
+  }
+}
+
+// The header spinner and browser tab title reflect ANY in-flight activity
+// (chat generation, media jobs, background tasks, LLM startup, compaction, uploads).
 function updateAppBusy() {
-  const busy = !!state.streaming || runningIds.size > 0;
+  const busy = !!state.streaming || runningIds.size > 0 || tabBusyOps.size > 0 || !!activeMediaProgressJob() || runningTasksCount > 0;
   const sp = $('#app-spinner');
   if (sp) sp.classList.toggle('hidden', !busy);
+  updateTabTitle();
 }
 
 /**
@@ -5141,6 +6255,7 @@ async function continueReply() {
     return false;
   }
   if (ack && ack.started_at) runStartedAt.set(convId, ack.started_at);
+  setRunningBadge(convId, true);
   attachToRun(convId, 0, ack && ack.started_at);
   return true;
 }
@@ -5339,7 +6454,9 @@ async function pendingImage() {
 async function uploadAttachments() {
   const saved = [];
   const failed = [];
-  for (const a of state.attachments) {
+  const uploadTabOp = state.attachments.length ? beginTabOp('Uploading') : null;
+  try {
+    for (const a of state.attachments) {
     if (a.serverEntry) {
       saved.push(a.serverEntry);
       continue;
@@ -5374,6 +6491,9 @@ async function uploadAttachments() {
     } finally {
       a.uploading = false;
     }
+    }
+  } finally {
+    endTabOp(uploadTabOp);
   }
   renderAttachments();
   if (failed.length) {
@@ -5486,11 +6606,13 @@ async function restartAiServer() {
     pill.title = 'Restarting AI server…';
   }
   toast('Restarting AI server…');
+  const restartTabOp = beginTabOp('Restarting AI');
 
   try {
     const res = await api('/settings/restart-ai-server', { method: 'POST' });
     toast(res.message || 'AI server restart initiated');
   } catch (e) {
+    endTabOp(restartTabOp);
     toast(`Failed to restart AI server: ${e.message}`, true);
     if (btn) {
       btn.disabled = false;
@@ -5509,6 +6631,7 @@ async function restartAiServer() {
       const r = await api('/settings/health');
       if (r && r.ok) {
         clearInterval(pollTimer);
+        endTabOp(restartTabOp);
         toast('AI server is online');
         refreshHealth();
         if (btn) {
@@ -5522,6 +6645,7 @@ async function restartAiServer() {
     }
     if (attempts >= maxAttempts) {
       clearInterval(pollTimer);
+      endTabOp(restartTabOp);
       toast('AI server restart: still waiting for server to report online', true);
       refreshHealth();
       if (btn) {
@@ -5532,9 +6656,80 @@ async function restartAiServer() {
   }, 2000);
 }
 
+/* ───────────────────────── Modal & Browser Back handling ─────────────────────────
+ * Every native <dialog> opened via showModal() pushes a lightweight history
+ * state (keeping the exact URL / #chat=<id> intact) so pressing the browser
+ * Back button closes the topmost open dialog instead of leaving the app.
+ * Closing a dialog normally (✕, Esc, Save, backdrop) pops its dummy state
+ * quietly so Back never gets stuck on a stale entry.
+ */
+const dialogHistoryStack = [];
+let dialogHistorySeq = 0;
+let closingFromPopstateDlg = null;
+let pendingProgrammaticBacks = 0;
+let dialogBackInitialized = false;
+const trackedDialogCloseSet = new WeakSet();
+
+function initDialogBackHistory() {
+  if (dialogBackInitialized || typeof HTMLDialogElement === 'undefined') return;
+  dialogBackInitialized = true;
+  const origShowModal = HTMLDialogElement.prototype.showModal;
+
+  HTMLDialogElement.prototype.showModal = function wrappedShowModal() {
+    const wasOpen = this.open;
+    if (!trackedDialogCloseSet.has(this)) {
+      trackedDialogCloseSet.add(this);
+      this.addEventListener('close', () => {
+        if (closingFromPopstateDlg === this) return;
+        const idx = dialogHistoryStack.findIndex((e) => e.dlg === this);
+        if (idx === -1) return;
+        const wasTop = idx === dialogHistoryStack.length - 1;
+        const [entry] = dialogHistoryStack.splice(idx, 1);
+        if (wasTop && history.state && history.state.risriDialogToken === entry.token) {
+          pendingProgrammaticBacks++;
+          try { history.back(); } catch { pendingProgrammaticBacks = Math.max(0, pendingProgrammaticBacks - 1); }
+        }
+      });
+    }
+    const ret = origShowModal.call(this);
+    if (!wasOpen && this.open) {
+      const token = ++dialogHistorySeq;
+      dialogHistoryStack.push({ dlg: this, token });
+      try {
+        const prev = (history.state && typeof history.state === 'object') ? history.state : {};
+        history.pushState({ ...prev, risriDialogToken: token, risriDialogId: this.id || '' }, '', window.location.href);
+      } catch { /* ignore history restrictions */ }
+    }
+    return ret;
+  };
+
+  window.addEventListener('popstate', () => {
+    if (pendingProgrammaticBacks > 0) {
+      pendingProgrammaticBacks--;
+      return;
+    }
+    while (dialogHistoryStack.length > 0) {
+      const top = dialogHistoryStack[dialogHistoryStack.length - 1];
+      if (history.state && history.state.risriDialogToken === top.token) break;
+      dialogHistoryStack.pop();
+      if (top.dlg && top.dlg.open) {
+        closingFromPopstateDlg = top.dlg;
+        try {
+          top.dlg.dispatchEvent(new Event('cancel', { cancelable: true }));
+          if (top.dlg.open) top.dlg.close();
+        } finally {
+          closingFromPopstateDlg = null;
+        }
+        break;
+      }
+    }
+  });
+}
+
 /* ───────────────────────── Settings modal ───────────────────────── */
 function openModal(sel) {
-  $(sel).showModal();
+  const dlg = typeof sel === 'string' ? $(sel) : sel;
+  if (dlg && !dlg.open) dlg.showModal();
 }
 
 /* ───────────────────────── Command palette (Ctrl/Cmd+K) ───────────────────────── */
@@ -6194,6 +7389,23 @@ async function answerApproval(id, allowed, scope) {
 let questionStream = null;
 let activeQuestionMeta = null;
 
+function handleQuestionResolved(d) {
+  if (!d) return;
+  const active = activeQuestionMeta;
+  if (!active || active.id === d.id || (d.toolCallId && active.toolCallId === d.toolCallId) || active.toolCallId === d.id) {
+    closeQuestionDialog();
+  }
+  const inChatWidgets = document.querySelectorAll('.chat-question-card');
+  for (const w of inChatWidgets) {
+    if (w.dataset.callId === d.id || (d.toolCallId && w.dataset.callId === d.toolCallId)) {
+      applyChatQuestionState(w, {
+        status: d.cancelled ? 'cancelled' : 'done',
+        resultText: d.answers?.[0]?.answer || (d.cancelled ? 'Skipped' : 'Answer submitted')
+      });
+    }
+  }
+}
+
 function connectQuestionStream() {
   if (questionStream) return;
   const src = new EventSource('/api/questions/stream');
@@ -6201,7 +7413,7 @@ function connectQuestionStream() {
   src.addEventListener('question_prompt', (e) => {
     try {
       const d = JSON.parse(e.data);
-      if (!d.conversationId || d.conversationId === state.currentId) {
+      if (!d.conversationId || Number(d.conversationId) === state.currentId) {
         openQuestionDialog(d);
       }
     } catch {}
@@ -6209,16 +7421,7 @@ function connectQuestionStream() {
   src.addEventListener('question_resolved', (e) => {
     try {
       const d = JSON.parse(e.data);
-      closeQuestionDialog();
-      const inChatWidgets = document.querySelectorAll('.chat-question-card');
-      for (const w of inChatWidgets) {
-        if (w.dataset.callId === d.id || w.dataset.callId === d.toolCallId) {
-          applyChatQuestionState(w, {
-            status: d.cancelled ? 'cancelled' : 'done',
-            resultText: d.answers?.[0]?.answer || (d.cancelled ? 'Skipped' : 'Answer submitted')
-          });
-        }
-      }
+      handleQuestionResolved(d);
     } catch {}
   });
   src.addEventListener('keepalive', () => {});
@@ -6232,9 +7435,11 @@ function disconnectQuestionStream() {
 }
 
 async function loadPendingQuestions(convId) {
-  if (!convId) return;
+  const targetId = Number(convId);
+  if (!targetId) return;
   try {
-    const res = await api('/questions/pending?conversation_id=' + convId);
+    const res = await api('/questions/pending?conversation_id=' + targetId);
+    if (state.currentId !== targetId) return;
     if (res.questions && Array.isArray(res.questions) && res.questions.length > 0) {
       openQuestionDialog(res.questions[0]);
     }
@@ -6248,10 +7453,19 @@ function clearQuestionPrompts() {
 /** Open the dedicated interactive modal question dialog */
 function openQuestionDialog(meta) {
   if (!meta || (!meta.id && !meta.toolCallId)) return;
-  activeQuestionMeta = meta;
-
   const dlg = $('#dlg-question');
   if (!dlg) return;
+  // Idempotent: if the exact same question is already open (e.g. delivered by both
+  // /api/questions/stream and /api/chat/stream), keep the user's current selections.
+  if (
+    dlg.open &&
+    activeQuestionMeta &&
+    ((meta.id && activeQuestionMeta.id === meta.id) ||
+      (meta.toolCallId && activeQuestionMeta.toolCallId === meta.toolCallId))
+  ) {
+    return;
+  }
+  activeQuestionMeta = meta;
 
   const titleEl = $('#question-dlg-title');
   const bodyEl = $('#question-dlg-body');
@@ -6567,6 +7781,7 @@ async function afterLogin() {
     renderChatOptions();
   }
   updateToolsHint();
+  loadMemoriesSummary();
   await refreshRunning();
   if (!authPollTimer) authPollTimer = setInterval(refreshRunning, 4000);
   startSystemMetricsPolling();
@@ -6624,6 +7839,10 @@ async function doLogout() {
   state.conversations = [];
   state.messages = [];
   state.pagination = null;
+  tabBusyOps.clear();
+  runningTasksCount = 0;
+  applyMemoryBadge({ total: 0 });
+  updateAppBusy();
   try {
     if (window.location.hash) history.replaceState(null, '', window.location.pathname + window.location.search);
   } catch { /* ignore */ }
@@ -6715,12 +7934,35 @@ function wire() {
   initTheme();
   initSystemMetricsCard();
   $('#btn-new-chat').onclick = () => newConversation();
+  $('#btn-new-subchat')?.addEventListener('click', () => {
+    if (state.currentId) newConversation(state.currentId);
+  });
   $('#empty-new')?.addEventListener('click', () => newConversation());
   $('#empty-settings')?.addEventListener('click', () => openModal('#dlg-settings'));
   $('#btn-toggle-sidebar').onclick = () => toggleSidebar();
   $('#sidebar-backdrop').onclick = () => toggleSidebar(false);
   $('#btn-export-chat').onclick = () => exportConversation('md');
   $('#btn-header-files').onclick = () => openFileManager();
+  $('#btn-header-memory')?.addEventListener('click', () => openMemoryModal());
+  $('#mem-tab-manual')?.addEventListener('click', () => setMemoryTab('manual'));
+  $('#mem-tab-auto')?.addEventListener('click', () => setMemoryTab('auto'));
+  $('#mem-search')?.addEventListener('input', () => renderMemoryList());
+  $('#mem-kind-filters')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.mem-kind-pill');
+    if (!btn) return;
+    setMemoryKindFilter(btn.dataset.kind || 'all');
+  });
+  $('#btn-mem-pick-img')?.addEventListener('click', () => $('#mem-img-file')?.click());
+  $('#mem-img-file')?.addEventListener('change', (e) => handleMemoryImagePick(e.currentTarget));
+  $('#btn-mem-img-clear')?.addEventListener('click', () => clearStagedMemoryImage());
+  $('#chk-auto-memory')?.addEventListener('change', (e) => toggleAutoMemory(e.currentTarget.checked));
+  $('#btn-mem-add')?.addEventListener('click', () => addMemoryFromModal());
+  $('#mem-new-text')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); addMemoryFromModal(); }
+  });
+  $('#btn-mem-clear-manual')?.addEventListener('click', () => clearMemoryStore('manual'));
+  $('#btn-mem-clear-auto')?.addEventListener('click', () => clearMemoryStore('auto'));
+  $('#btn-mem-clear-all')?.addEventListener('click', () => clearMemoryStore('all'));
   const tasksBtn = $('#btn-header-tasks');
   if (tasksBtn) tasksBtn.onclick = () => { openModal('#dlg-tasks'); loadBackgroundTasks(); };
   $('#btn-filter-active-tasks')?.addEventListener('click', () => loadBackgroundTasks('active'));
@@ -6754,7 +7996,7 @@ function wire() {
     if (!val) { e.target.value = current()?.title || 'New chat'; return; }
     const c = await api(`/conversations/${state.currentId}`, { method: 'PATCH', body: { title: val } });
     Object.assign(current(), c);
-    renderConvList();
+    applyTitle(c.title, c.workdir);
   };
 
   // "Generate with AI" — ask the model for a title for the current chat.
@@ -6770,7 +8012,7 @@ function wire() {
     try {
       const c = await api(`/conversations/${state.currentId}/generate-title`, { method: 'POST' });
       Object.assign(current(), c);
-      applyTitle(c.title);
+      applyTitle(c.title, c.workdir);
       toast('Title updated');
     } catch (err) {
       toast(err.message || 'Could not generate a title.', true);
@@ -6825,6 +8067,8 @@ function wire() {
     serverFilePicker.filter = e.target.value;
     renderServerFileList();
   });
+  $('#btn-sf-view-tiles')?.addEventListener('click', () => setServerFileView('tiles'));
+  $('#btn-sf-view-list')?.addEventListener('click', () => setServerFileView('list'));
   $('#btn-sf-cancel')?.addEventListener('click', () => $('#dlg-server-file')?.close());
   $('#btn-sf-attach')?.addEventListener('click', attachSelectedServerFiles);
   $('#attach-input').onchange = (e) => {
@@ -6997,7 +8241,10 @@ function wire() {
   $('#btn-folder-cancel').onclick = () => $('#dlg-folder').close();
 
   // chat file manager
-  $('#btn-files-up').onclick = () => fileBrowser.parent && browseFiles(fileBrowser.parent);
+  $('#btn-files-up').onclick = () => {
+    if (fileBrowser.previewEntry) return exitFilePreviewOrBrowse(fileBrowser.path);
+    if (fileBrowser.parent) browseFiles(fileBrowser.parent);
+  };
   $('#btn-files-zip').onclick = () => {
     if (!state.currentId) return;
     const p = fileBrowser.path || '';
@@ -7010,26 +8257,101 @@ function wire() {
     a.click();
     a.remove();
   };
-  $('#btn-files-root').onclick = () => browseFiles('');
-  $('#btn-files-refresh').onclick = () => browseFiles(fileBrowser.path);
+  $('#btn-files-root').onclick = () => exitFilePreviewOrBrowse('');
+  $('#btn-files-refresh').onclick = () => {
+    if (fileBrowser.previewEntry) previewFile(fileBrowser.previewEntry);
+    else browseFiles(fileBrowser.path);
+  };
+  $('#btn-files-copy-path')?.addEventListener('click', async () => {
+    const p = fileBrowser.previewEntry?.path || fileBrowser.path || fileBrowser.root || '';
+    if (!p) return;
+    toast((await copyText(p)) ? `Copied: ${p}` : 'Copy failed');
+  });
+  $('#btn-files-new-toggle')?.addEventListener('click', () => toggleFilesMkdirBar());
+  $('#btn-files-mkdir-cancel')?.addEventListener('click', () => toggleFilesMkdirBar(false));
   $('#btn-files-view-list')?.addEventListener('click', () => setFilesView('list'));
   $('#btn-files-view-grid')?.addEventListener('click', () => setFilesView('grid'));
-  $('#dlg-files')?.addEventListener('keydown', (e) => {
-    if (!fileBrowser.previewImage) return;
-    if (e.key === 'ArrowLeft') { e.preventDefault(); fileBrowser.previewImage.step(-1); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); fileBrowser.previewImage.step(1); }
+  $('#files-search')?.addEventListener('input', (e) => {
+    fileBrowser.filter = e.target.value || '';
+    $('#btn-files-search-clear')?.classList.toggle('hidden', !fileBrowser.filter);
+    if (!fileBrowser.previewEntry) renderFilesEntries();
   });
+  $('#btn-files-search-clear')?.addEventListener('click', () => {
+    fileBrowser.filter = '';
+    const s = $('#files-search');
+    if (s) { s.value = ''; s.focus(); }
+    $('#btn-files-search-clear')?.classList.add('hidden');
+    if (!fileBrowser.previewEntry) renderFilesEntries();
+  });
+  $('#files-kind-pills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.fb-kind-pill');
+    if (!btn) return;
+    setFilesKindFilter(btn.dataset.kind || 'all');
+  });
+  $('#files-sort')?.addEventListener('change', (e) => {
+    fileBrowser.sort = e.target.value || 'name';
+    if (!fileBrowser.previewEntry) renderFilesEntries();
+  });
+  $('#dlg-files')?.addEventListener('keydown', (e) => {
+    if (fileBrowser.previewNav) {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); fileBrowser.previewNav.step(-1); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); fileBrowser.previewNav.step(1); return; }
+    }
+  });
+  // Escape inside file preview exits back to folder view first (unless popstate closed it)
+  $('#dlg-files')?.addEventListener('cancel', (e) => {
+    if (closingFromPopstateDlg === $('#dlg-files')) return;
+    if (fileBrowser.previewEntry) {
+      e.preventDefault();
+      exitFilePreviewOrBrowse(fileBrowser.path);
+    }
+  });
+  // Drag-and-drop file upload onto the file browser stage
+  const filesDlg = $('#dlg-files');
+  const filesDropzone = $('#files-dropzone');
+  let fbDragDepth = 0;
+  if (filesDlg && filesDropzone) {
+    const hasFiles = (ev) => ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes('Files');
+    filesDlg.addEventListener('dragenter', (ev) => {
+      if (!hasFiles(ev) || fileBrowser.previewEntry) return;
+      ev.preventDefault();
+      fbDragDepth++;
+      filesDropzone.classList.remove('hidden');
+    });
+    filesDlg.addEventListener('dragover', (ev) => {
+      if (!hasFiles(ev) || fileBrowser.previewEntry) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'copy';
+    });
+    filesDlg.addEventListener('dragleave', (ev) => {
+      if (!hasFiles(ev)) return;
+      fbDragDepth = Math.max(0, fbDragDepth - 1);
+      if (fbDragDepth === 0) filesDropzone.classList.add('hidden');
+    });
+    filesDlg.addEventListener('drop', (ev) => {
+      if (!hasFiles(ev) || fileBrowser.previewEntry) return;
+      ev.preventDefault();
+      fbDragDepth = 0;
+      filesDropzone.classList.add('hidden');
+      const dropped = ev.dataTransfer.files;
+      if (dropped && dropped.length) uploadHere(dropped);
+    });
+  }
   $('#btn-files-mkdir').onclick = mkdirHere;
   $('#files-new').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       mkdirHere();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleFilesMkdirBar(false);
     }
   });
   $('#btn-files-upload').onclick = () => $('#files-upload').click();
   $('#files-upload').onchange = (e) => {
-    const f = e.target.files?.[0];
-    if (f) uploadHere(f);
+    const fl = e.target.files;
+    if (fl && fl.length) uploadHere(fl);
     e.target.value = '';
   };
 
@@ -7113,6 +8435,73 @@ function wire() {
     lightboxImg.removeAttribute('src');
   });
 
+  // Video file-chips click opens the video in a modal dialog window.
+  const videoDlg = $('#dlg-video-player');
+  const videoDlgEl = $('#vp-dlg-video');
+  if (videoDlg && videoDlgEl) {
+    document.addEventListener('click', (e) => {
+      if (e.target.closest?.('#dlg-video-player')) return;
+      // Do not hijack download or upscale/terminal controls inside the chip.
+      if (e.target.closest?.('a.file-chip-dl, button.img-upscale-btn, button.upscale-term-btn, .upscale-live-visual')) return;
+      const chip = e.target.closest?.('.file-chips .file-chip-video');
+      if (!chip) return;
+      const inlineVid = chip.querySelector('video');
+      // If the user clicked on the inline <video>'s bottom native control bar,
+      // let native playback/scrubbing handle it; clicks on the video frame or
+      // anywhere else on the chip (title, size, Open button, card) open the dialog.
+      if (inlineVid && e.target === inlineVid) {
+        const rect = inlineVid.getBoundingClientRect();
+        if (rect.height > 64 && e.clientY >= rect.bottom - 44 && e.clientY <= rect.bottom) {
+          return;
+        }
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      let startTime = 0;
+      if (inlineVid) {
+        startTime = inlineVid.currentTime || 0;
+        try { inlineVid.pause(); } catch { /* ignore */ }
+      }
+      const scope = chip.closest('.bubble') || chip.closest('.file-chips') || document;
+      const chips = [...scope.querySelectorAll('.file-chips .file-chip-video')];
+      const items = [];
+      let clickedIdx = 0;
+      for (const c of chips) {
+        const item = readVideoChipItem(c);
+        if (!item) continue;
+        if (c === chip) clickedIdx = items.length;
+        items.push(item);
+      }
+      if (!items.length) {
+        const single = readVideoChipItem(chip);
+        if (single) openVideoDialog([single], 0, startTime);
+        return;
+      }
+      openVideoDialog(items, clickedIdx, startTime);
+    });
+    $('#vp-dlg-prev')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      stepVideoDialog(-1);
+    });
+    $('#vp-dlg-next')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      stepVideoDialog(1);
+    });
+    videoDlg.addEventListener('click', (e) => {
+      if (e.target === videoDlg) videoDlg.close();
+    });
+    videoDlg.addEventListener('keydown', (e) => {
+      if (e.target === videoDlgEl) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepVideoDialog(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); stepVideoDialog(1); }
+    });
+    videoDlg.addEventListener('close', () => {
+      try { videoDlgEl.pause(); } catch { /* ignore */ }
+      videoDlgEl.removeAttribute('src');
+      videoDlgEl.load();
+    });
+  }
+
   // keyboard shortcuts
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -7127,7 +8516,7 @@ function wire() {
       e.preventDefault();
       newConversation();
     }
-    if (e.key === 'Escape' && state.streaming && !$('#dlg-video-progress')?.open) stopStreaming();
+    if (e.key === 'Escape' && state.streaming && !$('#dlg-video-progress')?.open && !$('#dlg-video-player')?.open && !$('#dlg-lightbox')?.open) stopStreaming();
     if (e.key === 'Escape') hideUserMenu();
   });
 
@@ -7207,6 +8596,7 @@ function wire() {
 }
 
 async function init() {
+  initDialogBackHistory();
   wire();
   watchMessagesScroll();
   // Auth gate: nothing loads (and no live streams open) until the session is
@@ -7336,8 +8726,10 @@ async function updateTasksBadge() {
   try {
     const res = await api('/tasks?conversation_id=' + (state.currentId || ''));
     const count = res.running_count || 0;
+    runningTasksCount = count;
     badge.textContent = String(count);
     badge.classList.toggle('hidden', count === 0);
+    updateAppBusy();
   } catch {}
 }
 
@@ -7420,5 +8812,481 @@ async function loadBackgroundTasks(filter = activeTasksFilter) {
     });
   } catch (e) {
     if (listEl) listEl.innerHTML = '<div class="muted error">' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+/* ───────────────────────── Persistent Memory Manager ───────────────────────── */
+const memoryUi = {
+  tab: 'manual',
+  kindFilter: 'all',
+  manual: [],
+  auto: [],
+  autoEnabled: true,
+  counts: { manual: 0, auto: 0, total: 0, visual: 0 },
+  editingKey: null, // `${store}:${id}`
+  stagedImage: null // { previewUrl, dataUrl?, workspacePath?, conversationId?, mime, filename }
+};
+
+function memoryKindMeta(kind) {
+  if (kind === 'face') return { icon: '👤', label: 'Face', cls: 'is-face' };
+  if (kind === 'object') return { icon: '📦', label: 'Object', cls: 'is-object' };
+  if (kind === 'image') return { icon: '🖼', label: 'Image', cls: 'is-image' };
+  return null;
+}
+
+function applyMemoryBadge(counts) {
+  if (counts) {
+    memoryUi.counts = {
+      manual: counts.manual || 0,
+      auto: counts.auto || 0,
+      total: counts.total || 0,
+      visual: counts.visual || 0
+    };
+  }
+  const total = memoryUi.counts.total || 0;
+  const badge = $('#memory-badge');
+  if (badge) {
+    badge.textContent = String(total);
+    badge.classList.toggle('hidden', total <= 0);
+  }
+  const cMan = $('#mem-count-manual');
+  const cAuto = $('#mem-count-auto');
+  if (cMan) cMan.textContent = String(memoryUi.counts.manual || 0);
+  if (cAuto) cAuto.textContent = String(memoryUi.counts.auto || 0);
+}
+
+async function loadMemoriesSummary() {
+  try {
+    const r = await api('/memories');
+    memoryUi.manual = Array.isArray(r.manual) ? r.manual : [];
+    memoryUi.auto = Array.isArray(r.auto) ? r.auto : [];
+    memoryUi.autoEnabled = r.auto_enabled !== false;
+    applyMemoryBadge(r.counts);
+  } catch { /* ignore when not logged in */ }
+}
+
+function renderStagedMemoryImage() {
+  const box = $('#mem-img-staging');
+  const img = $('#mem-img-preview');
+  const staged = memoryUi.stagedImage;
+  if (!box) return;
+  if (!staged) {
+    box.classList.add('hidden');
+    if (img) img.removeAttribute('src');
+    return;
+  }
+  if (img) img.src = staged.previewUrl;
+  box.classList.remove('hidden');
+}
+
+function clearStagedMemoryImage() {
+  memoryUi.stagedImage = null;
+  const fileInp = $('#mem-img-file');
+  if (fileInp) fileInp.value = '';
+  const nameInp = $('#mem-new-name');
+  const tagsInp = $('#mem-new-tags');
+  if (nameInp) nameInp.value = '';
+  if (tagsInp) tagsInp.value = '';
+  renderStagedMemoryImage();
+}
+
+function handleMemoryImagePick(fileInput) {
+  const file = fileInput?.files?.[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    toast('Please choose an image file (PNG, JPG, WEBP, GIF).', true);
+    fileInput.value = '';
+    return;
+  }
+  if (file.size > 25 * 1024 * 1024) {
+    toast('Image must be 25 MB or smaller.', true);
+    fileInput.value = '';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = String(reader.result || '');
+    memoryUi.stagedImage = {
+      previewUrl: dataUrl,
+      dataUrl,
+      mime: file.type || 'image/png',
+      filename: file.name
+    };
+    const nameInp = $('#mem-new-name');
+    if (nameInp && !nameInp.value.trim()) {
+      nameInp.value = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+    }
+    renderStagedMemoryImage();
+    $('#mem-new-name')?.focus();
+  };
+  reader.readAsDataURL(file);
+}
+
+/** Called from the 🧠 button on any chat image chip to remember that image/face/object. */
+async function rememberImageFromChat(f) {
+  if (!f || !f.path) return;
+  memoryUi.tab = 'manual';
+  memoryUi.stagedImage = {
+    previewUrl: fileUrl(f.path, false),
+    workspacePath: f.path,
+    conversationId: state.currentId,
+    mime: 'image/png',
+    filename: f.name || 'image.png'
+  };
+  await openMemoryModal('manual', { keepStaged: true });
+  setMemoryTab('manual');
+  const nameInp = $('#mem-new-name');
+  if (nameInp) {
+    nameInp.value = (f.name || '').replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+  }
+  renderStagedMemoryImage();
+  $('#mem-new-name')?.focus();
+}
+
+async function openMemoryModal(initialTab = null, { keepStaged = false } = {}) {
+  if (initialTab === 'manual' || initialTab === 'auto') memoryUi.tab = initialTab;
+  memoryUi.editingKey = null;
+  if (!keepStaged) clearStagedMemoryImage();
+  const searchEl = $('#mem-search');
+  if (searchEl) searchEl.value = '';
+  setMemoryKindFilter('all', false);
+  openModal('#dlg-memory');
+  await loadMemories();
+}
+
+async function loadMemories() {
+  const listEl = $('#mem-list');
+  try {
+    const r = await api('/memories');
+    memoryUi.manual = Array.isArray(r.manual) ? r.manual : [];
+    memoryUi.auto = Array.isArray(r.auto) ? r.auto : [];
+    memoryUi.autoEnabled = r.auto_enabled !== false;
+    applyMemoryBadge(r.counts);
+    const chk = $('#chk-auto-memory');
+    if (chk) chk.checked = memoryUi.autoEnabled;
+    renderMemoryList();
+  } catch (e) {
+    if (listEl) listEl.innerHTML = `<div class="mem-empty">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function setMemoryTab(store) {
+  if (store !== 'manual' && store !== 'auto') return;
+  memoryUi.tab = store;
+  memoryUi.editingKey = null;
+  $('#mem-tab-manual')?.classList.toggle('active', store === 'manual');
+  $('#mem-tab-manual')?.setAttribute('aria-selected', store === 'manual' ? 'true' : 'false');
+  $('#mem-tab-auto')?.classList.toggle('active', store === 'auto');
+  $('#mem-tab-auto')?.setAttribute('aria-selected', store === 'auto' ? 'true' : 'false');
+  renderMemoryList();
+}
+
+function setMemoryKindFilter(kind, rerender = true) {
+  memoryUi.kindFilter = kind || 'all';
+  for (const b of document.querySelectorAll('#mem-kind-filters .mem-kind-pill')) {
+    b.classList.toggle('active', (b.dataset.kind || 'all') === memoryUi.kindFilter);
+  }
+  if (rerender) renderMemoryList();
+}
+
+function openMemoryImagePreview(m) {
+  if (!m?.image_url) return;
+  const box = $('#dlg-img-preview') || $('#lightbox');
+  if (box && typeof openLightbox === 'function') {
+    openLightbox(m.image_url, m.key || m.content || 'Remembered image');
+    return;
+  }
+  window.open(m.image_url, '_blank', 'noopener');
+}
+
+async function attachVisualMemoryToChat(store, m) {
+  if (!m?.has_image) return;
+  if (!state.currentId) await newConversation();
+  const op = beginTabOp('Attaching');
+  try {
+    const res = await api(`/memories/${store}/${m.id}/attach`, {
+      method: 'POST',
+      body: { conversation_id: state.currentId }
+    });
+    const entry = res.entry;
+    entry.attachmentKind = 'image';
+    state.attachments.push({
+      name: entry.name,
+      size: entry.size || 0,
+      mime: res.mime || 'image/png',
+      kind: 'image',
+      data: res.data_base64 || '',
+      previewUrl: m.image_url,
+      serverEntry: entry,
+      fromServer: true
+    });
+    renderAttachments();
+    $('#dlg-memory')?.close();
+    $('#input')?.focus();
+    toast(`Attached ${m.key || m.kind || 'image'} from memory`);
+  } catch (e) {
+    toast(e.message || 'Failed to attach visual memory', true);
+  } finally {
+    endTabOp(op);
+  }
+}
+
+function renderMemoryList() {
+  const store = memoryUi.tab;
+  const isManual = store === 'manual';
+  const desc = $('#mem-store-desc');
+  if (desc) {
+    desc.textContent = isManual
+      ? 'Explicit text & visual memories (faces, objects, images) you asked the LLM to remember or added here. Shared across all chats.'
+      : (memoryUi.autoEnabled
+          ? 'Text & visual memories the LLM learned automatically across chats. Pin any item to Manual, use visuals in chat, or clear Auto without affecting Manual.'
+          : 'Auto-remember is currently paused. Existing auto memories are still kept below until you delete or clear them.');
+  }
+  const addRow = $('#mem-add-row');
+  if (addRow) addRow.classList.toggle('hidden', !isManual);
+  const staging = $('#mem-img-staging');
+  if (staging) staging.classList.toggle('hidden', !isManual || !memoryUi.stagedImage);
+
+  const btnClearMan = $('#btn-mem-clear-manual');
+  const btnClearAuto = $('#btn-mem-clear-auto');
+  const btnClearAll = $('#btn-mem-clear-all');
+  if (btnClearMan) btnClearMan.disabled = !(memoryUi.counts.manual > 0);
+  if (btnClearAuto) btnClearAuto.disabled = !(memoryUi.counts.auto > 0);
+  if (btnClearAll) btnClearAll.disabled = !(memoryUi.counts.total > 0);
+
+  const listEl = $('#mem-list');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  const q = ($('#mem-search')?.value || '').trim().toLowerCase();
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const kindFilter = memoryUi.kindFilter || 'all';
+  const source = isManual ? memoryUi.manual : memoryUi.auto;
+  const items = [...source].reverse().filter((m) => {
+    const k = m.kind || 'text';
+    if (kindFilter !== 'all' && k !== kindFilter) return false;
+    if (!tokens.length) return true;
+    const hay = `${m.content || ''} ${m.category || ''} ${m.key || ''} ${(m.tags || []).join(' ')} ${k}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
+
+  if (!items.length) {
+    listEl.append(el('div', { class: 'mem-empty' },
+      el('div', {}, q || kindFilter !== 'all'
+        ? `No ${store} memories match this filter.`
+        : (isManual ? 'No manual memories saved yet.' : 'No automatic memories saved yet.')),
+      !q && kindFilter === 'all' ? el('div', { class: 'mem-empty-hint' },
+        isManual
+          ? 'Say "remember that…" or "remember this face as…" in any chat, or add text/images above.'
+          : 'As you chat, the LLM will automatically remember useful preferences, faces, objects, and references here.'
+      ) : null
+    ));
+    return;
+  }
+
+  for (const m of items) {
+    const editId = `${store}:${m.id}`;
+    const isEditing = memoryUi.editingKey === editId;
+    const stamp = msgStamp(m.updated_at || m.created_at);
+    const km = memoryKindMeta(m.kind);
+    const isVisual = !!(km && m.has_image && m.image_url);
+
+    const meta = el('div', { class: 'mem-card-meta' },
+      km ? el('span', { class: `mem-kind-badge ${km.cls}` }, `${km.icon} ${km.label}`) : null,
+      el('span', { class: `mem-cat${isManual ? '' : ' is-auto'}` }, m.category || 'general'),
+      m.key ? el('span', { class: 'mem-key' }, m.key) : null,
+      el('span', { class: 'mem-time', title: stamp.title || null }, stamp.text || '')
+    );
+
+    const actions = el('div', { class: 'mem-card-actions' });
+    if (isEditing) {
+      const ta = el('textarea', { class: 'mem-edit-area' }, m.content || '');
+      const tagsInp = el('input', {
+        type: 'text',
+        value: (m.tags || []).join(', '),
+        placeholder: 'Tags (comma-separated)'
+      });
+      const kindSel = isVisual
+        ? el('select', { title: 'Visual type' },
+            ...['face', 'object', 'image'].map((kVal) => {
+              const o = el('option', { value: kVal }, kVal);
+              if (kVal === m.kind) o.selected = true;
+              return o;
+            })
+          )
+        : null;
+      const saveBtn = el('button', {
+        class: 'btn btn-primary sm',
+        onclick: async () => {
+          const val = ta.value.trim();
+          if (!val) return toast('Memory cannot be empty', true);
+          try {
+            await api(`/memories/${store}/${m.id}`, {
+              method: 'PATCH',
+              body: {
+                content: val,
+                tags: tagsInp.value,
+                ...(kindSel ? { kind: kindSel.value } : {})
+              }
+            });
+            memoryUi.editingKey = null;
+            await loadMemories();
+            toast('Memory updated');
+          } catch (e) { toast(e.message, true); }
+        }
+      }, 'Save');
+      const cancelBtn = el('button', {
+        class: 'btn btn-ghost sm',
+        onclick: () => { memoryUi.editingKey = null; renderMemoryList(); }
+      }, 'Cancel');
+      actions.append(saveBtn, cancelBtn);
+      const editBody = el('div', { class: 'mem-edit-grid' },
+        ta,
+        el('div', { class: 'row', style: 'gap:6px;' }, kindSel, tagsInp)
+      );
+      listEl.append(el('div', { class: 'mem-card' }, el('div', { class: 'mem-card-top' }, meta, actions), editBody));
+    } else {
+      if (isVisual) {
+        actions.append(el('button', {
+          class: 'btn btn-ghost sm mem-use-btn',
+          title: 'Stage and attach this remembered image to the current chat',
+          onclick: () => attachVisualMemoryToChat(store, m)
+        }, '📎 Use in chat'));
+      }
+      if (!isManual) {
+        actions.append(el('button', {
+          class: 'btn btn-ghost sm',
+          title: 'Move this memory into the Manual store',
+          onclick: async () => {
+            try {
+              await api(`/memories/auto/${m.id}/promote`, { method: 'POST' });
+              await loadMemories();
+              toast('Moved to Manual memory');
+            } catch (e) { toast(e.message, true); }
+          }
+        }, '📌 Pin'));
+      }
+      actions.append(
+        el('button', {
+          class: 'btn btn-ghost sm',
+          onclick: () => { memoryUi.editingKey = editId; renderMemoryList(); }
+        }, 'Edit'),
+        el('button', {
+          class: 'btn btn-ghost sm',
+          title: 'Delete this memory',
+          onclick: async () => {
+            try {
+              await api(`/memories/${store}/${m.id}`, { method: 'DELETE' });
+              await loadMemories();
+              toast('Memory deleted');
+            } catch (e) { toast(e.message, true); }
+          }
+        }, '✕')
+      );
+
+      const tagsEl = (m.tags && m.tags.length)
+        ? el('div', { class: 'mem-tags' }, ...m.tags.map((t) => el('span', { class: 'mem-tag' }, `#${t}`)))
+        : null;
+
+      if (isVisual) {
+        const thumb = el('img', {
+          class: 'mem-card-thumb',
+          src: m.image_url,
+          alt: m.key || m.kind || 'Remembered image',
+          loading: 'lazy',
+          title: 'Click to preview full image',
+          onclick: () => openMemoryImagePreview(m)
+        });
+        const copy = el('div', { class: 'mem-card-copy' },
+          el('div', { class: 'mem-card-top' }, meta, actions),
+          el('div', { class: 'mem-card-text' }, m.content),
+          tagsEl
+        );
+        listEl.append(
+          el('div', { class: 'mem-card is-visual', 'data-mem-id': String(m.id), 'data-mem-store': store, 'data-mem-kind': m.kind },
+            el('div', { class: 'mem-card-visual-body' }, thumb, copy)
+          )
+        );
+      } else {
+        listEl.append(
+          el('div', { class: 'mem-card', 'data-mem-id': String(m.id), 'data-mem-store': store, 'data-mem-kind': 'text' },
+            el('div', { class: 'mem-card-top' }, meta, actions),
+            el('div', { class: 'mem-card-text' }, m.content),
+            tagsEl
+          )
+        );
+      }
+    }
+  }
+}
+
+async function addMemoryFromModal() {
+  const inp = $('#mem-new-text');
+  const cat = $('#mem-new-cat');
+  const staged = memoryUi.stagedImage;
+  const nameVal = ($('#mem-new-name')?.value || '').trim();
+  const tagsVal = ($('#mem-new-tags')?.value || '').trim();
+  const kindVal = staged ? ($('#mem-new-kind')?.value || 'image') : 'text';
+  let content = (inp?.value || '').trim();
+  if (!content && staged && nameVal) content = nameVal;
+  if (!content) {
+    (staged && !nameVal ? $('#mem-new-name') : inp)?.focus();
+    return;
+  }
+  const body = {
+    store: 'manual',
+    kind: kindVal,
+    content,
+    category: cat?.value || (kindVal === 'face' ? 'person' : 'general'),
+    ...(nameVal ? { key: nameVal, name: nameVal } : {}),
+    ...(tagsVal ? { tags: tagsVal } : {})
+  };
+  if (staged) {
+    if (staged.dataUrl) {
+      body.image_data_url = staged.dataUrl;
+      body.image_mime = staged.mime;
+      body.image_filename = staged.filename;
+    } else if (staged.workspacePath) {
+      body.image_path = staged.workspacePath;
+      body.conversation_id = staged.conversationId || state.currentId;
+    }
+  }
+  try {
+    await api('/memories', { method: 'POST', body });
+    if (inp) inp.value = '';
+    clearStagedMemoryImage();
+    await loadMemories();
+    toast(staged ? `Saved ${kindVal} to Manual memory` : 'Saved to Manual memory');
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function toggleAutoMemory(enabled) {
+  try {
+    const r = await api('/memories/settings', { method: 'PUT', body: { auto_enabled: !!enabled } });
+    memoryUi.autoEnabled = !!r.auto_enabled;
+    renderMemoryList();
+    toast(memoryUi.autoEnabled ? 'Auto-remember enabled' : 'Auto-remember disabled');
+  } catch (e) {
+    toast(e.message, true);
+    const chk = $('#chk-auto-memory');
+    if (chk) chk.checked = memoryUi.autoEnabled;
+  }
+}
+
+async function clearMemoryStore(store) {
+  const label = store === 'manual'
+    ? `all ${memoryUi.counts.manual} Manual memories`
+    : store === 'auto'
+      ? `all ${memoryUi.counts.auto} Auto memories`
+      : `ALL ${memoryUi.counts.total} memories (both Manual and Auto)`;
+  if (!confirm(`Clear ${label}? This cannot be undone.`)) return;
+  try {
+    const r = await api(`/memories?store=${encodeURIComponent(store)}`, { method: 'DELETE' });
+    await loadMemories();
+    toast(`Cleared ${r.total_cleared || 0} memor${r.total_cleared === 1 ? 'y' : 'ies'}`);
+  } catch (e) {
+    toast(e.message, true);
   }
 }

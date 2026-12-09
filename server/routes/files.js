@@ -47,10 +47,12 @@ const IMAGE_MIME = {
 };
 const VIDEO_MIME = {
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
   '.webm': 'video/webm',
-  '.mov': 'video/quicktime'
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska'
 };
-const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv)$/i;
 function entryOf(dir, name) {
   const full = path.join(dir, name);
   try {
@@ -157,6 +159,29 @@ fsRouter.post('/mkdir', (req, res) => {
     res.json({ path: abs });
   } catch (e) {
     sendError(res, e);
+  }
+});
+
+// Admin-only image preview for the Server File Picker tiles view (mounted behind requireAdmin).
+fsRouter.get('/thumb', (req, res) => {
+  try {
+    const raw = String(req.query.path || '').trim();
+    if (!raw) return res.status(400).json({ error: 'path is required' });
+    const abs = expand(raw);
+    const st = fs.statSync(abs);
+    if (!st.isFile()) return res.status(400).json({ error: 'Not a file' });
+    const ext = path.extname(abs).toLowerCase();
+    const mime = IMAGE_MIME[ext];
+    if (!mime) return res.status(415).json({ error: 'Not a supported image file' });
+    if (st.size > 25 * 1024 * 1024) return res.status(413).json({ error: 'Image too large to preview' });
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Content-Length', st.size);
+    fs.createReadStream(abs).pipe(res);
+    return undefined;
+  } catch (e) {
+    sendError(res, e);
+    return undefined;
   }
 });
 

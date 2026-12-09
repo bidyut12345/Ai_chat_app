@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, DEFAULT_WORKDIR, POLICY_DEFAULTS, aitempRoot } from '../db.js';
+import { db, DEFAULT_WORKDIR, POLICY_DEFAULTS, defaultChatWorkdir, syncDefaultChatWorkdir } from '../db.js';
 import { normalizeEffort, runtimeConfig } from '../services/openai.js';
 import { generateTitle, contextStatus } from '../services/context.js';
 import { loadConversation } from '../services/chatService.js';
@@ -127,7 +127,7 @@ function formatMessagesForClient(convId, rows, inlineImages = false) {
 router.get('/', (req, res) => {
   const rows = db
     .prepare(
-      `SELECT c.id, c.title, c.prompt_id, c.model, c.image_url, c.workdir,
+      `SELECT c.id, c.parent_id, c.title, c.prompt_id, c.model, c.image_url, c.workdir,
               c.approval_mode, c.file_access, c.shell_access,
               c.files_enabled, c.shell_enabled, c.mcp_disabled,
               c.reasoning_effort, c.summarized_upto, c.pinned, c.user_id,
@@ -148,26 +148,56 @@ router.get('/', (req, res) => {
   res.json(rows);
 });
 
-// POST /api/conversations { title?, prompt_id?, model?, image_url?, workdir?, approval_mode?,
+// POST /api/conversations { parent_id?, title?, prompt_id?, model?, image_url?, workdir?, approval_mode?,
 //                           file_access?, shell_access?, files_enabled?, shell_enabled? }
 router.post('/', (req, res) => {
-  const { title, prompt_id, model, image_url } = req.body || {};
-  const { values, error } = policyFromBody(req.body || {}, { ...POLICY_DEFAULTS, workdir: DEFAULT_WORKDIR });
+  const { title, prompt_id, model, image_url, parent_id } = req.body || {};
+  let parent = null;
+  if (parent_id != null && parent_id !== '') {
+    const pid = Number(parent_id);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      return res.status(400).json({ error: 'parent_id must be a valid conversation id' });
+    }
+    parent = ownedConv(req, pid);
+    if (!parent) return res.status(404).json({ error: 'parent conversation not found' });
+  }
+  const basePolicy = parent
+    ? {
+        workdir: parent.workdir || DEFAULT_WORKDIR,
+        approval_mode: parent.approval_mode || POLICY_DEFAULTS.approval_mode,
+        file_access: parent.file_access || POLICY_DEFAULTS.file_access,
+        shell_access: parent.shell_access || POLICY_DEFAULTS.shell_access,
+        files_enabled: parent.files_enabled ?? POLICY_DEFAULTS.files_enabled,
+        shell_enabled: parent.shell_enabled ?? POLICY_DEFAULTS.shell_enabled,
+        mcp_disabled: parent.mcp_disabled ?? null
+      }
+    : { ...POLICY_DEFAULTS, workdir: DEFAULT_WORKDIR };
+  const { values, error } = policyFromBody(req.body || {}, basePolicy);
   if (error) return res.status(400).json({ error });
   if (prompt_id != null && prompt_id !== '' && !promptExists(prompt_id)) {
     return res.status(400).json({ error: 'prompt_id does not exist' });
   }
   const explicitWorkdir = String(req.body?.workdir || '').trim() !== '';
+  const convTitle = title && String(title).trim() ? String(title).trim() : 'New chat';
+  const resolvedPromptId = prompt_id !== undefined
+    ? (prompt_id !== null && prompt_id !== '' ? Number(prompt_id) : null)
+    : (parent ? parent.prompt_id : defaultPromptId());
+  const resolvedModel = model !== undefined ? (model || null) : (parent ? parent.model || null : null);
+  const resolvedEffort = req.body?.reasoning_effort !== undefined
+    ? normalizeEffort(req.body.reasoning_effort)
+    : (parent ? parent.reasoning_effort || 'auto' : 'auto');
+
   const info = db
     .prepare(
       `INSERT INTO conversations
-        (title, prompt_id, model, image_url, workdir, approval_mode, file_access, shell_access, files_enabled, shell_enabled, mcp_disabled, reasoning_effort, user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (parent_id, title, prompt_id, model, image_url, workdir, approval_mode, file_access, shell_access, files_enabled, shell_enabled, mcp_disabled, reasoning_effort, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      title && String(title).trim() ? String(title).trim() : 'New chat',
-      prompt_id != null && prompt_id !== '' ? Number(prompt_id) : defaultPromptId(),
-      model || null,
+      parent ? parent.id : null,
+      convTitle,
+      resolvedPromptId,
+      resolvedModel,
       image_url || null,
       values.workdir,
       values.approval_mode,
@@ -176,13 +206,14 @@ router.post('/', (req, res) => {
       values.files_enabled,
       values.shell_enabled,
       values.mcp_disabled ?? null,
-      normalizeEffort(req.body?.reasoning_effort),
+      resolvedEffort,
       req.user.id
     );
-  // Without an explicit folder, give the chat its own auto-created directory
-  // under the aitemp parent: {aitemp_root}/{chat id}.
-  if (!explicitWorkdir) {
-    const auto = path.join(aitempRoot(), String(info.lastInsertRowid));
+  // Without an explicit folder or parent project, give the chat its own auto-created
+  // directory under the aitemp parent: {aitemp_root}/{chat id} - {chat title}.
+  // Sub-chats inherit their parent project's working folder unless overridden.
+  if (!explicitWorkdir && !parent) {
+    const auto = defaultChatWorkdir(info.lastInsertRowid, convTitle);
     try {
       fs.mkdirSync(auto, { recursive: true });
       db.prepare('UPDATE conversations SET workdir = ? WHERE id = ?').run(auto, info.lastInsertRowid);
@@ -472,8 +503,9 @@ router.patch('/:id', (req, res) => {
     'image_url = ?',
     ...POLICY_COLUMNS.map((c) => `${c} = ?`)
   ];
+  const nextTitle = b.title != null ? String(b.title).trim() || conv.title : conv.title;
   const params = [
-    b.title != null ? String(b.title).trim() || conv.title : conv.title,
+    nextTitle,
     b.prompt_id !== undefined ? (b.prompt_id === null || b.prompt_id === '' ? null : Number(b.prompt_id)) : conv.prompt_id,
     b.model !== undefined ? b.model || null : conv.model,
     b.image_url !== undefined ? b.image_url || null : conv.image_url,
@@ -495,6 +527,9 @@ router.patch('/:id', (req, res) => {
   if (touched) sets.push("updated_at = datetime('now')");
 
   db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+  if (b.title !== undefined && b.workdir === undefined) {
+    syncDefaultChatWorkdir(id, nextTitle);
+  }
   res.json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(id)));
 });
 
@@ -521,15 +556,36 @@ router.post('/:id/generate-title', async (req, res) => {
   const title = await generateTitle(full, cfg, { question, answer });
   if (!title) return res.status(502).json({ error: 'The model did not return a usable title.' });
   db.prepare("UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?").run(title, conv.id);
+  syncDefaultChatWorkdir(conv.id, title);
   res.json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(conv.id)));
 });
 
 // DELETE /api/conversations/:id
 router.delete('/:id', (req, res) => {
   const id = Number(req.params.id);
+  const owned = ownedConv(req, id);
+  if (!owned) return res.status(404).json({ error: 'conversation not found' });
+
+  // Collect cascaded sub-chat ids before deleting so their batch queues are also removed.
+  const allIds = [id];
+  try {
+    const descendants = db.prepare(`
+      WITH RECURSIVE tree(cid) AS (
+        SELECT id FROM conversations WHERE parent_id = ?
+        UNION ALL
+        SELECT c.id FROM conversations c JOIN tree t ON c.parent_id = t.cid
+      )
+      SELECT cid FROM tree
+    `).all(id);
+    for (const r of descendants) allIds.push(r.cid);
+  } catch { /* ignore */ }
+
   const info = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(id, req.user.id);
   if (!info.changes) return res.status(404).json({ error: 'conversation not found' });
-  try { db.prepare('DELETE FROM video_batch_items WHERE scope_key = ?').run(`conv:${id}`); } catch {}
+  try {
+    const delBatch = db.prepare('DELETE FROM video_batch_items WHERE scope_key = ?');
+    for (const cid of allIds) delBatch.run(`conv:${cid}`);
+  } catch {}
   res.json({ ok: true });
 });
 

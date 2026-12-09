@@ -14,6 +14,7 @@
  * generation noticing. Only an explicit Stop aborts a run.
  */
 import { runChatTurn } from './chatService.js';
+import { isQuestionPending } from './questions.js';
 
 // conversationId -> run
 const runs = new Map();
@@ -21,7 +22,10 @@ const runs = new Map();
 // Cap the per-run event buffer so a runaway generation cannot exhaust memory.
 // Reconnecting clients fall back to a full reload when they ask for events
 // older than what we still hold (they get a 'resync' hint).
-const MAX_EVENTS = 20000;
+const MAX_EVENTS = 100000;
+
+// Keep SSE connections alive during long prompt prefills or multi-minute GPU/video tool calls.
+const KEEPALIVE_MS = 15000;
 
 // How long a finished run keeps its event buffer for late subscribers
 // (clients that POST then connect, or reconnect just after completion).
@@ -86,13 +90,52 @@ export function startRun({ conversation, cfg, useTools, extraSystem, aiTitle, tu
     abort,
     finished: false,
     startedAt: Date.now(),
+    // Highest event seq & DB message id whose persisted work is already
+    // committed to SQLite, plus ordered { msgId, seq } checkpoints recorded both
+    // when an assistant tool-call row is inserted (before tool execution) and
+    // when the full round / final message is committed. This lets a fresh attach
+    // after a DB load skip every event already reflected in the loaded snapshot
+    // (`sinceMsgId`) without skipping in-flight tool_call / tool_progress events.
+    completedRoundSeq: 0,
+    completedRoundMsgId: 0,
+    persistedCheckpoints: [],
     // Steering directives submitted while generating to guide agent or subagent
     steeringQueue: [],
     // callId -> AbortController for tool calls currently executing, so the user
     // can cancel an individual tool call without stopping the whole turn.
-    pendingTools: new Map()
+    pendingTools: new Map(),
+    markRoundPersisted(msgId) {
+      const n = Number(msgId);
+      if (!Number.isFinite(n) || n <= 0) return;
+      const seq = run.seq;
+      const prev = run.persistedCheckpoints[run.persistedCheckpoints.length - 1];
+      if (prev && prev.msgId === n) {
+        if (seq > prev.seq) prev.seq = seq;
+      } else {
+        run.persistedCheckpoints.push({ msgId: n, seq });
+      }
+      if (n >= run.completedRoundMsgId) {
+        run.completedRoundMsgId = n;
+        run.completedRoundSeq = seq;
+      }
+    }
   };
   run.emit = makeEmit(run);
+  run.keepaliveTimer = setInterval(() => {
+    if (run.finished || !run.subscribers.size) return;
+    for (const res of [...run.subscribers]) {
+      if (res.writableEnded) {
+        run.subscribers.delete(res);
+        continue;
+      }
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        run.subscribers.delete(res);
+      }
+    }
+  }, KEEPALIVE_MS);
+  run.keepaliveTimer.unref?.();
   runs.set(conversation.id, run);
 
   // Per-tool-call cancellation control handed to the chat turn.
@@ -115,6 +158,10 @@ export function startRun({ conversation, cfg, useTools, extraSystem, aiTitle, tu
     })
     .finally(() => {
       run.finished = true;
+      if (run.keepaliveTimer) {
+        clearInterval(run.keepaliveTimer);
+        run.keepaliveTimer = null;
+      }
       // Abort any tool call still executing so it does not linger after the
       // turn ends (e.g. the run errored or finished while a tool was running).
       for (const ac of run.pendingTools.values()) {
@@ -168,7 +215,7 @@ export function cancelToolCall(conversationId, callId) {
  * replayed from the buffer, then the response is added as a live subscriber.
  * Disconnecting only unsubscribes — the generation keeps running.
  */
-export function subscribe(conversationId, lastEventId, res) {
+export function subscribe(conversationId, lastEventId, res, { sinceMsgId = 0, resynced = false } = {}) {
   const run = runs.get(Number(conversationId));
   if (!run) return false;
 
@@ -183,25 +230,46 @@ export function subscribe(conversationId, lastEventId, res) {
   }
 
   const oldest = run.events.length ? run.events[0].id : run.seq + 1;
-  const from = Number(lastEventId) || 0;
-  // If the client's cursor (or a fresh attach at 0) is older than what we still
-  // hold, tell it to reload the finished/partial state from the database
-  // instead of replaying a gap. `oldest` lets the client reattach right after
-  // the retained window rather than starting over.
-  if (oldest > 1 && from < oldest - 1) {
-    try {
-      res.write(`event: resync\ndata: ${JSON.stringify({ reason: 'buffer_trimmed', oldest })}\n\n`);
-    } catch {
-      /* ignore */
-    }
-  } else {
-    for (const e of run.events) {
-      if (e.id <= from) continue;
-      try {
-        res.write(`id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
-      } catch {
-        return false;
+  let from = Number(lastEventId) || 0;
+  // On a fresh attach (from === 0) or resync after loading persisted rows from
+  // SQLite, skip all events covered by the highest checkpoint at or before
+  // `sinceMsgId` so already-rendered thinking/text/tool rows are never replayed.
+  if ((from === 0 || resynced) && sinceMsgId > 0 && run.persistedCheckpoints.length) {
+    let checkpointSeq = 0;
+    for (const cp of run.persistedCheckpoints) {
+      if (sinceMsgId >= cp.msgId && cp.seq > checkpointSeq) {
+        checkpointSeq = cp.seq;
       }
+    }
+    if (checkpointSeq > from) from = checkpointSeq;
+  }
+  // If the client's cursor is older than what we still hold, tell it to reload
+  // persisted state from the database instead of replaying a gap. Once the client
+  // comes back with `resynced=1`, clamp to `oldest - 1` so we never loop even if
+  // new tokens keep trimming the buffer while the DB reload was in flight.
+  if (oldest > 1 && from < oldest - 1) {
+    if (!resynced) {
+      const nextFrom = Math.max(oldest - 1, run.completedRoundSeq || 0);
+      try {
+        res.write(`event: resync\ndata: ${JSON.stringify({ reason: 'buffer_trimmed', oldest, next_from: nextFrom })}\n\n`);
+        res.end();
+      } catch {
+        /* ignore */
+      }
+      return true;
+    }
+    from = Math.max(from, oldest - 1);
+  }
+
+  for (const e of run.events) {
+    if (e.id <= from) continue;
+    // Never replay a question prompt that has already been answered/cancelled/timed out,
+    // otherwise switching chats and returning would pop up the old dialog again.
+    if (e.event === 'question_prompt' && !isQuestionPending(e.data?.id || e.data?.toolCallId)) continue;
+    try {
+      res.write(`id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+    } catch {
+      return false;
     }
   }
 

@@ -332,81 +332,117 @@ export async function consumeChatStream(res, onDelta, onReasoning, onToolCallDel
   let streamError = null;
   let sawDone = false;
   let sawAnyChunk = false;
+  let sawSseData = false;
+  let rawNonSse = '';
   const toolCalls = [];
+
+  function handleJsonPayload(json) {
+    // Some servers report a generation failure inside a 200 SSE stream
+    // (e.g. "status=200 outcome=stream_error"). Capture it so the caller
+    // shows the real reason instead of "empty response".
+    if (json?.error) {
+      streamError = typeof json.error === 'string' ? json.error : (json.error.message || JSON.stringify(json.error));
+    }
+    // llama.cpp / vLLM style servers report counters on the last chunk.
+    if (json?.usage && typeof json.usage === 'object') usage = json.usage;
+    if (json?.timings && typeof json.timings === 'object') timings = json.timings;
+    const choice = json?.choices?.[0];
+    if (!choice) return;
+    if (typeof choice.finish_reason === 'string' && /error|refusal/i.test(choice.finish_reason) && !streamError) {
+      streamError = choice.finish_reason;
+    }
+    const delta = choice.delta || choice.message || {};
+    if (typeof delta.content === 'string' && delta.content.length) {
+      content += delta.content;
+      if (onDelta) onDelta(delta.content);
+    }
+    // Reasoning models stream their chain of thought separately.
+    const think = typeof delta.reasoning_content === 'string'
+      ? delta.reasoning_content
+      : typeof delta.reasoning === 'string'
+        ? delta.reasoning
+        : typeof delta.thinking === 'string'
+          ? delta.thinking
+          : '';
+    if (think) {
+      reasoning += think;
+      if (onReasoning) onReasoning(think);
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (let arrIdx = 0; arrIdx < delta.tool_calls.length; arrIdx++) {
+        const tc = delta.tool_calls[arrIdx];
+        const idx = tc.index ?? arrIdx;
+        if (!toolCalls[idx]) {
+          toolCalls[idx] = {
+            id: tc.id || '',
+            type: 'function',
+            function: { name: '', arguments: '' }
+          };
+        }
+        if (tc.id) toolCalls[idx].id = tc.id;
+        if (tc.function?.name) toolCalls[idx].function.name += tc.function.name;
+        if (tc.function?.arguments) toolCalls[idx].function.arguments += tc.function.arguments;
+        // Let the UI show a "generating" chip while the model is still
+        // streaming the (often huge) arguments of a tool call. Wait for the
+        // server's real call id: a synthetic one here would key the chip
+        // differently from the later `tool_call` event and leave it stuck.
+        const call = toolCalls[idx];
+        if (onToolCallDelta && call.id && (tc.function?.name || tc.function?.arguments)) {
+          onToolCallDelta({ index: idx, id: call.id, name: call.function.name, argsDelta: tc.function.arguments || '' });
+        }
+      }
+    }
+  }
+
+  function processLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('data:')) {
+      sawSseData = true;
+      const data = trimmed.slice(5).trim();
+      if (!data) return;
+      if (data === '[DONE]') { sawDone = true; return; }
+      let json;
+      try {
+        json = JSON.parse(data);
+      } catch {
+        return;
+      }
+      handleJsonPayload(json);
+      return;
+    }
+    if (!sawSseData && !trimmed.startsWith(':') && !trimmed.startsWith('event:') && !trimmed.startsWith('id:') && !trimmed.startsWith('retry:')) {
+      // Accumulate potential non-SSE plain JSON fallback (servers that ignore stream:true).
+      if (rawNonSse.length < 2 * 1024 * 1024) rawNonSse += (rawNonSse ? '\n' : '') + trimmed;
+    }
+  }
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     sawAnyChunk = true;
     buf += decoder.decode(value, { stream: true });
-    const parts = buf.split(/\r?\n\r?\n/);
-    buf = parts.pop() ?? '';
-    for (const part of parts) {
-      for (const line of part.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const data = trimmed.slice(5).trim();
-        if (!data) continue;
-        if (data === '[DONE]') { sawDone = true; continue; }
-        let json;
-        try {
-          json = JSON.parse(data);
-        } catch {
-          continue;
-        }
-        // Some servers report a generation failure inside a 200 SSE stream
-        // (e.g. "status=200 outcome=stream_error"). Capture it so the caller
-        // shows the real reason instead of "empty response".
-        if (json?.error) {
-          streamError = typeof json.error === 'string' ? json.error : (json.error.message || JSON.stringify(json.error));
-        }
-        // llama.cpp / vLLM style servers report counters on the last chunk.
-        if (json?.usage && typeof json.usage === 'object') usage = json.usage;
-        if (json?.timings && typeof json.timings === 'object') timings = json.timings;
-        const choice = json?.choices?.[0];
-        if (!choice) continue;
-        if (typeof choice.finish_reason === 'string' && /error|refusal/i.test(choice.finish_reason) && !streamError) {
-          streamError = choice.finish_reason;
-        }
-        const delta = choice.delta || {};
-        if (typeof delta.content === 'string' && delta.content.length) {
-          content += delta.content;
-          if (onDelta) onDelta(delta.content);
-        }
-        // Reasoning models stream their chain of thought separately.
-        const think = typeof delta.reasoning_content === 'string'
-          ? delta.reasoning_content
-          : typeof delta.reasoning === 'string'
-            ? delta.reasoning
-            : '';
-        if (think) {
-          reasoning += think;
-          if (onReasoning) onReasoning(think);
-        }
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            if (!toolCalls[idx]) {
-              toolCalls[idx] = {
-                id: tc.id || '',
-                type: 'function',
-                function: { name: '', arguments: '' }
-              };
-            }
-            if (tc.id) toolCalls[idx].id = tc.id;
-            if (tc.function?.name) toolCalls[idx].function.name += tc.function.name;
-            if (tc.function?.arguments) toolCalls[idx].function.arguments += tc.function.arguments;
-            // Let the UI show a "generating" chip while the model is still
-            // streaming the (often huge) arguments of a tool call. Wait for the
-            // server's real call id: a synthetic one here would key the chip
-            // differently from the later `tool_call` event and leave it stuck.
-            const call = toolCalls[idx];
-            if (onToolCallDelta && call.id && (tc.function?.name || tc.function?.arguments)) {
-              onToolCallDelta({ index: idx, id: call.id, name: call.function.name, argsDelta: tc.function.arguments || '' });
-            }
-          }
-        }
+    // Process line-by-line so tokens emit immediately on every newline,
+    // working for both standard \n\n-delimited SSE and single-\n streams.
+    const lines = buf.split(/\r?\n/);
+    buf = lines.pop() ?? '';
+    for (const line of lines) processLine(line);
+  }
+  // Flush any trailing multibyte decoder bytes and final unterminated line at EOF.
+  buf += decoder.decode();
+  if (buf) {
+    for (const line of buf.split(/\r?\n/)) processLine(line);
+  }
+  // Fallback: upstream ignored `stream: true` and returned a single JSON completion object.
+  if (!sawSseData && rawNonSse) {
+    try {
+      const parsed = JSON.parse(rawNonSse);
+      if (parsed && typeof parsed === 'object') {
+        handleJsonPayload(parsed);
+        sawDone = true;
       }
+    } catch {
+      /* not valid JSON */
     }
   }
   // Servers that omit tool-call ids would have every call dropped downstream;

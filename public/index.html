@@ -70,7 +70,7 @@
           </button>
           <div id="sys-metrics-body" class="sys-grid">
             <div id="sys-tile-cpu" class="sys-tile" title="CPU utilization">
-              <div class="sys-row"><span class="sys-lbl">CPU</span><span id="sys-cpu-val" class="sys-val">—</span></div>
+              <div class="sys-row"><span class="sys-lbl">CPU</span><span class="sys-val-group"><span id="sys-cpu-val" class="sys-val">—</span><span id="sys-cpu-temp" class="sys-temp hidden"></span></span></div>
               <div class="sys-bar"><div id="sys-cpu-bar" class="sys-fill" style="width:0%"></div></div>
             </div>
             <div id="sys-tile-ram" class="sys-tile" title="System RAM usage">
@@ -78,7 +78,7 @@
               <div class="sys-bar"><div id="sys-ram-bar" class="sys-fill" style="width:0%"></div></div>
             </div>
             <div id="sys-tile-gpu" class="sys-tile" title="GPU utilization">
-              <div class="sys-row"><span class="sys-lbl">GPU</span><span id="sys-gpu-val" class="sys-val">—</span></div>
+              <div class="sys-row"><span class="sys-lbl">GPU</span><span class="sys-val-group"><span id="sys-gpu-val" class="sys-val">—</span><span id="sys-gpu-temp" class="sys-temp hidden"></span></span></div>
               <div class="sys-bar"><div id="sys-gpu-bar" class="sys-fill" style="width:0%"></div></div>
             </div>
             <div id="sys-tile-vram" class="sys-tile" title="GPU memory (VRAM) usage">
@@ -105,13 +105,16 @@
       <header id="chat-header">
         <button id="btn-toggle-sidebar" class="icon-btn plain" title="Toggle sidebar">☰</button>
         <div class="chat-title-wrap">
+          <div id="chat-parent-crumb" class="chat-parent-crumb hidden"></div>
           <div class="chat-title-row">
             <input id="chat-title" class="chat-title" value="New chat" spellcheck="false" />
           </div>
           <div id="chat-sub" class="chat-sub"></div>
         </div>
+        <button type="button" id="btn-new-subchat" class="header-btn" title="Create a sub-chat inside this chat"><span class="hb-ico">↳＋</span><span class="hb-label">Sub-chat</span></button>
         <button type="button" id="btn-ai-title" class="ai-title-btn" title="Generate a title with AI"><span class="hb-ico">✨</span><span class="hb-label">AI</span></button>
         <button type="button" id="btn-header-files" class="header-btn" title="View workspace files"><span class="hb-ico">📁</span><span class="hb-label">Files</span></button>
+        <button type="button" id="btn-header-memory" class="header-btn" title="View and manage persistent LLM memory (Manual &amp; Auto)"><span class="hb-ico">🧠</span><span class="hb-label">Memory</span><span id="memory-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-header-tasks" class="header-btn" title="View running background tasks"><span class="hb-ico">⚡</span><span class="hb-label">Tasks</span><span id="tasks-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-export-chat" class="header-btn" title="Download this chat as Markdown"><span class="hb-ico">⤓</span><span class="hb-label">Export</span></button>
       </header>
@@ -589,6 +592,10 @@
         <div id="sf-drives" class="folder-drives"></div>
         <div class="row sf-filter-row">
           <input id="sf-filter" type="search" placeholder="Filter files and folders…" autocomplete="off" class="grow" />
+          <div class="sf-view-toggle" role="group" aria-label="View mode">
+            <button type="button" id="btn-sf-view-tiles" class="sf-view-btn active" data-view="tiles" title="Tiles view (image thumbnails)" aria-pressed="true">⊞ Tiles</button>
+            <button type="button" id="btn-sf-view-list" class="sf-view-btn" data-view="list" title="List view" aria-pressed="false">☰ List</button>
+          </div>
         </div>
         <div id="sf-list" class="file-list sf-list"></div>
         <pre id="sf-error" class="test-result hidden"></pre>
@@ -629,33 +636,169 @@
     </form>
   </dialog>
 
+  <!-- ───────── Persistent Memory Manager (Manual & Auto stores) ───────── -->
+  <dialog id="dlg-memory" class="modal memory-modal">
+    <form method="dialog" id="memory-form">
+      <header class="modal-head">
+        <div class="mem-head-title">
+          <h2>🧠 Persistent Memory</h2>
+          <span class="mem-scope-badge" title="Memories are shared across every conversation in your account">Across all chats</span>
+        </div>
+        <button type="button" class="btn btn-ghost icon-btn" data-close value="close" aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body memory-body">
+        <div class="mem-toolbar">
+          <div class="mem-tabs" role="tablist" aria-label="Memory stores">
+            <button type="button" id="mem-tab-manual" class="mem-tab active" role="tab" aria-selected="true" data-store="manual">
+              <span>📌 Manual</span>
+              <span id="mem-count-manual" class="mem-tab-count">0</span>
+            </button>
+            <button type="button" id="mem-tab-auto" class="mem-tab" role="tab" aria-selected="false" data-store="auto">
+              <span>✨ Auto</span>
+              <span id="mem-count-auto" class="mem-tab-count">0</span>
+            </button>
+          </div>
+          <label class="mem-auto-toggle" title="Allow the LLM to automatically remember useful preferences and facts across chats">
+            <span class="mem-auto-label">Auto-remember</span>
+            <input type="checkbox" id="chk-auto-memory" class="switch" checked />
+          </label>
+        </div>
+
+        <p id="mem-store-desc" class="muted mem-store-desc"></p>
+
+        <div class="row mem-controls-row">
+          <input id="mem-search" type="search" class="grow" placeholder="Search memories, faces, objects, tags…" autocomplete="off" />
+          <div id="mem-kind-filters" class="mem-kind-filters" role="group" aria-label="Filter by memory type">
+            <button type="button" class="mem-kind-pill active" data-kind="all">All</button>
+            <button type="button" class="mem-kind-pill" data-kind="text">💬 Text</button>
+            <button type="button" class="mem-kind-pill" data-kind="face">👤 Faces</button>
+            <button type="button" class="mem-kind-pill" data-kind="object">📦 Objects</button>
+            <button type="button" class="mem-kind-pill" data-kind="image">🖼 Images</button>
+          </div>
+        </div>
+
+        <div id="mem-img-staging" class="mem-img-staging hidden">
+          <img id="mem-img-preview" class="mem-img-preview" alt="Selected visual memory" />
+          <div class="mem-img-fields">
+            <div class="row" style="gap:6px;">
+              <select id="mem-new-kind" title="Visual memory type">
+                <option value="face">👤 Face</option>
+                <option value="object">📦 Object</option>
+                <option value="image">🖼 Image</option>
+              </select>
+              <input id="mem-new-name" type="text" class="grow" placeholder="Name / label (e.g. Priya, Red Ferrari)" autocomplete="off" />
+            </div>
+            <input id="mem-new-tags" type="text" placeholder="Search tags, comma-separated (e.g. portrait, dark updo, gown)" autocomplete="off" />
+          </div>
+          <button type="button" id="btn-mem-img-clear" class="btn btn-ghost icon-btn sm" title="Remove selected image">✕</button>
+        </div>
+
+        <div id="mem-add-row" class="row mem-add-row">
+          <input type="file" id="mem-img-file" accept="image/*" class="hidden" />
+          <button type="button" id="btn-mem-pick-img" class="btn sm" title="Attach an image, face, or object to remember">🖼 + Image</button>
+          <input id="mem-new-text" type="text" class="grow" placeholder="Description or memory (or tell the LLM in chat: &quot;remember this face as…&quot;)" autocomplete="off" />
+          <select id="mem-new-cat" title="Memory category">
+            <option value="general">general</option>
+            <option value="preference">preference</option>
+            <option value="fact">fact</option>
+            <option value="project">project</option>
+            <option value="workflow">workflow</option>
+            <option value="person">person</option>
+          </select>
+          <button type="button" id="btn-mem-add" class="btn btn-primary sm">Add</button>
+        </div>
+
+        <div id="mem-list" class="mem-list"></div>
+
+        <div class="row modal-actions mem-footer">
+          <div class="mem-clear-group">
+            <button type="button" id="btn-mem-clear-manual" class="btn btn-ghost sm mem-clear-btn" title="Clear all manual memories">🗑 Clear Manual</button>
+            <button type="button" id="btn-mem-clear-auto" class="btn btn-ghost sm mem-clear-btn" title="Clear all automatic memories">🗑 Clear Auto</button>
+            <button type="button" id="btn-mem-clear-all" class="btn btn-danger sm" title="Clear both manual and automatic memories">🗑 Clear All</button>
+          </div>
+          <button type="button" class="btn" data-close value="close">Done</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <!-- ───────── File manager for this chat's working folder ───────── -->
   <dialog id="dlg-files" class="modal">
     <form method="dialog" id="files-form">
-      <header class="modal-head">
-        <h2>Files in this chat</h2>
-        <button type="button" class="btn btn-ghost icon-btn" data-close value="close">✕</button>
+      <header class="modal-head fb-head">
+        <div class="fb-head-left">
+          <span class="fb-head-ico" aria-hidden="true">📁</span>
+          <h2>Workspace Files</h2>
+          <span class="fb-count-pill" id="files-count"></span>
+        </div>
+        <div class="fb-head-right">
+          <button type="button" class="btn btn-ghost sm" id="btn-files-zip" title="Download current folder as a .zip">⬇ ZIP</button>
+          <button type="button" class="btn btn-ghost icon-btn" data-close value="close" title="Close (Esc / Back)">✕</button>
+        </div>
       </header>
-      <div class="modal-body">
-        <div class="row">
-          <input id="files-path" type="text" readonly class="grow" spellcheck="false" />
-          <button type="button" class="btn" id="btn-files-up" title="Parent folder">⬆</button>
-          <button type="button" class="btn" id="btn-files-root" title="Chat working folder">🏠</button>
-          <button type="button" class="btn" id="btn-files-refresh" title="Reload">⟳</button>
-          <button type="button" class="btn" id="btn-files-zip" title="Download current folder as a .zip">⬇ ZIP</button>
-        </div>
-        <div class="row">
-          <input id="files-new" type="text" placeholder="new folder name" class="grow" />
-          <button type="button" class="btn" id="btn-files-mkdir">＋ Folder</button>
-          <button type="button" class="btn" id="btn-files-upload">⬆ Upload</button>
-          <input id="files-upload" type="file" class="hidden" />
-          <div class="seg files-view-seg" role="group" aria-label="View mode">
-            <button type="button" class="btn sm active" id="btn-files-view-list" title="List view">☰ List</button>
-            <button type="button" class="btn sm" id="btn-files-view-grid" title="Thumbnails view">🖼 Thumbnails</button>
+      <div class="modal-body fb-body">
+        <div class="fb-nav-bar">
+          <div class="fb-nav-btns">
+            <button type="button" class="btn btn-ghost icon-btn" id="btn-files-up" title="Parent folder">⬆</button>
+            <button type="button" class="btn btn-ghost icon-btn" id="btn-files-root" title="Chat working folder">🏠</button>
+            <button type="button" class="btn btn-ghost icon-btn" id="btn-files-refresh" title="Reload">⟳</button>
           </div>
-          <span class="muted" id="files-count"></span>
+          <div class="fb-path-wrap">
+            <nav id="files-breadcrumbs" class="fb-breadcrumbs" aria-label="Folder path"></nav>
+            <input id="files-path" type="text" readonly class="hidden" spellcheck="false" />
+            <button type="button" class="btn btn-ghost icon-btn fb-copy-path-btn" id="btn-files-copy-path" title="Copy folder path">📋</button>
+          </div>
+          <div class="fb-primary-acts">
+            <button type="button" class="btn sm" id="btn-files-new-toggle" title="Create a new subfolder">＋ Folder</button>
+            <button type="button" class="btn btn-primary sm" id="btn-files-upload" title="Upload one or more files (or drag &amp; drop)">⬆ Upload</button>
+            <input id="files-upload" type="file" multiple class="hidden" />
+          </div>
         </div>
-        <div id="files-list" class="file-list"></div>
+
+        <div class="fb-mkdir-bar hidden" id="files-mkdir-bar">
+          <span class="fb-mkdir-ico" aria-hidden="true">📁</span>
+          <input id="files-new" type="text" placeholder="New folder name…" class="grow" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn btn-primary sm" id="btn-files-mkdir">Create</button>
+          <button type="button" class="btn btn-ghost sm" id="btn-files-mkdir-cancel">Cancel</button>
+        </div>
+
+        <div class="fb-filter-bar" id="files-filter-bar">
+          <div class="fb-search-wrap">
+            <span class="fb-search-ico" aria-hidden="true">🔍</span>
+            <input id="files-search" type="search" placeholder="Filter files and folders…" autocomplete="off" spellcheck="false" />
+            <button type="button" class="fb-search-clear hidden" id="btn-files-search-clear" title="Clear filter">✕</button>
+          </div>
+          <div class="fb-kind-pills" id="files-kind-pills" role="group" aria-label="Filter by type">
+            <button type="button" class="fb-kind-pill active" data-kind="all">All</button>
+            <button type="button" class="fb-kind-pill" data-kind="images">Images</button>
+            <button type="button" class="fb-kind-pill" data-kind="videos">Videos</button>
+            <button type="button" class="fb-kind-pill" data-kind="code">Code &amp; Docs</button>
+            <button type="button" class="fb-kind-pill" data-kind="folders">Folders</button>
+          </div>
+          <div class="fb-filter-right">
+            <select id="files-sort" class="fb-sort-select" aria-label="Sort files">
+              <option value="name">Name (A–Z)</option>
+              <option value="mtime">Newest first</option>
+              <option value="size">Largest first</option>
+              <option value="type">Type</option>
+            </select>
+            <div class="fb-view-toggle" role="group" aria-label="View mode">
+              <button type="button" class="fb-view-btn active" id="btn-files-view-grid" title="Tiles view">⊞ Tiles</button>
+              <button type="button" class="fb-view-btn" id="btn-files-view-list" title="List view">☰ List</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="fb-stage" id="files-stage">
+          <div id="files-list" class="file-list"></div>
+          <div id="files-dropzone" class="fb-dropzone hidden" aria-hidden="true">
+            <div class="fb-dropzone-card">
+              <span class="fb-dropzone-ico">⬆</span>
+              <strong>Drop files to upload</strong>
+              <span class="muted" id="files-dropzone-hint">Files will be saved into this folder</span>
+            </div>
+          </div>
+        </div>
         <pre id="files-error" class="test-result hidden"></pre>
       </div>
     </form>
@@ -805,6 +948,29 @@
     <div id="lightbox-nav" class="lightbox-nav hidden">
       <button type="button" class="lightbox-arrow" data-lb="prev" title="Previous (←)">‹</button>
       <button type="button" class="lightbox-arrow" data-lb="next" title="Next (→)">›</button>
+    </div>
+  </dialog>
+
+  <!-- ───────── Video player dialog ───────── -->
+  <dialog id="dlg-video-player" class="modal video-player-modal">
+    <div class="vp-dlg-shell">
+      <header class="modal-head vp-dlg-head">
+        <div class="vp-dlg-title-wrap">
+          <span class="vp-dlg-ico" aria-hidden="true">🎬</span>
+          <h3 id="vp-dlg-title" class="vp-dlg-title">Video</h3>
+          <span id="vp-dlg-counter" class="vp-dlg-counter hidden"></span>
+          <span id="vp-dlg-size" class="vp-dlg-size"></span>
+        </div>
+        <div class="vp-dlg-head-actions">
+          <a id="vp-dlg-dl" class="btn sm" href="#" download title="Download video">⬇ Save</a>
+          <button type="button" class="btn btn-ghost icon-btn" data-close title="Close (Esc)" aria-label="Close">✕</button>
+        </div>
+      </header>
+      <div class="vp-dlg-stage">
+        <button type="button" id="vp-dlg-prev" class="vp-dlg-nav prev hidden" title="Previous video (←)" aria-label="Previous video">‹</button>
+        <video id="vp-dlg-video" class="vp-dlg-video" controls playsinline preload="metadata"></video>
+        <button type="button" id="vp-dlg-next" class="vp-dlg-nav next hidden" title="Next video (→)" aria-label="Next video">›</button>
+      </div>
     </div>
   </dialog>
 

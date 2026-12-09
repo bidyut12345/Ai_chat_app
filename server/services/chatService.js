@@ -3,7 +3,7 @@
  * OpenAI-compatible chat completion with an MCP tool-calling loop, and
  * persists everything (including tool traffic) to SQLite.
  */
-import { db } from '../db.js';
+import { db, syncDefaultChatWorkdir } from '../db.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -12,6 +12,7 @@ import { allTools, callTool } from './mcpManager.js';
 import { isPreApproved, requestApproval, denialResult } from './approvals.js';
 import { getInteractiveTools, handleQuestionTool } from './questions.js';
 import { toolNeedsApproval, runWithConversation, resolvePath, fileRoot } from './builtin/policy.js';
+import { buildMemorySystemBlock } from './memory.js';
 import { runWithFileChanges } from './fileChanges.js';
 import { maybeCompress, trimMessagesInPlace, generateTitle, pruneToolCallPayload } from './context.js';
 import { MINIMAX_H3_PROMPT_RULES } from './builtin/videoServer.js';
@@ -164,6 +165,12 @@ function extractToolImage(name, args, resultText) {
         if (fs.existsSync(p)) imgPath = p;
       } catch {}
     }
+  }
+  if (name === 'memory__use_visual_memory' && typeof resultText === 'string') {
+    try {
+      const parsed = JSON.parse(resultText);
+      if (parsed?.path && fs.existsSync(parsed.path)) imgPath = parsed.path;
+    } catch {}
   }
   if (name && name.endsWith('__screenshot')) {
     if (args?.path && typeof args.path === 'string') {
@@ -550,9 +557,21 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     `- Pre-merge SeedVR2 upscaling ("upscale": false by default) is also available on \`minimax_video__merge_videos\`.\n` +
     `- Extracted/handoff frames (get_first_frame, get_last_frame, batch chaining) are ALWAYS saved as lossless .png files (never .jpg). When exporting intermediate clips via FFmpeg before stitching, use near-lossless intermediate settings ("intermediate_codec": "crf10" for -crf 10, or "ffv1" for -c:v ffv1 MKV) and only compress to standard MP4 (-crf 18) after stitching the final sequence.\n` +
     `- ALWAYS follow the ${MINIMAX_H3_PROMPT_RULES}`;
-  const effectiveExtraSystem = hasMinimaxVideo
-    ? [extraSystem, videoSystemGuide].filter(Boolean).join('\n\n')
-    : extraSystem;
+  const hasMemoryTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('memory__'));
+  let memoryDisabledForChat = false;
+  try {
+    const dis = conversation.mcp_disabled ? JSON.parse(conversation.mcp_disabled) : [];
+    if (Array.isArray(dis) && dis.includes('memory')) memoryDisabledForChat = true;
+  } catch { /* ignore */ }
+  const memorySystemBlock = memoryDisabledForChat
+    ? ''
+    : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools });
+
+  const effectiveExtraSystem = [
+    extraSystem,
+    memorySystemBlock,
+    hasMinimaxVideo ? videoSystemGuide : ''
+  ].filter(Boolean).join('\n\n') || undefined;
 
   const messages = buildMessages(conversation.id, {
     systemPrompt: conversation.prompt_content,
@@ -753,17 +772,20 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
 
     if (!runnable.length) {
       for (const tc of assistant.tool_calls) addSeg({ t: 'tc', id: tc.id });
-      insertAssistant(conversation.id, assistant.content || '', JSON.stringify(assistant.tool_calls), roundReasoning, JSON.stringify(roundSegs), roundFiles.length ? JSON.stringify(roundFiles) : null);
+      const unavailRow = insertAssistant(conversation.id, assistant.content || '', JSON.stringify(assistant.tool_calls), roundReasoning, JSON.stringify(roundSegs), roundFiles.length ? JSON.stringify(roundFiles) : null);
       // Reasoning for this round is already persisted on the tool-call row above;
       // clear it so a later error/stop/break never duplicates it onto the final row.
       lastRoundReasoning = '';
       messages.push({ role: 'assistant', content: assistant.content || '', tool_calls: assistant.tool_calls });
+      let lastUnavailMsgId = unavailRow.lastInsertRowid;
       for (const tc of assistant.tool_calls) {
         const resultText = unavailableToolResult(tc.function.name);
-        msgInserter(db).run(conversation.id, 'tool', resultText, null, null, tc.id);
+        const tr = msgInserter(db).run(conversation.id, 'tool', resultText, null, null, tc.id);
+        lastUnavailMsgId = tr.lastInsertRowid;
         messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
         emit('tool_unavailable', { id: tc.id, name: tc.function.name });
       }
+      runObj?.markRoundPersisted?.(lastUnavailMsgId);
       unavailableRounds += 1;
       if (unavailableRounds >= MAX_UNAVAILABLE_ROUNDS || round === maxRounds - 1) {
         finalContent = assistant.content || '';
@@ -776,12 +798,17 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
 
     // Persist the assistant tool-call message, then execute each call.
     const toolCallRow = insertAssistant(conversation.id, assistant.content || '', JSON.stringify(assistant.tool_calls), roundReasoning, JSON.stringify(roundSegs), null);
+    // Checkpoint right after persisting toolCallRow so a browser reloading or
+    // switching back while tools are still executing skips the already-saved
+    // reasoning/delta events and replays only the live tool_call / progress events.
+    runObj?.markRoundPersisted?.(toolCallRow.lastInsertRowid);
     // Reasoning for this round is already persisted on toolCallRow; clear it so
     // a subsequent error, abort, or max-rounds break never writes it a second time.
     lastRoundReasoning = '';
     messages.push({ role: 'assistant', content: assistant.content || '', tool_calls: assistant.tool_calls });
 
     let firedSubagent = false;
+    let lastRoundMsgId = toolCallRow.lastInsertRowid;
     for (const tc of assistant.tool_calls) {
       const name = tc.function.name;
       let args = {};
@@ -906,6 +933,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
         } catch {}
       }
       const toolRow = msgInserter(db).run(conversation.id, 'tool', resultText, toolImg?.dataUrl || null, null, tc.id);
+      lastRoundMsgId = toolRow.lastInsertRowid;
       setToolExtras(toolRow.lastInsertRowid, toolMs, cancelled);
       messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
       if (toolImg?.dataUrl) {
@@ -943,6 +971,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
       segments: JSON.stringify(roundSegs),
       files: roundFiles.length ? JSON.stringify(roundFiles) : null
     });
+    runObj?.markRoundPersisted?.(lastRoundMsgId);
 
     // Prune bulky write/edit payloads from completed tool calls in `messages`
     // so subsequent rounds do not resend whole files, keeping prefix stable for KV caching.
@@ -1012,6 +1041,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
       error: keepError ? finalError : null
     });
     saved = db.prepare('SELECT * FROM messages WHERE id = ?').get(info.lastInsertRowid);
+    runObj?.markRoundPersisted?.(info.lastInsertRowid);
   }
   emit('stats', {
     duration_ms: durationMs,
@@ -1036,7 +1066,9 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
         const phTrunc = ph.length > 48 ? `${ph.slice(0, 48).trimEnd()}…` : ph;
         if (!cur || cur.title === 'New chat' || cur.title === phTrunc) {
           db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(t, conversation.id);
-          emit('title', { conversation_id: conversation.id, title: t });
+          const updatedWorkdir = syncDefaultChatWorkdir(conversation.id, t);
+          if (updatedWorkdir) conversation.workdir = updatedWorkdir;
+          emit('title', { conversation_id: conversation.id, title: t, workdir: updatedWorkdir || conversation.workdir });
         }
       }
     } catch { /* best-effort: keep the placeholder title */ }

@@ -238,14 +238,53 @@ function sampleWindowsPdhGpu() {
   });
 }
 
-async function sampleGpu() {
-  const nv = await sampleNvidiaSmi();
-  if (nv) return nv;
-  if (IS_WINDOWS) {
-    const win = await sampleWindowsPdhGpu();
-    if (win) return win;
+function sampleLinuxCpuTemp() {
+  if (IS_WINDOWS) return null;
+  try {
+    const base = '/sys/class/thermal';
+    if (!fs.existsSync(base)) return null;
+    const zones = fs.readdirSync(base).filter((d) => d.startsWith('thermal_zone'));
+    const preferred = [];
+    const fallback = [];
+    for (const z of zones) {
+      try {
+        const raw = Number(fs.readFileSync(path.join(base, z, 'temp'), 'utf8').trim());
+        if (!Number.isFinite(raw)) continue;
+        const c = raw > 1000 ? raw / 1000 : raw;
+        if (c <= 0 || c >= 135) continue;
+        const type = fs.existsSync(path.join(base, z, 'type'))
+          ? fs.readFileSync(path.join(base, z, 'type'), 'utf8').trim().toLowerCase()
+          : '';
+        if (/pkg|cpu|core|tctl|k10|soc|acpitz/.test(type)) preferred.push(c);
+        else fallback.push(c);
+      } catch {}
+    }
+    const list = preferred.length ? preferred : fallback;
+    return list.length ? Math.round(Math.max(...list)) : null;
+  } catch {
+    return null;
   }
-  return { available: false };
+}
+
+async function sampleGpuAndTemps() {
+  const [nv, win] = await Promise.all([
+    sampleNvidiaSmi(),
+    IS_WINDOWS ? sampleWindowsPdhGpu() : Promise.resolve(null)
+  ]);
+  let cpuTemp = null;
+  if (win && Number.isFinite(Number(win.cpu_temperature_c))) {
+    cpuTemp = Math.round(Number(win.cpu_temperature_c));
+  } else if (!IS_WINDOWS) {
+    cpuTemp = sampleLinuxCpuTemp();
+  }
+  if (nv) {
+    return { gpu: nv, cpuTemp };
+  }
+  if (win) {
+    const { cpu_temperature_c: _drop, ...gpuOnly } = win;
+    return { gpu: gpuOnly, cpuTemp };
+  }
+  return { gpu: { available: false }, cpuTemp };
 }
 
 /** Return cached or freshly sampled CPU / RAM / GPU / VRAM telemetry. */
@@ -257,7 +296,8 @@ export async function getSystemMetrics({ force = false } = {}) {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      const [cpuRam, gpu] = await Promise.all([sampleCpuAndRam(), sampleGpu()]);
+      const [cpuRam, { gpu, cpuTemp }] = await Promise.all([sampleCpuAndRam(), sampleGpuAndTemps()]);
+      if (cpuTemp != null) cpuRam.cpu.temperature_c = cpuTemp;
       const snap = {
         ts: Date.now(),
         ...cpuRam,

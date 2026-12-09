@@ -238,6 +238,15 @@ export function cancelQuestion(id, reason, userId) {
   return true;
 }
 
+export function isQuestionPending(id) {
+  if (!id) return false;
+  if (pendingQuestions.has(id)) return true;
+  for (const p of pendingQuestions.values()) {
+    if (p.toolCallId === id || p.id === id) return true;
+  }
+  return false;
+}
+
 export function listPendingQuestions(userId, conversationId) {
   const convId = conversationId != null ? Number(conversationId) : null;
   return [...pendingQuestions.values()]

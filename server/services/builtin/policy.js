@@ -486,6 +486,21 @@ export function describeCall(qualifiedName, args) {
         ].filter(Boolean).join(' · ')
       };
     }
+    case 'memory__clear_memories': {
+      const st = str(a.store || 'all');
+      const scope = st === 'manual' ? 'all Manual memories' : st === 'auto' ? 'all Auto memories' : 'ALL Manual & Auto memories';
+      return { kind: 'tool', title: `Clear ${scope}`, detail: `Erase ${scope} stored for your account.` };
+    }
+    case 'memory__save_memory':
+      return { kind: 'tool', title: `Save ${str(a.store || 'manual')} memory`, detail: str(a.content).slice(0, 300) };
+    case 'memory__remember_visual':
+      return { kind: 'tool', title: `Remember ${str(a.kind || 'image')} (${str(a.store || 'manual')})`, detail: str(a.name || a.description).slice(0, 300) };
+    case 'memory__find_visual_memories':
+      return { kind: 'tool', title: 'Find visual memories', detail: str(a.query || a.kind || 'all') };
+    case 'memory__use_visual_memory':
+      return { kind: 'tool', title: 'Load visual memory into workspace', detail: a.id != null ? `#${a.id}` : str(a.query) };
+    case 'memory__forget_memory':
+      return { kind: 'tool', title: `Forget memory (${str(a.store || 'all')})`, detail: a.id != null ? `#${a.id}` : str(a.query) };
     default:
       return { kind: 'tool', title: `Run ${qualifiedName}`, detail: JSON.stringify(a, null, 2).slice(0, 2000) };
   }

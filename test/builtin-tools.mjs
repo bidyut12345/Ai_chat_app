@@ -308,16 +308,38 @@ async function main() {
   // Point the auto-created per-chat folder parent at the temp dir for this test.
   await api('/settings', { method: 'PUT', body: { aitemp_root: path.join(tmp, 'aitemp') } });
   const fresh = (await api('/conversations', { method: 'POST', body: { title: 'defaults' } })).data;
-  const expectedDir = path.join(tmp, 'aitemp', String(fresh?.id));
+  const expectedDir = path.join(tmp, 'aitemp', `${fresh?.id} - defaults`);
   check(
-    'a new chat starts in its own auto-created aitemp folder, ask + restricted, both sets on',
+    'a new chat starts in its own auto-created aitemp folder (<id> - <title>), ask + restricted, both sets on',
     fresh?.workdir === expectedDir &&
+      fs.existsSync(expectedDir) &&
       fresh?.approval_mode === 'ask' &&
       fresh?.file_access === 'restricted' &&
       fresh?.shell_access === 'restricted' &&
       fresh?.files_enabled === 1 &&
       fresh?.shell_enabled === 1,
     JSON.stringify(fresh)
+  );
+  // Renaming the chat renames its default folder under aitemp_root and preserves files inside it.
+  fs.writeFileSync(path.join(expectedDir, 'keep.txt'), 'kept');
+  const renamed = (await api(`/conversations/${fresh.id}`, { method: 'PATCH', body: { title: 'My: Cool/Chat?' } })).data;
+  const expectedRenamedDir = path.join(tmp, 'aitemp', `${fresh.id} - My Cool Chat`);
+  check(
+    'renaming a chat in the default parent folder renames its folder to "<id> - <sanitized title>"',
+    renamed?.workdir === expectedRenamedDir &&
+      fs.existsSync(path.join(expectedRenamedDir, 'keep.txt')) &&
+      !fs.existsSync(expectedDir),
+    JSON.stringify(renamed)
+  );
+  // A chat whose workdir is outside the default parent folder is NOT renamed on title change.
+  const customDir = path.join(tmp, 'custom-project');
+  fs.mkdirSync(customDir, { recursive: true });
+  const customChat = (await api('/conversations', { method: 'POST', body: { title: 'Custom One', workdir: customDir } })).data;
+  const customRenamed = (await api(`/conversations/${customChat.id}`, { method: 'PATCH', body: { title: 'Custom Two' } })).data;
+  check(
+    'renaming a chat with a custom workdir outside aitemp_root keeps its custom folder untouched',
+    customRenamed?.workdir === customDir && fs.existsSync(customDir),
+    JSON.stringify(customRenamed)
   );
   const badMode = await api(`/conversations/${fresh.id}`, { method: 'PATCH', body: { approval_mode: 'yolo' } });
   check('rejects an unknown approval mode', badMode.status === 400, JSON.stringify(badMode.data));

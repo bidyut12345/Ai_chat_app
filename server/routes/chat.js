@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { db } from '../db.js';
+import { db, syncDefaultChatWorkdir } from '../db.js';
 import { sseInit } from '../sse.js';
 import { runtimeConfig } from '../services/openai.js';
 import { loadConversation } from '../services/chatService.js';
@@ -83,6 +83,7 @@ router.post('/', async (req, res) => {
   // the browser can show a diff under the user message that asked for them.
   let turnMessageId = null;
 
+  let userMessage = null;
   if (regenerate) {
     // Remove the trailing assistant message so the model answers again — but
     // only when it belongs to the last user turn. Regenerating an *older* user
@@ -109,9 +110,38 @@ router.post('/', async (req, res) => {
       image_url || null
     );
     turnMessageId = Number(info.lastInsertRowid);
+    userMessage = db
+      .prepare(
+        `SELECT id, conversation_id, role, content,
+                CASE WHEN image_url LIKE 'data:%' THEN '__inline__' ELSE image_url END AS image_url,
+                tool_calls, tool_call_id, reasoning, segments, files,
+                duration_ms, prompt_tokens, completion_tokens, pp_tok_s, tg_tok_s,
+                token_detail, tool_duration_ms, tool_cancelled, error, created_at
+           FROM messages WHERE id = ?`
+      )
+      .get(turnMessageId);
+    if (userMessage && userMessage.image_url === '__inline__') {
+      userMessage.image_url = `/api/conversations/${conversation.id}/messages/${userMessage.id}/image`;
+    }
     // Immediate placeholder so the sidebar isn't a row of "New chat" while the
     // AI title is generated after the reply.
-    if (wasUntitled) autoTitle(conversation, text);
+    if (wasUntitled) {
+      autoTitle(conversation, text);
+      // Reload userMessage in case renaming the default folder updated attached file paths.
+      userMessage = db
+        .prepare(
+          `SELECT id, conversation_id, role, content,
+                  CASE WHEN image_url LIKE 'data:%' THEN '__inline__' ELSE image_url END AS image_url,
+                  tool_calls, tool_call_id, reasoning, segments, files,
+                  duration_ms, prompt_tokens, completion_tokens, pp_tok_s, tg_tok_s,
+                  token_detail, tool_duration_ms, tool_cancelled, error, created_at
+             FROM messages WHERE id = ?`
+        )
+        .get(turnMessageId);
+      if (userMessage && userMessage.image_url === '__inline__') {
+        userMessage.image_url = `/api/conversations/${conversation.id}/messages/${userMessage.id}/image`;
+      }
+    }
   }
 
   // Regenerate / continue have no new user row: attribute their file changes to
@@ -145,7 +175,15 @@ router.post('/', async (req, res) => {
     turnMessageId
   });
 
-  res.json({ ok: true, running: true, conversation_id: conversation.id, started_at: run.startedAt });
+  res.json({
+    ok: true,
+    running: true,
+    conversation_id: conversation.id,
+    started_at: run.startedAt,
+    title: conversation.title,
+    workdir: conversation.workdir,
+    ...(userMessage ? { user_message: userMessage } : {})
+  });
 });
 
 /**
@@ -161,8 +199,10 @@ router.get('/stream', (req, res) => {
   const owns = db.prepare('SELECT 1 FROM conversations WHERE id = ? AND user_id = ?').get(id, req.user.id);
   if (!owns) return res.status(404).end();
   const lastEventId = Number(req.query.last_event_id) || 0;
+  const sinceMsgId = Number(req.query.since_msg_id) || 0;
+  const resynced = req.query.resynced === '1';
   sseInit(res);
-  if (!subscribe(id, lastEventId, res)) {
+  if (!subscribe(id, lastEventId, res, { sinceMsgId, resynced })) {
     // Nothing running for this conversation.
     res.write('event: idle\ndata: {}\n\n');
     res.end();
@@ -372,6 +412,9 @@ function autoTitle(conversation, text) {
   if (!base) return;
   const title = base.length > 48 ? `${base.slice(0, 48).trimEnd()}…` : base;
   db.prepare("UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?").run(title, conversation.id);
+  conversation.title = title;
+  const updatedDir = syncDefaultChatWorkdir(conversation.id, title);
+  if (updatedDir) conversation.workdir = updatedDir;
 }
 
 export default router;

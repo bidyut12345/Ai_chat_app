@@ -120,14 +120,85 @@ def detect_primary_gpu():
         return None
 
 
+class D3DKMT_OPENADAPTERFROMLUID(ctypes.Structure):
+    _fields_ = [("AdapterLuid", LUID), ("hAdapter", wt.UINT)]
+
+
+class D3DKMT_ADAPTER_PERFDATA(ctypes.Structure):
+    _fields_ = [
+        ("PhysicalAdapterIndex", wt.UINT),
+        ("MemoryFrequency", ctypes.c_uint64),
+        ("MaxMemoryFrequency", ctypes.c_uint64),
+        ("MaxMemoryFrequencyOC", ctypes.c_uint64),
+        ("MemoryBandwidth", ctypes.c_uint64),
+        ("PCIEBandwidth", ctypes.c_uint64),
+        ("FanRPM", wt.UINT),
+        ("Power", wt.UINT),
+        ("Temperature", wt.UINT),  # tenths of a degree Celsius (same source as Windows Task Manager)
+        ("PowerStateOverride", ctypes.c_ubyte),
+    ]
+
+
+class D3DKMT_QUERYADAPTERINFO(ctypes.Structure):
+    _fields_ = [
+        ("hAdapter", wt.UINT),
+        ("Type", wt.UINT),
+        ("pPrivateDriverData", ctypes.c_void_p),
+        ("PrivateDriverDataSize", wt.UINT),
+    ]
+
+
+class D3DKMT_CLOSEADAPTER(ctypes.Structure):
+    _fields_ = [("hAdapter", wt.UINT)]
+
+
+KMTQAITYPE_ADAPTERPERFDATA = 62
+
+
+def _parse_luid(luid_str: str):
+    try:
+        parts = luid_str.lower().split("_")
+        if len(parts) != 3 or parts[0] != "luid":
+            return None
+        hi = int(parts[1], 16)
+        lo = int(parts[2], 16)
+        if hi >= 0x80000000:
+            hi -= 0x100000000
+        return LUID(lo, hi)
+    except Exception:
+        return None
+
+
+def _pick_cpu_temp_c(tz_items):
+    """Select the best CPU/package temperature (in C) from PDH Thermal Zone Kelvin readings."""
+    readings = []
+    for inst, kelvin in tz_items:
+        c = float(kelvin) - 273.15
+        if 0.0 < c < 135.0:
+            readings.append((inst, c))
+    if not readings:
+        return None
+    # Filter out static/dummy ~20C chassis zones (293K) when real active sensors exist
+    active = [(n, c) for n, c in readings if c > 22.0]
+    pool = active if active else readings
+    # Prefer zones whose ACPI name indicates CPU/package thermal zone
+    preferred = [c for n, c in pool if any(k in n for k in ("thrm", "cpu", "pkg", "tctl", "core", "soc", "tz00"))]
+    if preferred:
+        return round(max(preferred), 1)
+    return round(max(c for _, c in pool), 1)
+
+
 class PdhGpuReader:
     def __init__(self, primary_gpu):
         self.gpu = primary_gpu
         self.pdh = ctypes.windll.pdh
+        self.gdi = ctypes.windll.gdi32
         self.query = ctypes.c_void_p()
         self.c_eng = ctypes.c_void_p()
         self.c_ded = ctypes.c_void_p()
         self.c_shr = ctypes.c_void_p()
+        self.c_tz = ctypes.c_void_p()
+        self.d3d_adapter = 0
         self.ok = False
 
         if self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)) != 0:
@@ -148,9 +219,39 @@ class PdhGpuReader:
         r1 = self.pdh.PdhAddEnglishCounterW(self.query, r"\GPU Engine(*)\Utilization Percentage", 0, ctypes.byref(self.c_eng))
         r2 = self.pdh.PdhAddEnglishCounterW(self.query, r"\GPU Adapter Memory(*)\Dedicated Usage", 0, ctypes.byref(self.c_ded))
         r3 = self.pdh.PdhAddEnglishCounterW(self.query, r"\GPU Adapter Memory(*)\Shared Usage", 0, ctypes.byref(self.c_shr))
-        if r1 == 0 or r2 == 0 or r3 == 0:
+        r4 = self.pdh.PdhAddEnglishCounterW(self.query, r"\Thermal Zone Information(*)\Temperature", 0, ctypes.byref(self.c_tz))
+        if r1 == 0 or r2 == 0 or r3 == 0 or r4 == 0:
             self.ok = True
             self.pdh.PdhCollectQueryData(self.query)
+
+        # Open D3DKMT adapter handle once for live GPU temperature (same source as Task Manager)
+        luid_struct = _parse_luid((primary_gpu or {}).get("luid", ""))
+        if luid_struct is not None:
+            try:
+                op = D3DKMT_OPENADAPTERFROMLUID(luid_struct, 0)
+                if self.gdi.D3DKMTOpenAdapterFromLuid(ctypes.byref(op)) == 0 and op.hAdapter:
+                    self.d3d_adapter = op.hAdapter
+            except Exception:
+                self.d3d_adapter = 0
+
+    def _read_gpu_temp_c(self):
+        if not self.d3d_adapter:
+            return None
+        try:
+            pd = D3DKMT_ADAPTER_PERFDATA()
+            qai = D3DKMT_QUERYADAPTERINFO(
+                self.d3d_adapter,
+                KMTQAITYPE_ADAPTERPERFDATA,
+                ctypes.addressof(pd),
+                ctypes.sizeof(pd),
+            )
+            if self.gdi.D3DKMTQueryAdapterInfo(ctypes.byref(qai)) == 0 and pd.Temperature > 0:
+                c = pd.Temperature / 10.0
+                if 0.0 < c < 150.0:
+                    return round(c, 1)
+        except Exception:
+            pass
+        return None
 
     def _read_array(self, counter):
         if not counter or not counter.value:
@@ -226,7 +327,9 @@ class PdhGpuReader:
             vram_total = shr_total
 
         vram_pct = min(100.0, (vram_used / vram_total) * 100.0) if vram_total > 0 else 0.0
-        return {
+        gpu_temp_c = self._read_gpu_temp_c()
+        cpu_temp_c = _pick_cpu_temp_c(self._read_array(self.c_tz))
+        out = {
             "available": bool(self.gpu or eng_items or ded_items),
             "name": (self.gpu or {}).get("name") or "GPU",
             "utilization_percent": round(util_pct, 1),
@@ -237,8 +340,20 @@ class PdhGpuReader:
             "shared_total_bytes": int(shr_total),
             "source": "windows-pdh-dxgi",
         }
+        if gpu_temp_c is not None:
+            out["temperature_c"] = round(gpu_temp_c)
+        if cpu_temp_c is not None:
+            out["cpu_temperature_c"] = round(cpu_temp_c)
+        return out
 
     def close(self):
+        if self.d3d_adapter:
+            try:
+                cl = D3DKMT_CLOSEADAPTER(self.d3d_adapter)
+                self.gdi.D3DKMTCloseAdapter(ctypes.byref(cl))
+            except Exception:
+                pass
+            self.d3d_adapter = 0
         if self.query and self.query.value:
             try:
                 self.pdh.PdhCloseQuery(self.query)

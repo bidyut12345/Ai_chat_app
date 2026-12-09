@@ -2,6 +2,7 @@
  * Server-Sent Events helpers.
  */
 export function sseInit(res) {
+  res.socket?.setNoDelay?.(true);
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',

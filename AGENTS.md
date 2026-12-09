@@ -2157,6 +2157,236 @@ Status: **done**.
   - All 4 suites passed: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and isolated `test/e2e.mjs` (**All checks passed**).
 - **Requires a server restart** when ready (server-side `chatService.js` changed; running port-3000 & LLM servers left untouched).
 
+### 2026-12-09 — Persistent LLM memory with separate manual and auto stores
+> "allow the llm to remember this i say in chat to remember. also allow me to clear its memory. It can also automatically remember. seperate store for auto and manual memeory."
+
+Status: **done**.
+- **Separate SQLite memory stores (`server/db.js`, `server/services/memory.js`)**:
+  - Added two completely separate per-user SQLite tables: `manual_memories` (explicitly requested by the user in chat or added manually in UI) and `auto_memories` (automatically learned across chats), each with `(user_id, id)` and `(user_id, key)` indexes and `ON DELETE CASCADE`.
+  - `server/services/memory.js` provides full per-user CRUD, automatic deduplication by normalized `key` or case-insensitive content within each store, `promoteAutoToManual()`, per-user `auto_memory_enabled` toggle (`settings` key `memory_auto_enabled:<userId>`, on by default), selective clearing (`manual`, `auto`, or `all`), and KV-cache-friendly `buildMemorySystemBlock()` (`id ASC` ordering, separate **Manual Memory** and **Auto Memory** sections).
+- **Built-in `memory` MCP server & chat integration (`server/services/builtin/memoryServer.js`, `server/services/builtin/index.js`, `server/services/builtin/policy.js`, `server/services/chatService.js`)**:
+  - Registered built-in `memory` MCP server exposing 4 tools: `memory__save_memory` (`store: "manual" | "auto"`), `memory__list_memories`, `memory__forget_memory`, and `memory__clear_memories` (destructive — prompts for confirmation in `ask` mode, with `describeCall` summaries).
+  - Emits live `memory_updated` SSE events on changes so the UI badge and modal update immediately.
+  - `chatService.js` injects the user's Manual + Auto memories and memory tool instructions into the system prompt across chats, and respects per-chat MCP disabling (`mcp_disabled: ['memory']`) to skip both tools and prompt injection for isolated chats.
+- **REST API (`server/routes/memories.js`, `server/index.js`)**:
+  - Mounted `/api/memories` behind `requireAuth`, strictly scoped to `req.user.id`: `GET /`, `POST /`, `PATCH /:store/:id`, `DELETE /:store/:id`, `DELETE /?store=manual|auto|all`, `POST /auto/:id/promote`, and `PUT /settings` (`{ auto_enabled }`).
+- **Memory Manager UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added **🧠 Memory** header button (`#btn-header-memory`) with live total badge (`#memory-badge`) opening `#dlg-memory`.
+  - Features separate **📌 Manual** and **✨ Auto** tabs with individual counts, an **Auto-remember** switch, search filter, quick-add manual memory form, inline edit/delete per card, **📌 Pin** (promote auto → manual), and separate **🗑 Clear Manual**, **🗑 Clear Auto**, and **🗑 Clear All** controls.
+- **Verified**:
+  - `node --check` clean on all 9 modified/added JS files.
+  - New `test/memory.mjs`: **23 passed, 0 failed** (built-in `memory` server with 4 tools, chat E2E saving manual & auto memories into separate stores, injection into subsequent chats, per-chat disable isolation, key dedupe, auto-remember toggle, promote auto → manual, selective clear auto vs clear all, multi-user `alice`/`bob` auth isolation, and Headless Chrome UI checks + dark/light screenshots of both Manual and Auto tabs).
+  - Regression suites: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), isolated `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart** when ready (server-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Fix message streaming issues and open file-chips videos in dialog window
+> "some the messages do not stream properly
+> allow file-chips click to open the video in dialog window."
+
+Status: **done**.
+- **Message streaming fixes (`server/sse.js`, `server/services/openai.js`, `server/services/runManager.js`, `server/services/chatService.js`, `server/routes/chat.js`, `public/app.js`)**:
+  - **Upstream stream parsing (`openai.js`)**: Switched `consumeChatStream()` to line-by-line `/\r?\n/` SSE parsing (so single-`\n`-delimited `data:` streams emit every token immediately instead of stalling until `\n\n`), added EOF `decoder.decode()` + remaining-buffer flush so final chunks/`[DONE]` without trailing newlines are never dropped, added `delta.thinking` support alongside `reasoning_content`/`reasoning`, and added a non-SSE plain JSON fallback when an upstream ignores `stream: true`.
+  - **Server SSE transport & resync resilience (`sse.js`, `runManager.js`, `chatService.js`, `routes/chat.js`)**: Disabled TCP Nagle (`res.socket?.setNoDelay?.(true)`) in `sseInit()` for immediate token flushing, added 15s SSE `: ping` keepalives while subscribers are attached, raised `MAX_EVENTS` to `100000`, tracked `completedRoundSeq`/`completedRoundMsgId` via `markRoundPersisted()` so fresh attaches after a DB load skip already-persisted tool rounds (`since_msg_id`), fixed the infinite `resync` loop (`resync` closes cleanly and passes `next_from`; client reconnects with `resynced=1`), and returned `user_message` from `POST /api/chat` so the UI attaches to `/api/chat/stream` immediately without blocking on a redundant `/conversations/:id` fetch.
+  - **Client SSE lifecycle & rendering (`public/app.js`)**: Registered all missing `EventSource` listeners handled by `handleRunEvent` (`task_plan`, `subagent_start`, `subagent_thought`, `subagent_tool_call`, `subagent_tool_result`, `subagent_done`, `steer_applied`, `steer_queued`, `task_started`, `task_finished`, `task_killed`); deduplicated replayed event IDs (`id <= r.lastEventId`) with safe `JSON.parse`; preserved active `run.node` inside `renderMessages()` so mid-stream re-renders never detach the live streaming bubble; batched `delta` markdown repaints via `requestAnimationFrame` (`queueTextRender()`, flushed synchronously on `sealText()`/`finishRun()`); marked `setRunningBadge(convId, true)` immediately on send/continue; and fixed `reloadAndReattach()` to never abort on stale `runningIds`.
+- **Click `.file-chips` video to open in dialog window (`public/index.html`, `public/styles.css`, `public/app.js`, `server/routes/files.js`)**:
+  - Added `<dialog id="dlg-video-player" class="modal video-player-modal">` with filename header, multi-video `1 / N` counter, file size, `⬇ Save` link, `✕` close button, dark theater stage fitting both 16:9 and 9:16 vertical videos cleanly, and `‹`/`›` prev/next navigation (plus `ArrowLeft`/`ArrowRight` keyboard support).
+  - Updated `videoChip()` (and `applyUpscaled()` + `VIDEO_EXT_RE` / `VIDEO_MIME` for `.mp4`/`.m4v`/`.webm`/`.mov`/`.mkv`) with `⛶ Open` button and delegated `.file-chips .file-chip-video` click handling: clicking the chip card, filename, size, `⛶ Open` button, or inline `<video>` picture area (above the native control bar) pauses the inline player, syncs `currentTime`, and opens `#dlg-video-player` while leaving `⬇ save` and `⬆ 3b`/`⬆ 7b` upscale buttons untouched. Closing the dialog pauses and unloads the video cleanly; `Esc` closes the dialog without aborting active streaming.
+- **Verified**:
+  - `node --check` clean on `server/sse.js`, `server/services/openai.js`, `server/services/runManager.js`, `server/services/chatService.js`, `server/routes/chat.js`, `server/routes/files.js`, `public/app.js`.
+  - Automated test suites: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and isolated `test/e2e.mjs` on scratch port `3133` (**All checks passed**).
+  - Dedicated streaming + Headless Chrome UI test (`verify_streaming_and_video.mjs`): **16 passed, 0 failed** (single-newline SSE + EOF flush + non-SSE JSON fallback, live streaming surviving mid-stream `renderMessages()`, clicking `.file-chip-name` / inline `<video>` opening `#dlg-video-player` with playable 16:9 & 9:16 MP4s, `1 / 2` -> `2 / 2` navigation, close stopping playback, `⬇ save` not hijacked), with inspected dark 1400×900, light 1400×900, and mobile 390×844 screenshots (`overflowX: false`).
+- **Requires a server restart + page reload** when ready (server-side & client-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Prevent already-answered question dialog from reappearing on chat switch
+> "If a question is asked and i answered already. But if i got to another chat and come back the question pops up again"
+
+Status: **done**.
+- **Root cause**:
+  - `runManager.js` buffered `question_prompt` and `question_resolved` events in `run.events` and replayed them from event 0 whenever the user switched away and returned to a running (or recently finished) chat.
+  - On the client (`public/app.js`), `handleRunEvent` opened `#dlg-question` on the replayed `question_prompt`, and then crashed with `ReferenceError: removeQuestionPrompt is not defined` on `question_resolved` — leaving the already-answered question modal stuck open on screen.
+- **Fix (`server/services/questions.js`, `server/services/runManager.js`, `public/app.js`)**:
+  - Exported `isQuestionPending(id)` in `questions.js` and updated `runManager.js`'s `subscribe()` replay loop to skip any `question_prompt` whose question is no longer pending.
+  - Replaced the broken `removeQuestionPrompt(...)` call in `handleRunEvent()` with a shared `handleQuestionResolved(d)` helper (used by both `/api/chat/stream` and `/api/questions/stream`), skipped replayed `question_prompt` events in `handleRunEvent()` (`!isReplay(r)` since `openConversation()` already queries `/api/questions/pending`), made `openQuestionDialog()` idempotent for the same question ID, called `clearQuestionPrompts()` on chat switch in `openConversation()`, and guarded `loadPendingQuestions()` against stale responses after switching chats.
+- **Verified**:
+  - `node --check` clean on `server/services/questions.js`, `server/services/runManager.js`, `public/app.js`.
+  - `test/ask-question.mjs`: **16 passed, 0 failed**.
+  - Headless Chrome chat-switch repro (`verify_question_switch.mjs`): **7 passed, 0 failed** (switching away closes an unanswered prompt, returning reopens an unanswered prompt, raw SSE replay omits resolved `question_prompt`, and switching away & back after answering — both while still streaming and after completion — never reopens `#dlg-question`).
+  - Core suites: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), isolated `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart + page reload** when ready (server-side & client-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Animate browser tab title when anything is in progress
+> "why anything is in progree, also show progress animation in browser tab title."
+
+Status: **done**.
+- **Animated browser tab title (`public/app.js`)**:
+  - Added a centralized Braille spinner animator (`TAB_SPINNER_FRAMES`, 220 ms interval while active, automatically cleared with zero background CPU when idle) driven by `updateAppBusy()` and `beginTabOp(label)` / `endTabOp(token)`.
+  - Reflects **any** in-progress activity with live context:
+    - Active video/image/upscale media jobs (`videoJobs`): shows live percentage (`⠋ 42% · RiSriGPT`) or mode (`Video` / `Image` / `Upscaling`).
+    - Explicit long-running ops: `Starting LLM` / `Switching LLM`, `Restarting AI`, `Compacting`, `Upscaling`, `Uploading`, `Attaching`.
+    - Active chat streaming / background chat generations (`state.streaming`, `runningIds`): shows live phase (`Thinking`, `Tool`, `N chats`, or `Generating`).
+    - Active background tasks (`runningTasksCount`): shows `N tasks`.
+  - When idle, stops the timer and restores the clean title (`<Chat title> · RiSriGPT`, or `RiSriGPT`).
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify_tab_title.mjs`): confirmed real multi-frame spinner animation across live streaming phases (`⠋ Generating` → `⠙ Thinking` → `⠼ Generating`), clean timer stop & idle restore (`Tab Progress Test · RiSriGPT`, `timerActive: false`), media job percentage animation (`⠋ 42%` → `⠙ 42%`), and busy-op lifecycle (`⠋ Compacting` → idle).
+- **Static-only change** — just reload the browser page (no server restart needed for this change alone).
+
+### 2026-12-09 — Ensure persistent memory works across all conversations
+> "the memory should be across convervation."
+
+Status: **done**.
+- Confirmed both `manual_memories` and `auto_memories` are scoped account-wide by `user_id` (never filtered by `conversation_id`), so memories saved in any chat are automatically injected into every other existing and new conversation.
+- Extended cross-conversation memory to sub-agents as well (`server/services/subagentService.js` now injects `buildMemorySystemBlock(conversation.user_id, { hasMemoryTools: false })` unless `memory` is disabled for that chat).
+- Clarified the prompt header (`[Persistent Memory — Shared Across All Conversations]` in `server/services/memory.js`) and added an **Across all chats** badge in `#dlg-memory` (`public/index.html`, `public/styles.css`).
+- **Verified**: `node --check` clean on `memory.js` and `subagentService.js`; `test/memory.mjs`: **23 passed, 0 failed** (including saving memories in Chat 1 and confirming injection into brand-new Chat 2 & Chat 3).
+- **Requires a server restart + page reload** when ready (server-side & client-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Visual memory for images, faces, and objects
+> "allow to remember images, faces, objects and find them or use them later."
+
+Status: **done**.
+- **Schema & account-wide media vault (`server/db.js`, `server/services/memory.js`)**:
+  - Extended both `manual_memories` and `auto_memories` with `kind` (`'text' | 'image' | 'face' | 'object'`), `tags` (JSON array), `image_path`, and `image_mime` (with forward-compatible `ALTER TABLE` migrations).
+  - Visual memories persist a durable copy of each image into `<dirname(DB_PATH)>/memory_media/<userId>/...` so remembered faces, objects, and images survive across all conversations even if the original chat workspace is deleted or another chat runs in restricted sandbox mode. Deleting or clearing memories automatically removes unreferenced vault files on disk; promoting an auto visual memory to manual preserves the image.
+  - Added multi-token ranked search (`findVisualMemories`) and workspace staging (`stageVisualMemoryToDir` → `<chatWorkdir>/memory_refs/mem-<store>-<id>-<slug>.<ext>`), plus visual index entries (`[FACE IMAGE]` / `[OBJECT IMAGE]` / `[IMAGE IMAGE]`) in `buildMemorySystemBlock()`.
+- **Built-in `memory` MCP tools & vision feedback (`server/services/builtin/memoryServer.js`, `server/services/builtin/policy.js`, `server/services/chatService.js`)**:
+  - Added 3 visual tools (7 total on `memory`):
+    - `memory__remember_visual`: remembers a face, object, or image from a workspace `image_path` or `"latest"` (auto-detects the most recently attached or generated image in the active chat) into the `manual` or `auto` store.
+    - `memory__find_visual_memories`: searches remembered faces, objects, and images across all chats by keywords, tags, kind, or store.
+    - `memory__use_visual_memory`: stages a remembered visual (by `id` or `query`) into `<chatWorkdir>/memory_refs/...` so it can be passed straight to `qwen_image` or `minimax_video`, and hooked into `extractToolImage()` in `chatService.js` so the multimodal LLM also sees the recalled image directly in its vision context.
+- **REST API (`server/routes/memories.js`)**:
+  - Extended `GET /api/memories` (`?kind=`) and `POST /api/memories` (accepts `image_data_url`, `image_base64`, or policy-checked `conversation_id` + `image_path`), and added `GET /api/memories/:store/:id/image` (per-user immutable binary serving), `POST /api/memories/:store/:id/attach` (stages into active chat and returns attachment + vision base64), and `GET /api/memories/visuals/search`.
+- **Memory Manager & chat image UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added kind filter pills (`All`, `💬 Text`, `👤 Faces`, `📦 Objects`, `🖼 Images`), `🖼 + Image` upload staging tray (with Face/Object/Image selector, name, and tags), visual memory cards with clickable thumbnails, color-coded `👤 FACE` / `📦 OBJECT` / `🖼 IMAGE` badges, `#tag` pills, **`📎 Use in chat`** button (stages & attaches directly to composer), inline editing of description/tags/kind, and a 1-click **`🧠`** remember button on generated/chat image chips.
+- **Verified**:
+  - `node --check` clean on all 7 modified JS files.
+  - `test/memory.mjs`: **25 passed, 0 failed** (7-tool `memory` MCP server, remembering attached face via `"latest"` and workspace object into separate manual/auto stores, vault surviving original file deletion, cross-chat recall & staging into a separate restricted workspace `memory_refs/` + multimodal vision feedback, promote preserving image, clear-all disk cleanup, multi-user `alice`/`bob` `404` isolation on `/image` & `/attach`, and Headless Chrome UI tests + inspected dark screenshots for thumbnails, Faces filter, and `📎 Use in chat`).
+  - Core suites: `test/auth.mjs` (**44 passed, 0 failed**), `test/builtin-tools.mjs` (**59 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), isolated `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart + page reload** when ready (server-side & client-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Tiles view with image thumbnails and List view toggle in Server File Picker
+> "when attach image from server show in tiles view and swtich to list view."
+
+Status: **done**.
+- **Backend thumbnail endpoint (`server/routes/files.js`)**:
+  - Added admin-only `GET /api/fs/thumb?path=...` on `fsRouter` (mounted behind `requireAdmin`), validating that the target exists, is an image (`IMAGE_MIME`), and is `<= 25 MB`, serving the image bytes with `Content-Type` and `Cache-Control: private, max-age=300`.
+  - Non-admin users safely load thumbnails through the existing policy-enforced `GET /api/conversations/:id/fs/raw?path=...&inline=1`.
+- **Tiles & List view UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added a segmented **`⊞ Tiles` | `☰ List`** switcher (`#btn-sf-view-tiles` / `#btn-sf-view-list`) next to the search filter inside `#dlg-server-file`, defaulting to **Tiles** view and persisting the user's choice in `localStorage['risrigpt_sf_view']`.
+  - Widened `.server-file-modal` to `min(860px, 95vw)` and styled `.sf-list.is-tiles` as a responsive thumbnail grid (`repeat(auto-fill, minmax(144px, 1fr))`) with 4:3 `object-fit: cover` image previews, top-left selection checkboxes, highlighted `.is-selected` borders, and distinct folder/file tile cards.
+  - List view renders compact rows with 22×22 inline image mini-thumbnails (`.sf-row-thumb`).
+  - Switching between Tiles and List preserves the current multi-selection (`serverFilePicker.selected`), and toggling selection updates `.is-selected` / `chk.checked` in place without re-rendering or re-fetching thumbnails.
+- **Verified**:
+  - `node --check server/routes/files.js` and `node --check public/app.js` clean.
+  - `test/auth.mjs`: **46 passed, 0 failed** (includes 2 new checks confirming non-admin receives `403` and admin receives `200 image/png` on `/api/fs/thumb`).
+  - Headless Chrome verification (`verify_sf_tiles.mjs`) + inspected screenshots (dark Tiles, dark List, light Tiles): opens in Tiles view by default, loads real image thumbnails cleanly, preserves selection & shows inline mini-thumbnails when switching to List view, and attaches selected files cleanly.
+- **Requires a server restart + page reload** for the new `/api/fs/thumb` endpoint and updated client files (running port-3000 instance left untouched).
+
+### 2026-12-09 — Repeated thinking (and text) block during tool-call streaming
+> "the thinking part is being repeated."
+
+Status: **done**.
+- **Root cause**: `chatService.js` inserted `toolCallRow` (with the round's `reasoning` and intermediate `content`) into SQLite *before* executing the round's tool calls, while `runObj.markRoundPersisted()` was only called *after* the tools finished. When a user reloaded or returned to the chat while a long tool (e.g. `qwen_image__edit_image`) was running, the DB render displayed `toolCallRow`'s thinking + text, and `subscribe()` in `runManager.js` still had `completedRoundMsgId` from before the round — so it replayed all `reasoning` and `delta` events from `seq = 0` into the live bubble right below.
+- **Persistence checkpoints (`server/services/runManager.js`, `server/services/chatService.js`, `public/app.js`)**:
+  - Replaced single-slot round tracking in `runManager.js` with ordered `persistedCheckpoints` (`{ msgId, seq }`) so `subscribe()` skips every event covered by the highest checkpoint at or before the client's `sinceMsgId` (for both fresh attaches and `resync` attaches).
+  - Recorded checkpoints in `chatService.js` at every SQLite commit point:
+    1. Immediately after inserting `toolCallRow` (before `emit('tool_call')`), so mid-tool re-attaches skip already-persisted reasoning/text/tool_generating events and replay only the live `tool_call` / `tool_progress` events.
+    2. After round completion (`setExtras` + tool result rows, keyed by `lastRoundMsgId`), so post-round attaches skip the entire completed round.
+    3. On unavailable-tool rounds and immediately after persisting the final assistant row (before `generateTitle` / `done`).
+  - Updated `openRunStream()` in `public/app.js` to also send `since_msg_id` on `resynced` attaches.
+- **Verified**:
+  - `node --check` clean on `server/services/runManager.js`, `server/services/chatService.js`, and `public/app.js`.
+  - Headless Chrome mid-tool reload test (`verify_no_dup_thinking.mjs`) + inspected screenshot (`no_dup_thinking_mid_tool.png`): reloading while a 4s tool call is running displays exactly 1 thinking block, 1 intermediate text block, and the live running tool chip; after completion and post-reload, both Round 0 and Round 1 thinking blocks render distinctly with zero duplication.
+  - Regression suites: `test/e2e.mjs` (All checks passed) and `test/builtin-tools.mjs` (59 passed, 0 failed).
+- **Requires a server restart + page reload** (server-side changes in `runManager.js` & `chatService.js` plus client `app.js`; running port-3000 instance left untouched).
+
+### 2026-12-10 — Browser back button closes open dialogs & File Browser UI/UX overhaul
+> "if any dialog is opened then preessing back button on browser will close it.
+>
+> improve UI UX of the file browser."
+
+Status: **done**.
+- **Global Browser Back button support for all `<dialog>` modals (`public/app.js`)**:
+  - Added `initDialogBackHistory()` (called in `init()`), wrapping `HTMLDialogElement.prototype.showModal()` so every modal dialog in the app — whether opened via `openModal()` or directly via `.showModal()` (including lightbox, video player, settings, files, memory, prompts, command palette, gufo conflict, etc.) — pushes a history entry preserving the exact URL / `#chat=<id>` hash.
+  - Pressing the browser **Back** button (`popstate`) closes the topmost open dialog (dispatching a cancelable `cancel` event first so promise/cleanup handlers such as `#dlg-gufo-conflict`, `#dlg-question`, and `#dlg-video-progress` run cleanly) and unwinds stacked/nested dialogs one by one without leaving the app.
+  - Closing a dialog normally (`✕`, `Esc`, Save, backdrop) pops its dummy history entry cleanly so subsequent Back presses never get stuck on stale states; `saveActiveConvId()` preserves `history.state`.
+- **Upgraded Workspace File Browser UI/UX (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - **Header & Navigation**: Clean header with workspace item count + total size pill and quick `⬇ ZIP` button; interactive clickable **breadcrumbs** (`🏠 workspace › subfolder › file`), copy-path button, auto-disabled Up button at root, and a collapsible inline **New Folder** bar (`＋ Folder`) so browsing space stays uncluttered.
+  - **Search, Type Filters, Sort & View Toggle**: Live search input with clear button, kind filter pills (`All`, `Images`, `Videos`, `Code & Docs`, `Folders`), sort selector (`Name (A–Z)`, `Newest first`, `Largest first`, `Type`), and a persisted **`⊞ Tiles` | `☰ List`** switcher (`localStorage['risrigpt_files_view']`, defaulting to Tiles).
+  - **Richer Tiles & List Views**: 4:3 image thumbnails with hover zoom, color-coded file extension badges (`JS`, `JSON`, `MD`, `PNG`, `MP4`, `ZIP`), inline 30×30 image thumbnails & modified timestamps in List view, whole-row click, quick **`📎 Attach to chat`** and **`📋 Copy path`** actions, and **fixed inline Rename** so it works in both Tiles and List views (previously broken in Tiles view).
+  - **Multi-file & Drag-and-Drop Upload**: Added `multiple` file selection plus a drag-and-drop overlay (`#files-dropzone`) onto the file browser stage, plus friendly empty-folder / no-matches states.
+  - **Upgraded File Preview**: Hides folder-only toolbar rows while previewing (`.is-previewing`), puts `← Back` cleanly on the left, adds `📎 Attach`, `📋 Copy path`, `⬇ Download`, `🗑 Delete`, image **Fit / 100% zoom** toggle, floating stage `‹` / `›` arrows + keyboard `ArrowLeft`/`ArrowRight` navigation for both images and videos, and makes `Esc` exit preview back to the folder before closing the dialog.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify_back_and_file_browser.mjs`, 16/16 checks passed) + visually inspected screenshots (`fb_tiles_dark.png`, `fb_list_dark.png`, `fb_preview_img_dark.png`, `fb_tiles_light.png`): confirmed Back closes Settings, direct `.showModal()` Lightbox, File Browser, unwinds nested dialogs one-by-one, and cleans up history on normal close; confirmed breadcrumbs, search, kind pills, inline Tiles rename, new folder + empty state, List thumbnails, image preview stage + Prev/Next arrows, and Attach to chat.
+- **Static-only changes** (`public/` only) — just **reload the page** in the browser (no server restart needed).
+
+### 2026-12-10 — Show CPU and GPU temperature alongside usage percentage
+> "add temp along with cpu/gpu usage percentage"
+
+Status: **done**.
+- **Backend telemetry (`server/services/gpuTelemetry.py`, `server/services/systemMetrics.js`)**:
+  - **Windows GPU temperature**: Added `D3DKMTQueryAdapterInfo` (`KMTQAITYPE_ADAPTERPERFDATA = 62`) on the primary DXGI adapter LUID via `gdi32.dll` inside the existing persistent `gpuTelemetry.py` helper (zero admin privileges, zero extra dependencies, same sensor source as Windows Task Manager — works across AMD Radeon, NVIDIA, and Intel GPUs; handle opened once and closed on `close()`). NVIDIA systems using `nvidia-smi` continue reporting `temperature.gpu`.
+  - **Windows CPU temperature**: Added `\Thermal Zone Information(*)\Temperature` to the existing `pdh.dll` query in `gpuTelemetry.py`, converting Kelvin to °C, filtering out static ~20°C dummy zones, and preferring CPU/package ACPI thermal zones (`thrm`, `cpu`, `pkg`, `tctl`, `core`, `soc`, `tz00`).
+  - **Linux CPU temperature fallback**: Added `/sys/class/thermal/thermal_zone*/temp` reader in `systemMetrics.js`.
+  - `GET /api/settings/system-metrics` now returns `cpu.temperature_c` and `gpu.temperature_c` (rounded °C) whenever available.
+- **Sidebar UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#sys-cpu-temp` and `#sys-gpu-temp` inline next to the CPU % and GPU % readouts inside `.sys-val-group`, with subtle thermal color cues (`is-warm` amber at `>= 75°C`, `is-hot` red at `>= 90°C`), clean auto-hide if a sensor is unavailable, and temperature included in both tile hover tooltips.
+- **Verified**:
+  - `node --check` clean on `server/services/systemMetrics.js` and `public/app.js`; `python -m py_compile` clean on `server/services/gpuTelemetry.py`.
+  - Live verification (`verify_sys_temps.mjs`) on this host (AMD Ryzen AI Max+ 395 / Radeon 8060S) + inspected dark & light screenshots (`sys_temp_dark.png`, `sys_temp_light.png`): `cpu.temperature_c = 89°C` and `gpu.temperature_c = 89°C` both return cleanly and render alongside CPU % and GPU % with zero clipping.
+- **Requires a server restart + page reload** (server-side changes in `gpuTelemetry.py` & `systemMetrics.js` plus client files; running port-3000 instance left untouched).
+
+### 2026-12-10 — Default chat folder named `<num> - <chat title>`
+> "folder name to be "<num> - <chat title>" if in default parent folder."
+
+Status: **done**.
+- **Shared default-folder helpers (`server/db.js`)**:
+  - Added `sanitizeFolderTitle()`, `defaultChatWorkdir(id, title)` (`{aitemp_root}/{id} - {sanitized title}`), `isDefaultChatWorkdir(id, workdir)` (true only when the folder is a direct child of `aitempRoot()` named `{id}` or `{id} - ...`, never touching custom folders outside the default parent or other chats' folders), and `syncDefaultChatWorkdir(conversationId, newTitle)`.
+  - When a chat's title changes and its folder is in `aitempRoot()`, `syncDefaultChatWorkdir()` renames the folder on disk (falling back safely without failing the rename if locked/conflicting) and updates stored path prefixes in SQLite (`conversations.workdir`, `messages.content`, `messages.files`, `file_changes.path`, and `video_batch_items.payload_json`) inside a transaction so existing attachments, generated images, diffs, and batch items keep working seamlessly.
+- **Wired across every create & title-update path**:
+  - `POST /api/conversations` (`server/routes/conversations.js`): creates `{aitemp_root}/{id} - {title}` when no explicit `workdir` is provided.
+  - `PATCH /api/conversations/:id` & `POST /api/conversations/:id/generate-title` (`server/routes/conversations.js`): syncs the default folder name on rename or manual AI title generation.
+  - First-turn `autoTitle()` (`server/routes/chat.js`) & post-turn AI titling (`server/services/chatService.js`): syncs the default folder name and includes updated `workdir` in the `/api/chat` ack and `title` SSE event.
+  - Client (`public/app.js`): `applyTitle(title, workdir)`, `#chat-title` rename, `#btn-ai-title`, and `sendMessage()` immediately update `c.workdir`, `#co-workdir`, and the sidebar/composer folder display.
+- **Verified**:
+  - `node --check` clean on `server/db.js`, `server/routes/conversations.js`, `server/routes/chat.js`, `server/services/chatService.js`, `public/app.js`, and `test/builtin-tools.mjs`.
+  - `test/builtin-tools.mjs`: **61 passed, 0 failed** (including new checks for `<id> - <title>` creation, renaming + filename sanitization + preserving files inside, and keeping custom `workdir` outside `aitemp_root` untouched).
+  - `test/e2e.mjs`: **All checks passed**.
+- **Requires a server restart + page reload** (server-side & client changes; running port-3000 instance left untouched).
+
+### 2026-12-10 — Nested sub-chats (project tree view in chat list)
+> "allow to create a new chat inside the chat. The main chat will be just like a project and new chat will be a sub tree of the main chat. the chat list will be tree view."
+
+Status: **done**.
+- **Schema & default-folder inheritance (`server/db.js`, `server/routes/conversations.js`)**:
+  - Added `parent_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE` and `idx_conversations_parent` on `conversations`.
+  - `GET /api/conversations` returns `parent_id` for tree assembly; `POST /api/conversations` accepts `parent_id` (validating ownership) and inherits the parent project's `workdir`, `prompt_id`, `model`, `reasoning_effort`, `approval_mode`, `file_access`, `shell_access`, `files_enabled`, `shell_enabled`, and `mcp_disabled` unless explicitly overridden.
+  - When a parent project chat's default folder under `aitemp_root` is renamed via `syncDefaultChatWorkdir()`, all sub-chats sharing that `workdir` automatically update to the renamed folder path (along with their stored message/file/diff/batch paths).
+  - `DELETE /api/conversations/:id` cascades cleanly through all descendant sub-chats and removes their `video_batch_items`.
+- **Tree view sidebar & in-chat sub-chat controls (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - **Create sub-chats anywhere**: Added **`↳＋ Sub-chat`** (`#btn-new-subchat`) in `#chat-header` to create a sub-chat inside the active chat, plus a **`＋`** hover/focus button (`.conv-add-sub`) on every row in the sidebar list.
+  - **Collapsible tree view**: `#conv-list` renders nested `.conv-tree-node` / `.conv-tree-children` with vertical/horizontal branch lines, expand/collapse chevrons (`.conv-tree-toggle`, persisted in `localStorage['risrigpt_tree_collapsed']`), direct sub-chat count badges (`.conv-sub-badge`), automatic ancestor expansion for the active chat or matching search results, and root Pinned/Recent grouping.
+  - **Clickable project breadcrumb (`#chat-parent-crumb`)**: Viewing a sub-chat shows its parent/ancestor chain above the chat title (`📁 Project › Sub-chat ›`) so you can jump back up the tree in one click.
+- **Verified**:
+  - `node --check` clean on `server/db.js`, `server/routes/conversations.js`, and `public/app.js`.
+  - Headless Chrome & API verification (`verify_chat_tree.mjs`) + visually inspected dark & light screenshots (`chat_tree_dark.png`, `chat_tree_light.png`): project + multi-level sub-chat creation, workspace/policy inheritance, parent rename propagation, tree indentation + connector lines + count badge + collapse toggle, `+ Sub-chat` header button, clickable ancestor breadcrumb, and cascade delete all passed.
+  - Regression suites: `test/builtin-tools.mjs` (**61 passed, 0 failed**) and `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart + page reload** (schema, routes, and client updates; running port-3000 instance left untouched).
+
+### 2026-12-10 — Clicking a produced file chip opens the editor/preview dialog
+> "on clicking the file here show open the editor ad dialog."
+
+Status: **done**.
+- **Clickable produced file & folder chips (`public/app.js`, `public/styles.css`)**:
+  - Added `openFileInEditorDialog(f)` and made non-image/non-video `.file-chip` elements in `fileChips()` clickable (`.file-chip.is-clickable` with keyboard Enter/Space support and hover underline/highlight).
+  - Clicking a file chip opens `#dlg-files` directly into `previewFile()` (syntax-highlighted editor with Edit/Save/Copy, or Markdown/HTML Preview+Code switcher) with breadcrumbs and parent folder state populated so `← Back` returns straight to its folder; clicking a folder chip opens `#dlg-files` at that folder.
+  - Clicking `⬇ save` / `⬇ zip` stops propagation and downloads directly as before.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify_file_chip_editor.mjs`) + inspected screenshot (`file_chip_editor.png`): clicking `⬇ save` leaves the dialog closed, clicking the `dims.ps1` chip opens `#dlg-files` directly into the `dims.ps1` code editor with breadcrumbs (`🏠 work › dims.ps1`), and browser Back closes the dialog.
+- **Static-only changes** (`public/`) — just **reload the page** (if you haven't restarted since the earlier server-side changes, restart the port-3000 server too).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has

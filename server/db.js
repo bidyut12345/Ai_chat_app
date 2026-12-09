@@ -24,12 +24,167 @@ db.pragma('temp_store = MEMORY');
 export const DEFAULT_WORKDIR = os.homedir();
 
 // Parent folder for the auto-created per-chat working folders. New chats get
-// {aitemp_root}/{chat id}. The root itself is a user-editable setting so it can
-// live on another drive; it defaults to {home}/aitemp.
+// {aitemp_root}/{chat id} - {chat title}. The root itself is a user-editable
+// setting so it can live on another drive; it defaults to {home}/aitemp.
 export const DEFAULT_AITEMP_ROOT = path.join(os.homedir(), 'aitemp');
 export function aitempRoot() {
   const raw = String(getSetting('aitemp_root') || '').trim();
   return path.resolve(raw || DEFAULT_AITEMP_ROOT);
+}
+
+const IS_WIN_FS = process.platform === 'win32';
+
+/** Sanitize a chat title into a safe folder-name suffix. */
+export function sanitizeFolderTitle(title) {
+  let s = String(title || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (s.length > 80) {
+    s = s.slice(0, 80).trim().replace(/[.\s]+$/g, '');
+  }
+  return s;
+}
+
+/** Build the default per-chat working folder path: `{aitemp_root}/{id} - {title}`. */
+export function defaultChatWorkdir(id, title) {
+  const num = String(id);
+  const clean = sanitizeFolderTitle(title);
+  const name = clean ? `${num} - ${clean}` : num;
+  return path.join(aitempRoot(), name);
+}
+
+/**
+ * True when `workdir` is this chat's auto-managed folder inside the default
+ * parent (`aitempRoot()`): either legacy `{root}/{id}` or `{root}/{id} - ...`.
+ * Custom folders outside `aitempRoot()` (or other chats' folders) return false.
+ */
+export function isDefaultChatWorkdir(id, workdir) {
+  if (!workdir) return false;
+  const root = aitempRoot();
+  const cur = path.resolve(String(workdir));
+  const parent = path.dirname(cur);
+  const sameParent = IS_WIN_FS
+    ? parent.toLowerCase() === root.toLowerCase()
+    : parent === root;
+  if (!sameParent) return false;
+  const base = path.basename(cur);
+  const num = String(id);
+  return base === num || base.startsWith(`${num} - `);
+}
+
+function replacePathPrefix(text, oldDir, newDir) {
+  if (typeof text !== 'string' || !text) return text;
+  const oldSlash = oldDir.replace(/\\/g, '/');
+  const newSlash = newDir.replace(/\\/g, '/');
+  let out = text;
+  if (out.includes(oldDir)) out = out.split(oldDir).join(newDir);
+  if (oldSlash !== oldDir && out.includes(oldSlash)) out = out.split(oldSlash).join(newSlash);
+  return out;
+}
+
+/**
+ * If a conversation's working folder lives in the default parent (`aitempRoot()`),
+ * rename it on disk to `{aitemp_root}/{id} - {newTitle}` and update stored path
+ * references in SQLite. Returns the resulting workdir (or unchanged on failure).
+ */
+export function syncDefaultChatWorkdir(conversationId, newTitle) {
+  const conv = db.prepare('SELECT id, workdir FROM conversations WHERE id = ?').get(Number(conversationId));
+  if (!conv || !conv.workdir || !isDefaultChatWorkdir(conv.id, conv.workdir)) {
+    return conv?.workdir || null;
+  }
+  const oldDir = path.resolve(String(conv.workdir));
+  const newDir = defaultChatWorkdir(conv.id, newTitle);
+  if (oldDir === newDir) return oldDir;
+
+  const sameCaseInsensitive = IS_WIN_FS && oldDir.toLowerCase() === newDir.toLowerCase();
+  if (!sameCaseInsensitive && fs.existsSync(newDir)) {
+    return oldDir;
+  }
+
+  try {
+    if (fs.existsSync(oldDir)) {
+      fs.renameSync(oldDir, newDir);
+    } else {
+      fs.mkdirSync(newDir, { recursive: true });
+    }
+  } catch {
+    return oldDir;
+  }
+
+  const updateDb = db.transaction(() => {
+    db.prepare('UPDATE conversations SET workdir = ? WHERE id = ?').run(newDir, conv.id);
+    // Any sub-chats that inherited this project folder must follow the rename too.
+    const linked = db
+      .prepare('SELECT id FROM conversations WHERE workdir = ? AND id != ?')
+      .all(oldDir, conv.id);
+    const affectedIds = [conv.id, ...linked.map((r) => r.id)];
+    if (linked.length) {
+      db.prepare('UPDATE conversations SET workdir = ? WHERE workdir = ? AND id != ?').run(newDir, oldDir, conv.id);
+    }
+
+    const selMsgs = db.prepare('SELECT id, content, files FROM messages WHERE conversation_id = ?');
+    const updMsg = db.prepare('UPDATE messages SET content = ?, files = ? WHERE id = ?');
+    const selChanges = db.prepare('SELECT id, path FROM file_changes WHERE conversation_id = ?');
+    const updChange = db.prepare('UPDATE file_changes SET path = ? WHERE id = ?');
+
+    for (const cid of affectedIds) {
+      const msgs = selMsgs.all(cid);
+      for (const m of msgs) {
+        let changed = false;
+        let nextContent = m.content;
+        if (typeof nextContent === 'string' && nextContent) {
+          const replaced = replacePathPrefix(nextContent, oldDir, newDir);
+          if (replaced !== nextContent) { nextContent = replaced; changed = true; }
+        }
+        let nextFiles = m.files;
+        if (typeof nextFiles === 'string' && nextFiles) {
+          try {
+            const arr = JSON.parse(nextFiles);
+            if (Array.isArray(arr)) {
+              let fChanged = false;
+              for (const f of arr) {
+                if (f && typeof f.path === 'string') {
+                  const rp = replacePathPrefix(f.path, oldDir, newDir);
+                  if (rp !== f.path) { f.path = rp; fChanged = true; }
+                }
+              }
+              if (fChanged) { nextFiles = JSON.stringify(arr); changed = true; }
+            }
+          } catch { /* ignore malformed json */ }
+        }
+        if (changed) updMsg.run(nextContent, nextFiles, m.id);
+      }
+
+      const changes = selChanges.all(cid);
+      for (const ch of changes) {
+        const rp = replacePathPrefix(ch.path, oldDir, newDir);
+        if (rp !== ch.path) updChange.run(rp, ch.id);
+      }
+
+      try {
+        const batchRows = db
+          .prepare('SELECT id, payload_json FROM video_batch_items WHERE scope_key = ?')
+          .all(`conv:${cid}`);
+        const updBatch = db.prepare('UPDATE video_batch_items SET payload_json = ? WHERE id = ?');
+        for (const b of batchRows) {
+          const rp = replacePathPrefix(b.payload_json, oldDir, newDir);
+          if (rp !== b.payload_json) updBatch.run(rp, b.id);
+        }
+      } catch { /* table may not exist in older schemas */ }
+    }
+  });
+
+  try {
+    updateDb();
+  } catch {
+    // Roll back filesystem rename if DB transaction failed
+    try { if (fs.existsSync(newDir) && !fs.existsSync(oldDir)) fs.renameSync(newDir, oldDir); } catch {}
+    return oldDir;
+  }
+
+  return newDir;
 }
 export const POLICY_DEFAULTS = {
   workdir: DEFAULT_WORKDIR,
@@ -158,7 +313,56 @@ export function initDb() {
       updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_video_batch_scope ON video_batch_items(scope_key, seq_index);
+
+    -- Separate persistent LLM memory stores (scoped per user):
+    -- 1) manual_memories: explicitly requested by the user ("remember that...") or added in UI.
+    -- 2) auto_memories: learned automatically by the LLM across chats.
+    CREATE TABLE IF NOT EXISTS manual_memories (
+      id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id                INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      key                    TEXT,
+      category               TEXT NOT NULL DEFAULT 'general',
+      kind                   TEXT NOT NULL DEFAULT 'text',
+      content                TEXT NOT NULL,
+      tags                   TEXT,
+      image_path             TEXT,
+      image_mime             TEXT,
+      source_conversation_id INTEGER,
+      created_at             TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at             TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_manual_memories_user ON manual_memories(user_id, id);
+    CREATE INDEX IF NOT EXISTS idx_manual_memories_key ON manual_memories(user_id, key);
+
+    CREATE TABLE IF NOT EXISTS auto_memories (
+      id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id                INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      key                    TEXT,
+      category               TEXT NOT NULL DEFAULT 'general',
+      kind                   TEXT NOT NULL DEFAULT 'text',
+      content                TEXT NOT NULL,
+      tags                   TEXT,
+      image_path             TEXT,
+      image_mime             TEXT,
+      source_conversation_id INTEGER,
+      created_at             TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at             TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_auto_memories_user ON auto_memories(user_id, id);
+    CREATE INDEX IF NOT EXISTS idx_auto_memories_key ON auto_memories(user_id, key);
   `);
+
+  // Forward-compatible visual memory columns for databases created before visual memory existed.
+  for (const tbl of ['manual_memories', 'auto_memories']) {
+    const cols = db.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => c.name);
+    const addMemCol = (ddl) => {
+      if (!cols.includes(ddl.split(' ')[0])) db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${ddl}`);
+    };
+    addMemCol("kind TEXT NOT NULL DEFAULT 'text'");
+    addMemCol('tags TEXT');
+    addMemCol('image_path TEXT');
+    addMemCol('image_mime TEXT');
+  }
 
   // Lightweight column migrations for databases created by earlier versions.
   const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
@@ -218,6 +422,8 @@ export function initDb() {
   addConvCol('summarized_upto INTEGER NOT NULL DEFAULT 0');
   // Pinned chats sort to the top of the sidebar regardless of recency.
   addConvCol('pinned INTEGER NOT NULL DEFAULT 0');
+  // Optional parent conversation when this chat is a sub-chat inside a project/chat.
+  addConvCol('parent_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE');
   // Owner of the conversation. NULL means it predates multi-user auth and is
   // claimed by the first user to register (see routes/auth.js).
   addConvCol('user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
@@ -226,6 +432,7 @@ export function initDb() {
   // Performance indexes for fast sidebar list and recent-turn pagination.
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_conversations_user_order ON conversations(user_id, pinned DESC, updated_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id, id);
     CREATE INDEX IF NOT EXISTS idx_messages_conv_role_id ON messages(conversation_id, role, id);
   `);
 

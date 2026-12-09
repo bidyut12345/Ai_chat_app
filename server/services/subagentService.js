@@ -14,6 +14,7 @@ import { db } from '../db.js';
 import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, formatRetryDelay } from './openai.js';
 import { allTools, callTool } from './mcpManager.js';
 import { runWithPolicy, normalizePolicy, fileRoot, resolvePath, toolNeedsApproval } from './builtin/policy.js';
+import { buildMemorySystemBlock } from './memory.js';
 import { runWithFileChanges } from './fileChanges.js';
 import { isPreApproved, requestApproval } from './approvals.js';
 
@@ -178,20 +179,23 @@ export async function executeSubagentTask({
     mcp_disabled: JSON.stringify([...effectiveDisabled])
   });
 
-  // Compose subagent system prompt
+  // Compose subagent system prompt (including shared cross-conversation memory unless disabled for this chat)
   const toolNamesStr = availableTools.map((t) => t.qualifiedName || t.name).join(', ') || 'none';
+  const memDisabled = Array.isArray(convDisabled) && convDisabled.includes('memory');
+  const sharedMemoryBlock = memDisabled ? '' : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools: false });
   const sysPrompt = [
     `You are an autonomous sub-agent performing a specific task for the main orchestrator agent.`,
     `Task Goal: ${task}`,
     `Working Directory: ${targetWorkdir}`,
     `Available Tools: ${toolNamesStr}`,
+    sharedMemoryBlock,
     `Guidelines:`,
     `- Execute the task diligently and step-by-step using your available tools.`,
     `- All file and command operations must remain inside or relevant to: ${targetWorkdir}.`,
     `- Respond ONLY to the assigned task.`,
     `- When finished, you MUST provide a detailed commentary and summary of what was accomplished: include specific actions taken, files modified/created, tests run, and final outcomes. Do not finish with an empty summary!`,
     `- Keep the summary structured and easy for the main agent to interpret.`
-  ].join('\n\n');
+  ].filter(Boolean).join('\n\n');
 
   const messages = [
     { role: 'system', content: sysPrompt },
