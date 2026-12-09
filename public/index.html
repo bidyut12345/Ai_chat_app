@@ -52,19 +52,50 @@
         </button>
       </div>
       <div class="sidebar-search">
-        <input id="conv-search" type="search" placeholder="Search chats…" autocomplete="off" />
+        <div class="sidebar-search-wrap">
+          <span class="search-ico" aria-hidden="true">⌕</span>
+          <input id="conv-search" type="search" placeholder="Search chats…" autocomplete="off" />
+          <button type="button" id="btn-clear-search" class="search-clear hidden" title="Clear search" aria-label="Clear search">✕</button>
+        </div>
       </div>
       <nav id="conv-list" class="conv-list" aria-label="Conversations"></nav>
       <div class="sidebar-foot">
+        <section id="sys-metrics" class="sys-card" aria-label="System hardware usage">
+          <button type="button" id="sys-metrics-toggle" class="sys-head" aria-expanded="true" title="Toggle hardware monitor">
+            <span class="sys-head-left">
+              <span class="sys-title">System</span>
+              <span id="sys-gpu-name" class="sys-gpu-tag" title="GPU"></span>
+            </span>
+            <span id="sys-chevron" class="sys-chevron" aria-hidden="true">▾</span>
+          </button>
+          <div id="sys-metrics-body" class="sys-grid">
+            <div id="sys-tile-cpu" class="sys-tile" title="CPU utilization">
+              <div class="sys-row"><span class="sys-lbl">CPU</span><span id="sys-cpu-val" class="sys-val">—</span></div>
+              <div class="sys-bar"><div id="sys-cpu-bar" class="sys-fill" style="width:0%"></div></div>
+            </div>
+            <div id="sys-tile-ram" class="sys-tile" title="System RAM usage">
+              <div class="sys-row"><span class="sys-lbl">RAM</span><span id="sys-ram-val" class="sys-val">—</span></div>
+              <div class="sys-bar"><div id="sys-ram-bar" class="sys-fill" style="width:0%"></div></div>
+            </div>
+            <div id="sys-tile-gpu" class="sys-tile" title="GPU utilization">
+              <div class="sys-row"><span class="sys-lbl">GPU</span><span id="sys-gpu-val" class="sys-val">—</span></div>
+              <div class="sys-bar"><div id="sys-gpu-bar" class="sys-fill" style="width:0%"></div></div>
+            </div>
+            <div id="sys-tile-vram" class="sys-tile" title="GPU memory (VRAM) usage">
+              <div class="sys-row"><span class="sys-lbl">VRAM</span><span id="sys-vram-val" class="sys-val">—</span></div>
+              <div class="sys-bar"><div id="sys-vram-bar" class="sys-fill" style="width:0%"></div></div>
+            </div>
+          </div>
+        </section>
         <div class="status-row">
           <div id="server-status" class="status-pill" title="AI server status">
             <span class="dot dot-grey"></span><span id="server-status-text">checking…</span>
           </div>
-          <button type="button" id="btn-llm-terminal" class="llm-term-btn" title="Show LLM server terminal">📺</button>
+          <button type="button" id="btn-llm-terminal" class="llm-term-btn" title="Show LLM server terminal">📺 Logs</button>
         </div>
         <div class="foot-buttons">
-          <button id="btn-open-settings" class="side-link">⚙ Settings</button>
-          <button id="btn-restart-server" class="side-link" title="Restart AI server (C:\AI\gufo-build-start.cmd)">🔄 Restart server</button>
+          <button id="btn-open-settings" class="side-link" title="Open settings">⚙ Settings</button>
+          <button id="btn-restart-server" class="side-link" title="Restart AI server (C:\AI\gufo-build-start.cmd)">🔄 Restart</button>
         </div>
       </div>
     </aside>
@@ -109,36 +140,42 @@
 
         <!-- Everything that used to sit above the message box lives in this menu -->
         <div id="plus-menu" class="plus-menu hidden">
-          <div id="pm-mcp-tools" class="pm-section">
-            <div class="pm-row" title="Let the model call MCP tools">
-              <span class="pm-ico">🔌</span><label class="pm-label" for="chk-tools">MCP tools</label>
-              <input type="checkbox" id="chk-tools" class="switch" title="MCP tools on/off" checked />
+          <div id="pm-attach" class="pm-section pm-attach-section">
+            <div class="pm-heading">Attach</div>
+            <button type="button" class="pm-item pm-attach-item" id="btn-attach">
+              <span class="pm-ico-badge">📎</span>
+              <span class="pm-item-copy">
+                <span class="pm-item-title">Upload from device</span>
+                <span class="pm-item-sub">Photos, videos, code &amp; documents</span>
+              </span>
+            </button>
+            <input id="attach-input" type="file" multiple class="hidden" />
+            <button type="button" class="pm-item pm-attach-item" id="btn-attach-server">
+              <span class="pm-ico-badge">🖥️</span>
+              <span class="pm-item-copy">
+                <span class="pm-item-title">Attach from server</span>
+                <span class="pm-item-sub">Pick files directly from server disk or workspace</span>
+              </span>
+            </button>
+            <button type="button" class="pm-item pm-attach-item" id="btn-attach-url">
+              <span class="pm-ico-badge">🔗</span>
+              <span class="pm-item-copy">
+                <span class="pm-item-title">Attach image by URL</span>
+                <span class="pm-item-sub">Paste an http/https or data: image link</span>
+              </span>
+            </button>
+          </div>
+
+          <div id="image-url-row" class="pm-section hidden">
+            <div class="pm-row">
+              <input id="image-url-input" type="text" placeholder="Image URL (http/https or data:)" spellcheck="false" />
+              <button type="button" class="btn sm btn-primary" id="btn-image-add">Attach</button>
+              <button type="button" class="btn sm ghost" id="btn-image-cancel">Cancel</button>
             </div>
           </div>
 
-          <!-- Built-in MCP servers (files / shell), listed right after the MCP toggle -->
-          <div id="pm-mcp-builtin" class="pm-section pm-mcp-section">
-            <div class="pm-heading">Built-in MCP</div>
-            <div id="pm-mcp-builtin-list" class="pm-mcp-list"></div>
-          </div>
-
-          <!-- MCP servers added in Settings -->
-          <div id="pm-mcp-custom" class="pm-section pm-mcp-section">
-            <div class="pm-heading">My MCP servers</div>
-            <div id="pm-mcp-custom-list" class="pm-mcp-list"></div>
-          </div>
-
-          <div id="pm-attach" class="pm-section">
-            <button type="button" class="pm-item" id="btn-attach">
-              <span class="pm-ico">📎</span><span>Add photos &amp; files</span>
-            </button>
-            <input id="attach-input" type="file" multiple class="hidden" />
-            <button type="button" class="pm-item" id="btn-attach-url">
-              <span class="pm-ico">🔗</span><span>Attach image by URL</span>
-            </button>
-          </div>
-
           <div id="chat-options" class="pm-section">
+            <div class="pm-heading pm-popup-only">Chat settings</div>
             <div class="pm-row pm-workdir">
               <span class="pm-ico">📁</span>
               <input id="co-workdir" type="text" spellcheck="false" placeholder="working folder"
@@ -191,12 +228,23 @@
             </div>
           </div>
 
-          <div id="image-url-row" class="pm-section hidden">
-            <div class="pm-row">
-              <input id="image-url-input" type="text" placeholder="Image URL (http/https or data:)" spellcheck="false" />
-              <button type="button" class="btn sm" id="btn-image-add">Attach</button>
-              <button type="button" class="btn sm ghost" id="btn-image-cancel">Cancel</button>
+          <div id="pm-mcp-tools" class="pm-section">
+            <div class="pm-row" title="Let the model call MCP tools">
+              <span class="pm-ico">🔌</span><label class="pm-label" for="chk-tools">MCP tools</label>
+              <input type="checkbox" id="chk-tools" class="switch" title="MCP tools on/off" checked />
             </div>
+          </div>
+
+          <!-- Built-in MCP servers (files / shell / media / automation), listed right after the MCP toggle -->
+          <div id="pm-mcp-builtin" class="pm-section pm-mcp-section">
+            <div class="pm-heading">Built-in MCP</div>
+            <div id="pm-mcp-builtin-list" class="pm-mcp-list"></div>
+          </div>
+
+          <!-- MCP servers added in Settings -->
+          <div id="pm-mcp-custom" class="pm-section pm-mcp-section">
+            <div class="pm-heading">My MCP servers</div>
+            <div id="pm-mcp-custom-list" class="pm-mcp-list"></div>
           </div>
         </div>
 
@@ -515,6 +563,67 @@
         <div class="row modal-actions">
           <button type="button" class="btn" id="btn-folder-cancel">Cancel</button>
           <button type="button" class="btn btn-primary" id="btn-folder-pick">Use this folder</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ───────── Server file attachment picker ───────── -->
+  <dialog id="dlg-server-file" class="modal server-file-modal">
+    <form method="dialog" id="server-file-form">
+      <header class="modal-head">
+        <h2>Attach files from server</h2>
+        <button type="button" class="btn btn-ghost icon-btn" data-close value="close">✕</button>
+      </header>
+      <div class="modal-body">
+        <p id="sf-subtitle" class="muted sf-subtitle">
+          Pick one or more files from the server to attach to this chat. Files outside the working folder are copied into the chat workspace automatically.
+        </p>
+        <div class="row sf-nav-row">
+          <input id="sf-path" type="text" spellcheck="false" placeholder="C:\Users\you\folder" class="grow" />
+          <button type="button" class="btn sm" id="btn-sf-go">Go</button>
+          <button type="button" class="btn sm" id="btn-sf-up" title="Parent folder">⬆</button>
+          <button type="button" class="btn sm" id="btn-sf-chat" title="Chat working folder">📁</button>
+          <button type="button" class="btn sm" id="btn-sf-home" title="Home folder">🏠</button>
+        </div>
+        <div id="sf-drives" class="folder-drives"></div>
+        <div class="row sf-filter-row">
+          <input id="sf-filter" type="search" placeholder="Filter files and folders…" autocomplete="off" class="grow" />
+        </div>
+        <div id="sf-list" class="file-list sf-list"></div>
+        <pre id="sf-error" class="test-result hidden"></pre>
+        <div class="row modal-actions sf-actions">
+          <span id="sf-selected-info" class="sf-selected-info">Click files to select (double-click to attach immediately)</span>
+          <div class="row" style="gap:8px;">
+            <button type="button" class="btn" id="btn-sf-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="btn-sf-attach" disabled>Attach selected</button>
+          </div>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ───────── LLM / gufo conflict & auto-start dialog ───────── -->
+  <dialog id="dlg-gufo-conflict" class="modal gufo-conflict-modal">
+    <form method="dialog" id="gufo-conflict-form">
+      <header class="modal-head">
+        <h2 id="gufo-conflict-title">LLM server is not running</h2>
+        <button type="button" class="btn btn-ghost icon-btn" id="btn-gufo-close" aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <p id="gufo-conflict-msg" class="gufo-conflict-msg">
+          Another <code>gufo</code> process is currently running. Do you want to close the running process and start the LLM server?
+        </p>
+        <div id="gufo-conflict-list" class="gufo-proc-list"></div>
+        <div id="gufo-conflict-progress" class="gufo-progress hidden">
+          <span class="chat-loading-spinner" aria-hidden="true"></span>
+          <span id="gufo-progress-text" class="grow">Starting LLM server…</span>
+          <button type="button" class="btn sm" id="btn-gufo-logs">📺 View LLM Logs</button>
+        </div>
+        <pre id="gufo-conflict-error" class="test-result hidden"></pre>
+        <div class="row modal-actions">
+          <button type="button" class="btn" id="btn-gufo-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-gufo-confirm">Close process &amp; start LLM</button>
         </div>
       </div>
     </form>

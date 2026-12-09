@@ -223,6 +223,12 @@ export function initDb() {
   addConvCol('user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
   db.prepare("UPDATE conversations SET workdir = ? WHERE workdir IS NULL OR workdir = ''").run(DEFAULT_WORKDIR);
 
+  // Performance indexes for fast sidebar list and recent-turn pagination.
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_conversations_user_order ON conversations(user_id, pinned DESC, updated_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_messages_conv_role_id ON messages(conversation_id, role, id);
+  `);
+
   // Seed default settings (first run only).
   const setDefault = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   setDefault.run('api_base_url', process.env.OPENAI_BASE_URL || 'http://localhost:1234/v1');

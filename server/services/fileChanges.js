@@ -216,6 +216,30 @@ export function isNoopChange(row) {
   return before === after;
 }
 
+/** Lightweight change summary list for a conversation (optionally filtered to message ids >= minMessageId). */
+export function listConversationChanges(conversationId, { minMessageId = null } = {}) {
+  const rows = minMessageId != null
+    ? db.prepare('SELECT * FROM file_changes WHERE conversation_id = ? AND message_id >= ? ORDER BY id').all(conversationId, minMessageId)
+    : db.prepare('SELECT * FROM file_changes WHERE conversation_id = ? ORDER BY id').all(conversationId);
+  const changes = [];
+  for (const row of rows) {
+    if (isNoopChange(row)) continue;
+    const { added, removed } = changeStats(row.before_text, row.after_text);
+    changes.push({
+      id: row.id,
+      message_id: row.message_id,
+      path: row.path,
+      rel_path: row.rel_path || row.path,
+      before_exists: row.before_exists,
+      after_exists: row.after_exists,
+      added,
+      removed,
+      reverted_at: row.reverted_at
+    });
+  }
+  return changes;
+}
+
 /**
  * Revert one tracked file to its before state.
  * Returns a short human message. Throws on I/O problems.

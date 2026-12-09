@@ -2057,6 +2057,71 @@ Status: **done**.
 ### 2026-12-09 — Fix left panel UI/UX and add CPU/RAM/GPU/VRAM usage
 > "fix the left panel UI UX and add cpu/ram/gpu/gpu memory usage."
 
+Status: **done**.
+- **Live CPU / RAM / GPU / GPU Memory (VRAM) Telemetry (`server/services/systemMetrics.js`, `server/services/gpuTelemetry.py`, `server/routes/settings.js`, `server/index.js`)**:
+  - Added `GET /api/settings/system-metrics` returning live CPU %, thread count/model (`os.cpus()` tick delta), RAM used/total/% (`os.totalmem()` / `os.freemem()`), and GPU utilization % + VRAM used/total/% (via `nvidia-smi` on NVIDIA systems, or a persistent zero-dependency Python `ctypes` DXGI + Windows PDH helper `gpuTelemetry.py` on Windows for AMD Radeon / Intel / NVIDIA — ~13 ms per sample, 1.5 s cache, auto-stops after 45 s idle, cleaned up on shutdown via `stopSystemMetrics()`).
+- **Left Panel (`#sidebar`) UI/UX Redesign (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Upgraded sidebar width to `276px` (`#sidebar.collapsed { margin-left: -276px; }`), unified top brand/new-chat/search spacing, added leading search icon and one-click clear button (`#btn-clear-search`) plus helpful `"No chats match …"` empty state with Clear Search button.
+  - Replaced absolute-positioned pin/delete buttons with a flex layout (`.conv-main` + `.conv-actions`) so action icons never overlap chat titles or folder labels; added `Pinned` / `Recent` section headers with counts, active-chat left accent bar, clean folder subtitles, and touch-device visibility (`@media (hover: none)`).
+  - Added compact, collapsible **System** hardware usage card (`#sys-metrics`, persisted in `localStorage['risrigpt_sys_collapsed']`) displaying live 2×2 meters for **CPU**, **RAM**, **GPU** (with detected GPU short name badge), and **VRAM**, with tabular numerals, color-coded thresholds (`<70%`, `70–89%` amber, `>=90%` red), and automatic pause when the tab is hidden or sidebar is collapsed.
+  - Upgraded footer into a clean status bar (`● status` + `📺 Logs` pill) and a side-by-side 2-button bar (`⚙ Settings` | `🔄 Restart`).
+- **Verified**:
+  - `node --check` clean on `systemMetrics.js`, `settings.js`, `index.js`, `public/app.js`; `python -m py_compile server/services/gpuTelemetry.py` clean.
+  - Live telemetry check on `AMD Radeon(TM) 8060S Graphics` (32 threads, 31.65 GB RAM, 96.0 GB VRAM): ~13 ms warm sample latency.
+  - Headless Chrome screenshots verified dark 1400×900, light 1400×900, and mobile 390×844 drawer (`overflowX: false`, live `CPU` / `RAM` / `GPU` / `VRAM` bars populated cleanly, `PINNED` / `RECENT` sections aligned with zero overlap).
+  - `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/auth.mjs`: **38 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on port `3118`: **All checks passed**.
+- **Requires a server restart** when ready (running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Fix chat UI/UX, fix (+) menu UI/UX, and allow attaching files from server
+> "fix the chat ui ux. the feels clunky. 
+> also fix the (+) ui ux. allow to attach file from server as well."
+
+Status: **done**.
+- **Attach files from server (`server/routes/files.js`, `public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `POST /api/conversations/:id/fs/attach-server` (`{ path }`) preserving the security model: admins can browse the server disk (`/api/fs/browse`) and attach any readable file (automatically copied into `uploaded/` for images or workspace root for other files with collision-safe suffixes if outside the chat folder, or attached in-place if already inside); non-admins browse only their own chat workspace (`/api/conversations/:id/fs`) and cannot escape policy (`403`), and cross-user requests are rejected (`404`). Returns `{ entry, kind, mime, data_base64, source_path, copied }` (with `data_base64` populated for images `<= 12 MB` so vision models and image tools work immediately).
+  - Added `#dlg-server-file` Server File Picker modal with path bar, `Go` / `Up` / `Chat folder` / `Home` quick jumps, Windows drive pills, live filename filter, multi-select checkboxes + double-click instant attach, and `Attach (N)` confirmation.
+  - Updated `renderAttachments()` to show framed image thumbnails, video/file icons, size, and a `SERVER` badge, and updated `uploadAttachments()` so already-staged server files aren't re-uploaded.
+- **Redesigned `(+)` Popover (`#plus-menu`)**:
+  - Reordered sections so **Attach** (`Upload from device`, `Attach from server`, `Attach image by URL`) sits first with icon badges and subtitles, followed by **Chat settings** and a compact 2-column MCP server switch grid (`SETUP_MENU_ORDER` updated while preserving single-DOM-node `SETUP_INLINE_SECTIONS` movement).
+  - Compact `312px` width on blank chats (`data-split="1"`), `440px` full width on active chats, smooth pop animation, and `+` button accent tint + 45° rotation when open.
+- **Chat Area & Blank-Chat UI/UX Polish (`public/styles.css`)**:
+  - Polished `#chat-header` (full-width bottom divider, cohesive pill `.header-btn` / `.ai-title-btn`, crisp title focus).
+  - Tightened `.empty-setup-body` (sleek 38×22 switches, 36px desktop / 44px touch rows, full-width responsive 3-column `#pm-mcp-builtin` grid so zero built-in server names truncate).
+  - Refined transcript `.msg-head` (subtle `0.62` resting opacity, `1` on hover) and right-aligned `.msg.user .bubble` (`16px 16px 4px 16px` radius + subtle border).
+  - Upgraded `#composer` to an elevated docked card with crisp focus ring and moved `.toast` to `top: 64px` so notifications never cover attachment chips or the composer.
+- **Verified**:
+  - `node --check` clean on `server/routes/files.js`, `public/app.js`, `test/auth.mjs`.
+  - `test/auth.mjs`: **41 passed, 0 failed** (including 3 new `/attach-server` authorization checks: non-admin `403` outside workspace, cross-user `404`, admin `200` with workspace copy).
+  - `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on port `3127`: **All checks passed**.
+  - Headless Chrome screenshots verified blank chat + `(+)` (dark), active chat + `(+)` (dark & light), Server File Picker multi-select modal, attached server file chips with thumbnail + `SERVER` badge, and mobile `390×844` responsive popover.
+- **Requires a server restart** when ready (server-side `server/routes/files.js` changed; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Remember open chat on refresh and speed up loading conversations/messages
+> "of page refresh it does remeber the current open chat.
+> on opening a chat it takes a long time to load the messages and coversations"
+
+Status: **done**.
+- **Remember active chat across page refresh (`public/app.js`)**:
+  - Persists the open chat ID in per-user `localStorage` (`risrigpt_last_conv_id:<userId>`) and syncs URL hash (`#chat=<id>` via `history.replaceState`) on `openConversation()`, clears on delete/logout, and handles `hashchange`.
+  - On `afterLogin()`, restores `#chat=<id>` first, then saved `localStorage` ID (if present in `state.conversations`), falling back to `conversations[0].id`. Pre-fetches the saved chat's initial turns **in parallel** with `loadSettings`, `loadPrompts`, `loadConversations`, and `loadMcp` to eliminate cold-refresh waterfall latency.
+- **Root-cause speedups for conversations & large chats (`server/db.js`, `server/routes/conversations.js`, `server/services/context.js`, `server/services/fileChanges.js`, `server/index.js`, `server/routes/settings.js`, `public/app.js`, `public/styles.css`)**:
+  - **Offloaded inline base64 images**: In `data/app.db` (104.78 MB), 44.3 MB was base64 `data:` images inside `messages.image_url` (up to 14.25 MB in a single chat). `GET /api/conversations/:id` and `GET /api/conversations/:id/messages` now use SQL `CASE WHEN image_url LIKE 'data:%' THEN '__inline__' ELSE image_url END` so SQLite never reads multi-MB base64 overflow pages into JSON, rewriting them to `/api/conversations/:id/messages/:messageId/image` (ownership-checked, `Cache-Control: private, max-age=31536000, immutable`). `currentPromptTokens()` in `context.js` similarly checks `(image_url IS NOT NULL AND image_url != '') AS has_image` instead of reading raw base64 blobs.
+  - **Server-side recent-turn pagination & bundled file changes**: `GET /api/conversations/:id?limit_turns=4&include_changes=1` fetches only the latest turns using indexed queries (`idx_messages_conv_role_id`, `idx_conversations_user_order`) and bundles lightweight `file_changes` in one request (eliminating the sequential `/fs/changes` waterfall). Added `GET /api/conversations/:id/messages?before_id=...&limit_turns=...` (or `all=1`) for on-demand `"Load earlier"` / `"Load all"`. Backwards-compatible when `limit_turns` is omitted.
+  - **Faster sidebar list & gzip compression**: Rewrote `GET /api/conversations` with a single `LEFT JOIN system_prompts` (eliminating N+1 queries and omitting bulky `c.summary`), added zero-dependency `zlib.gzip` response compression for JSON > 1 KB in `server/index.js`, and lowered passive `/api/settings/health` timeout to 3 s so an unreachable AI server doesn't tie up a browser connection slot for 15 s.
+  - **Client render optimizations**: Eliminated O(N²) loops in `renderMessages()` via single-pass `buildRenderIndex()` (`toolResultByCallId`, `lastAssistantId`, `lastAssistantInTurnIds`, `priorUserByAssistantId`, `fileChangesByMsgId`), cancelled superseded fetches with `AbortController`, replaced double full-sidebar rebuilds with O(1) `highlightActiveConv()`, and showed a lightweight `.chat-loading` spinner instead of flashing/tearing down the blank-chat inline setup panel on every chat switch.
+- **Verified**:
+  - `node --check` clean on `server/db.js`, `server/index.js`, `server/routes/conversations.js`, `server/routes/settings.js`, `server/services/context.js`, `server/services/fileChanges.js`, `public/app.js`.
+  - Real 104.78 MB DB copy benchmark + Headless Chrome UI test:
+    - `GET /api/conversations` (62 chats): **8.3 ms**, **7.2 KB** gzip.
+    - Chat 203 (previously **14.25 MB** JSON): **15.9 ms** API, **27.3 KB** gzip (**534× smaller**), **56 ms** UI open; binary image endpoint returns `200` with `immutable` caching.
+    - Chat 151 (2,181 messages, previously **3.22 MB** JSON): **16.3 ms** API, **209.7 KB** gzip, **65 ms** UI open; `"Load +4 turns"` fetched 446 earlier messages cleanly (`263 -> 709`).
+    - Page reload (`location.reload()`) and bare `/` visit both restored chat `151` (`#chat=151`) automatically.
+  - `test/auth.mjs`: **44 passed, 0 failed** (including 3 new checks for paginated messages & cached image cross-user `404` isolation); `test/builtin-tools.mjs`: **59 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; isolated `test/e2e.mjs` on port `3126`: **All checks passed**.
+- **Requires a server restart** when ready (server-side changes; running port-3000 & LLM servers left untouched).
+
+### 2026-12-09 — Auto-start LLM or confirm closing running gufo process on new message
+> "on new message if any gufo process is not running, then  start llm server.  if any gufo process i running but not llm, then show a dialog to user that llm is not runing, do you want to close the running process and start llm."
+
 Status: **in progress**.
 
 ## Open watch list

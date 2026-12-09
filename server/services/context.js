@@ -467,7 +467,14 @@ function currentPromptTokens(conversation, summarizedUpto) {
   const msgs = [];
   if (conversation.summary) msgs.push({ role: 'system', content: conversation.summary });
   const rows = db
-    .prepare('SELECT role, content, image_url, tool_calls, tool_call_id, error FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id')
+    .prepare(
+      `SELECT role, content,
+              (image_url IS NOT NULL AND image_url != '') AS has_image,
+              tool_calls, tool_call_id, error
+       FROM messages
+       WHERE conversation_id = ? AND id > ?
+       ORDER BY id`
+    )
     .all(conversation.id, summarizedUpto || 0);
   const liveIds = new Set();
   for (const r of rows) {
@@ -475,7 +482,7 @@ function currentPromptTokens(conversation, summarizedUpto) {
     if (r.error && !(r.content || '').trim() && !r.tool_calls) continue;
     if (r.role === 'tool') { if (r.tool_call_id && liveIds.has(r.tool_call_id)) msgs.push({ role: 'tool', content: r.content || '' }); continue; }
     const m = { role: r.role, content: r.content || '' };
-    if (r.image_url) m.image_url = r.image_url;
+    if (r.has_image) m.image_url = '1';
     if (r.role === 'assistant' && r.tool_calls) {
       try {
         const tcs = typeof r.tool_calls === 'string' ? JSON.parse(r.tool_calls) : r.tool_calls;

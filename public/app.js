@@ -29,6 +29,8 @@ const state = {
   mcp: [],
   currentId: null,
   messages: [],
+  pagination: null,
+  loadingConv: false,
   fileChanges: [],
   streaming: false,
   abort: null,
@@ -43,6 +45,47 @@ const state = {
   messageQueue: [],
   backgroundTasks: []
 };
+
+let openConvAbort = null;
+let renderIndex = null;
+
+function lastConvStorageKey() {
+  return `risrigpt_last_conv_id:${state.currentUser?.id ?? 'local'}`;
+}
+
+function saveActiveConvId(id) {
+  try {
+    const key = lastConvStorageKey();
+    if (id) localStorage.setItem(key, String(id));
+    else localStorage.removeItem(key);
+  } catch { /* storage disabled */ }
+  try {
+    const wantHash = id ? `#chat=${id}` : '';
+    if (window.location.hash !== wantHash) {
+      history.replaceState(null, '', wantHash || (window.location.pathname + window.location.search));
+    }
+  } catch { /* ignore */ }
+}
+
+function readSavedConvId() {
+  const m = /^#chat=(\d+)$/.exec(window.location.hash || '');
+  if (m) return Number(m[1]);
+  try {
+    const raw = localStorage.getItem(lastConvStorageKey());
+    const n = Number(raw);
+    if (Number.isInteger(n) && n > 0) return n;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function highlightActiveConv(id) {
+  const list = $('#conv-list');
+  if (!list) return;
+  for (const row of list.querySelectorAll('.conv-item')) {
+    const rowId = Number(row.dataset.convId);
+    row.classList.toggle('active', rowId === id);
+  }
+}
 
 // Interval id for the running-generations poll (started once after login).
 let authPollTimer = null;
@@ -264,37 +307,57 @@ function toggleSidebar(force) {
     $('#sidebar').classList.toggle('collapsed', force ?? undefined);
     $('#sidebar-backdrop').classList.add('hidden');
     app.classList.remove('sidebar-open');
+    if (!$('#sidebar').classList.contains('collapsed')) refreshSystemMetrics();
   }
 }
 
 function renderConvList() {
   const list = $('#conv-list');
   list.innerHTML = '';
+  const clearBtn = $('#btn-clear-search');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !state.search);
+
   const q = state.search.trim().toLowerCase();
   const items = state.conversations.filter(
     (c) => !q || (c.title || '').toLowerCase().includes(q) || (c.preview || '').toLowerCase().includes(q)
   );
-  // Pinned chats first. Stable, so the server's recency order holds within each
-  // group; needed because a brand-new chat is unshifted to the top locally.
-  items.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
   if (!items.length) {
-    list.append(el('div', { class: 'muted', style: 'padding:12px 10px;font-size:13px' }, 'No conversations yet.'));
+    if (q) {
+      list.append(el('div', { class: 'conv-empty' },
+        el('span', {}, `No chats match "${state.search.trim()}".`),
+        el('button', {
+          type: 'button',
+          class: 'btn sm',
+          onclick: () => {
+            state.search = '';
+            const inp = $('#conv-search');
+            if (inp) { inp.value = ''; inp.focus(); }
+            renderConvList();
+          }
+        }, 'Clear search')
+      ));
+    } else {
+      list.append(el('div', { class: 'conv-empty' }, 'No conversations yet.'));
+    }
     return;
   }
-  for (const c of items) {
+
+  const pinned = items.filter((c) => !!c.pinned);
+  const recent = items.filter((c) => !c.pinned);
+
+  const appendRow = (c) => {
     const running = runningIds.has(c.id);
     const title = c.title || 'Untitled';
-    const item = el(
-      'div',
-      {
-        class: `conv-item${c.id === state.currentId ? ' active' : ''}`,
-        onclick: () => openConversation(c.id)
-      },
+    const main = el('div', { class: 'conv-main' },
       el('div', { class: 'conv-title' },
         el('span', { class: 'conv-title-text', title }, title),
-        running ? el('span', { class: 'conv-spinner', title: 'Generating…', 'aria-label': 'Generating…' }) : null),
-      c.workdir ? el('div', { class: 'conv-path', title: c.workdir }, `📂 ${shortPath(c.workdir)}`) : null,
+        running ? el('span', { class: 'conv-spinner', title: 'Generating…', 'aria-label': 'Generating…' }) : null
+      ),
+      c.workdir ? el('div', { class: 'conv-path', title: c.workdir }, shortPath(c.workdir)) : null
+    );
+    const actions = el('div', { class: 'conv-actions' },
       el('button', {
+        type: 'button',
         class: `conv-pin${c.pinned ? ' on' : ''}`,
         title: c.pinned ? 'Unpin conversation' : 'Pin to top',
         'aria-label': c.pinned ? 'Unpin conversation' : 'Pin to top',
@@ -304,16 +367,167 @@ function renderConvList() {
         }
       }, c.pinned ? '📌' : '📍'),
       el('button', {
+        type: 'button',
         class: 'conv-del',
         title: 'Delete conversation',
+        'aria-label': 'Delete conversation',
         onclick: (ev) => {
           ev.stopPropagation();
           deleteConversation(c.id);
         }
       }, '🗑')
     );
-    list.append(item);
+    list.append(el('div', {
+      class: `conv-item${c.id === state.currentId ? ' active' : ''}`,
+      'data-conv-id': String(c.id),
+      onclick: () => openConversation(c.id)
+    }, main, actions));
+  };
+
+  if (pinned.length) {
+    list.append(el('div', { class: 'conv-group-label' },
+      el('span', {}, 'Pinned'),
+      el('span', { class: 'conv-group-count' }, String(pinned.length))
+    ));
+    for (const c of pinned) appendRow(c);
   }
+  if (recent.length) {
+    if (pinned.length) {
+      list.append(el('div', { class: 'conv-group-label' },
+        el('span', {}, 'Recent'),
+        el('span', { class: 'conv-group-count' }, String(recent.length))
+      ));
+    }
+    for (const c of recent) appendRow(c);
+  }
+}
+
+/* ───────────────────────── Live System Telemetry ───────────────────────── */
+let sysMetricsTimer = null;
+let sysMetricsInFlight = false;
+
+function fmtGbShort(bytes) {
+  const gb = Number(bytes) / (1024 ** 3);
+  if (!Number.isFinite(gb) || gb < 0) return '0';
+  return gb >= 99.5 ? `${Math.round(gb)}` : (gb >= 10 ? gb.toFixed(1) : gb.toFixed(1));
+}
+
+function setSysBar(elBar, pct, baseCls) {
+  if (!elBar) return;
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  elBar.style.width = `${clamped.toFixed(1)}%`;
+  elBar.classList.remove('is-warn', 'is-high', 'is-ram', 'is-gpu', 'is-vram');
+  if (baseCls) elBar.classList.add(baseCls);
+  if (clamped >= 90) elBar.classList.add('is-high');
+  else if (clamped >= 70) elBar.classList.add('is-warn');
+}
+
+function renderSystemMetrics(m) {
+  if (!m) return;
+  const cpuPct = Math.round(Number(m.cpu?.percent) || 0);
+  const cpuVal = $('#sys-cpu-val');
+  if (cpuVal) cpuVal.textContent = `${cpuPct}%`;
+  setSysBar($('#sys-cpu-bar'), m.cpu?.percent, '');
+  const cpuTile = $('#sys-tile-cpu');
+  if (cpuTile) {
+    const model = m.cpu?.model ? ` · ${m.cpu.model}` : '';
+    cpuTile.title = `CPU: ${m.cpu?.percent ?? 0}% (${m.cpu?.cores || '?'} threads${model})`;
+  }
+
+  const ramUsedGb = fmtGbShort(m.ram?.used_bytes);
+  const ramTotalGb = fmtGbShort(m.ram?.total_bytes);
+  const ramVal = $('#sys-ram-val');
+  if (ramVal) ramVal.textContent = `${ramUsedGb}/${ramTotalGb}G`;
+  setSysBar($('#sys-ram-bar'), m.ram?.percent, 'is-ram');
+  const ramTile = $('#sys-tile-ram');
+  if (ramTile) ramTile.title = `RAM: ${ramUsedGb} / ${ramTotalGb} GB (${m.ram?.percent ?? 0}%)`;
+
+  const gpu = m.gpu || {};
+  const gpuTag = $('#sys-gpu-name');
+  const gpuTile = $('#sys-tile-gpu');
+  const vramTile = $('#sys-tile-vram');
+  if (gpu.available) {
+    if (gpuTag) {
+      gpuTag.textContent = gpu.short_name || gpu.name || 'GPU';
+      gpuTag.title = gpu.name || gpu.short_name || 'GPU';
+    }
+    const gpuPct = Math.round(Number(gpu.utilization_percent) || 0);
+    const gpuVal = $('#sys-gpu-val');
+    if (gpuVal) gpuVal.textContent = `${gpuPct}%`;
+    setSysBar($('#sys-gpu-bar'), gpu.utilization_percent, 'is-gpu');
+    if (gpuTile) {
+      gpuTile.classList.remove('is-na');
+      const temp = gpu.temperature_c != null ? ` · ${gpu.temperature_c}°C` : '';
+      gpuTile.title = `${gpu.name || 'GPU'}: ${gpu.utilization_percent ?? 0}%${temp}`;
+    }
+
+    const vUsed = fmtGbShort(gpu.vram_used_bytes);
+    const vTot = fmtGbShort(gpu.vram_total_bytes);
+    const vramVal = $('#sys-vram-val');
+    if (vramVal) vramVal.textContent = gpu.vram_total_bytes > 0 ? `${vUsed}/${vTot}G` : `${vUsed}G`;
+    setSysBar($('#sys-vram-bar'), gpu.vram_percent, 'is-vram');
+    if (vramTile) {
+      vramTile.classList.remove('is-na');
+      const sharedInfo = gpu.shared_used_bytes > 0 ? ` (+${fmtGbShort(gpu.shared_used_bytes)} GB shared)` : '';
+      vramTile.title = `GPU Memory: ${vUsed} / ${vTot} GB (${gpu.vram_percent ?? 0}%)${sharedInfo}`;
+    }
+  } else {
+    if (gpuTag) gpuTag.textContent = '';
+    if ($('#sys-gpu-val')) $('#sys-gpu-val').textContent = 'N/A';
+    if ($('#sys-vram-val')) $('#sys-vram-val').textContent = 'N/A';
+    setSysBar($('#sys-gpu-bar'), 0, 'is-gpu');
+    setSysBar($('#sys-vram-bar'), 0, 'is-vram');
+    gpuTile?.classList.add('is-na');
+    vramTile?.classList.add('is-na');
+  }
+}
+
+async function refreshSystemMetrics() {
+  if (!state.currentUser || document.hidden || sysMetricsInFlight) return;
+  const card = $('#sys-metrics');
+  if (card?.classList.contains('is-collapsed')) return;
+  if ($('#sidebar')?.classList.contains('collapsed') && !isMobile()) return;
+  sysMetricsInFlight = true;
+  try {
+    const data = await api('/settings/system-metrics', { __noAuthGate: true });
+    renderSystemMetrics(data);
+  } catch { /* ignore transient telemetry errors */ }
+  finally {
+    sysMetricsInFlight = false;
+  }
+}
+
+function startSystemMetricsPolling() {
+  if (sysMetricsTimer) return;
+  refreshSystemMetrics();
+  sysMetricsTimer = setInterval(refreshSystemMetrics, 2500);
+}
+
+function stopSystemMetricsPolling() {
+  if (sysMetricsTimer) {
+    clearInterval(sysMetricsTimer);
+    sysMetricsTimer = null;
+  }
+}
+
+function initSystemMetricsCard() {
+  const card = $('#sys-metrics');
+  const toggle = $('#sys-metrics-toggle');
+  if (!card || !toggle) return;
+  try {
+    const collapsed = localStorage.getItem('risrigpt_sys_collapsed') === '1';
+    card.classList.toggle('is-collapsed', collapsed);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+  } catch {}
+  toggle.addEventListener('click', () => {
+    const collapsed = card.classList.toggle('is-collapsed');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    try { localStorage.setItem('risrigpt_sys_collapsed', collapsed ? '1' : '0'); } catch {}
+    if (!collapsed) refreshSystemMetrics();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.currentUser) refreshSystemMetrics();
+  });
 }
 
 /** Pin/unpin a chat. Pinned chats sort above the rest in the sidebar. */
@@ -346,6 +560,8 @@ async function deleteConversation(id) {
   if (state.currentId === id) {
     state.currentId = null;
     state.messages = [];
+    state.pagination = null;
+    saveActiveConvId(null);
     renderMessages();
     renderChatOptions();
     updateContextMeterFromMessages();
@@ -365,6 +581,7 @@ async function newConversation() {
   clearAttachments();
   clearQuestionPrompts();
   state.messages = [];
+  state.pagination = null;
   state.fileChanges = [];
   visibleUserTurns = INITIAL_USER_TURNS;
   renderMessages();
@@ -382,10 +599,17 @@ async function newConversation() {
   $('#input').focus();
 }
 
-async function openConversation(id) {
+async function openConversation(id, opts = {}) {
+  id = Number(id);
   // Save unsent draft from the previous conversation so it doesn't bleed into the new one
   if (state.currentId && state.currentId !== id) {
     chatDrafts.set(state.currentId, $('#input').value);
+  }
+
+  // Cancel any stale in-flight conversation fetch so rapid switching stays snappy
+  if (openConvAbort) {
+    try { openConvAbort.abort(); } catch { /* ignore */ }
+    openConvAbort = null;
   }
 
   // Switching away must NOT stop the generation — just detach the viewer.
@@ -398,17 +622,13 @@ async function openConversation(id) {
 
   if (isMobile()) toggleSidebar(false);
   state.currentId = id;
+  saveActiveConvId(id);
   visibleUserTurns = INITIAL_USER_TURNS;
 
   // Restore draft for this conversation (or blank) and clear attachments
   $('#input').value = chatDrafts.get(id) || '';
   autoresize();
   clearAttachments();
-
-  // Clear messages array and DOM immediately so old chat content does not linger while loading
-  state.messages = [];
-  state.fileChanges = [];
-  renderMessages();
 
   // Optimistically set title & controls from sidebar cached state
   const cached = state.conversations.find((c) => c.id === id);
@@ -417,30 +637,58 @@ async function openConversation(id) {
     $('#sel-prompt').value = cached.prompt_id ?? '';
     if ($('#sel-effort')) $('#sel-effort').value = cached.reasoning_effort || state.settings.reasoning_effort || 'auto';
   }
-  renderConvList();
+  highlightActiveConv(id);
+
+  // Clear old messages immediately. If we know this chat already has messages,
+  // show a lightweight loading indicator instead of flashing & tearing down the
+  // blank-chat inline setup panel while the fetch is in flight.
+  state.messages = [];
+  state.pagination = null;
+  state.fileChanges = [];
+  const expectMessages = !cached || (cached.message_count ?? 1) > 0;
+  state.loadingConv = expectMessages;
+  renderMessages();
   updateChatSub();
 
+  const ac = new AbortController();
+  openConvAbort = ac;
   let conv;
   try {
-    conv = await api(`/conversations/${id}`);
+    if (opts.prefetched) {
+      conv = await opts.prefetched;
+    } else {
+      conv = await api(`/conversations/${id}?limit_turns=${INITIAL_USER_TURNS}&include_changes=1`, { signal: ac.signal });
+    }
   } catch (e) {
+    if (e?.name === 'AbortError' || state.currentId !== id) return;
+    state.loadingConv = false;
+    renderMessages();
     toast(`Failed to load chat: ${e.message}`, true);
     return;
+  } finally {
+    if (openConvAbort === ac) openConvAbort = null;
   }
 
   // Another conversation may have been opened while this fetch was in flight.
   // Bail out so a slow response for a chat we navigated away from doesn't
   // overwrite the one now on screen.
   if (state.currentId !== id) return;
+  state.loadingConv = false;
   state.messages = conv.messages || [];
-  state.fileChanges = await fetchFileChanges(id);
+  state.pagination = conv.pagination || null;
+  state.fileChanges = Array.isArray(conv.file_changes) ? conv.file_changes : await fetchFileChanges(id);
   if (state.currentId !== id) return;
   const c = current();
-  if (c) Object.assign(c, conv);
+  if (c) {
+    const prevTitle = c.title;
+    Object.assign(c, conv);
+    if (conv.pagination) c.message_count = conv.pagination.total_messages;
+    if (prevTitle !== c.title) renderConvList();
+    else highlightActiveConv(id);
+  }
   $('#chat-title').value = conv.title || 'New chat';
   $('#sel-prompt').value = conv.prompt_id ?? '';
   if ($('#sel-effort')) $('#sel-effort').value = conv.reasoning_effort || state.settings.reasoning_effort || 'auto';
-  renderConvList();
   renderMessages();
   updateChatSub();
   renderChatOptions();
@@ -452,13 +700,62 @@ async function openConversation(id) {
   loadPendingQuestions(id);
 }
 
+async function loadEarlierMessages(loadAll = false, btn = null) {
+  const convId = state.currentId;
+  if (!convId || !state.pagination?.has_more) return;
+  const beforeId = state.pagination.earliest_id || state.messages[0]?.id;
+  if (!beforeId) return;
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Loading…';
+  }
+  try {
+    const qs = loadAll
+      ? `before_id=${beforeId}&all=1&include_changes=1`
+      : `before_id=${beforeId}&limit_turns=${USER_TURNS_STEP}&include_changes=1`;
+    const r = await api(`/conversations/${convId}/messages?${qs}`);
+    if (state.currentId !== convId) return;
+    const older = Array.isArray(r.messages) ? r.messages : [];
+    if (older.length) {
+      const existingIds = new Set(state.messages.map((m) => m.id));
+      const fresh = older.filter((m) => !existingIds.has(m.id));
+      state.messages = [...fresh, ...state.messages];
+      const addedTurns = fresh.filter((m) => m.role === 'user').length;
+      visibleUserTurns = loadAll
+        ? state.messages.filter((m) => m.role === 'user').length + 100
+        : visibleUserTurns + Math.max(addedTurns, USER_TURNS_STEP);
+    }
+    if (Array.isArray(r.file_changes) && r.file_changes.length) {
+      const seenChangeIds = new Set((state.fileChanges || []).map((c) => c.id));
+      const freshChanges = r.file_changes.filter((c) => !seenChangeIds.has(c.id));
+      state.fileChanges = [...freshChanges, ...(state.fileChanges || [])];
+    }
+    state.pagination = {
+      ...(state.pagination || {}),
+      ...(r.pagination || {}),
+      earliest_id: state.messages.length ? state.messages[0].id : beforeId
+    };
+    renderMessages(true);
+    updateChatSub();
+  } catch (e) {
+    toast(`Failed to load earlier messages: ${e.message}`, true);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
 function updateChatSub() {
   const c = current();
   const parts = [];
   if (c) {
     if (c.prompt_name) parts.push(c.prompt_name);
-    const n = state.messages.length;
-    if (n) parts.push(`${n} message${n === 1 ? '' : 's'}`);
+    const n = state.loadingConv
+      ? (c.message_count || 0)
+      : state.messages.length + (state.pagination?.hidden_messages || 0);
+    if (n) parts.push(`${n.toLocaleString()} message${n === 1 ? '' : 's'}`);
   } else {
     parts.push('no conversation selected');
   }
@@ -714,10 +1011,47 @@ async function setChatOption(patch) {
 }
 
 // How many recent user turns to display initially before showing the "Load earlier" banner.
-const INITIAL_USER_TURNS = 2;
+const INITIAL_USER_TURNS = 4;
 // How many additional user turns to load each time the user clicks "Load earlier".
-const USER_TURNS_STEP = 2;
+const USER_TURNS_STEP = 4;
 let visibleUserTurns = INITIAL_USER_TURNS;
+
+function buildRenderIndex(msgs, fileChanges) {
+  const toolResultByCallId = new Map();
+  let lastAssistantId = -1;
+  const lastAssistantInTurnIds = new Set();
+  const priorUserByAssistantId = new Map();
+  let currentUser = null;
+  let lastAssistantInCurTurn = null;
+
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (m.role === 'tool' && m.tool_call_id) {
+      toolResultByCallId.set(m.tool_call_id, m);
+    } else if (m.role === 'user') {
+      if (lastAssistantInCurTurn) lastAssistantInTurnIds.add(lastAssistantInCurTurn.id);
+      currentUser = m;
+      lastAssistantInCurTurn = null;
+    } else if (m.role === 'assistant') {
+      if (m.id > lastAssistantId) lastAssistantId = m.id;
+      lastAssistantInCurTurn = m;
+      if (currentUser) priorUserByAssistantId.set(m.id, currentUser);
+    }
+  }
+  if (lastAssistantInCurTurn) lastAssistantInTurnIds.add(lastAssistantInCurTurn.id);
+
+  const fileChangesByMsgId = new Map();
+  for (const fc of fileChanges || []) {
+    let arr = fileChangesByMsgId.get(fc.message_id);
+    if (!arr) {
+      arr = [];
+      fileChangesByMsgId.set(fc.message_id, arr);
+    }
+    arr.push(fc);
+  }
+
+  return { toolResultByCallId, lastAssistantId, lastAssistantInTurnIds, priorUserByAssistantId, fileChangesByMsgId };
+}
 
 function renderMessages(preserveScroll = false) {
   const prevScrollHeight = $('#messages')?.scrollHeight || 0;
@@ -735,6 +1069,15 @@ function renderMessages(preserveScroll = false) {
   if (!state.currentId) {
     box.append($('#empty-state') || buildEmptyState());
     $('#empty-state').classList.remove('hidden');
+    const rail = $('#pill-rail');
+    if (rail) { rail.innerHTML = ''; rail.classList.add('hidden'); }
+    return;
+  }
+  if (state.loadingConv) {
+    box.append(el('div', { class: 'chat-loading' },
+      el('span', { class: 'chat-loading-spinner', 'aria-hidden': 'true' }),
+      el('span', {}, 'Loading messages…')
+    ));
     const rail = $('#pill-rail');
     if (rail) { rail.innerHTML = ''; rail.classList.add('hidden'); }
     return;
@@ -759,47 +1102,65 @@ function renderMessages(preserveScroll = false) {
     if (rail) { rail.innerHTML = ''; rail.classList.add('hidden'); }
     return;
   }
-  // User-turn based paging: display the most recent user messages + replies,
-  // with an expandable banner to load earlier turns in parts (or all at once).
-  const userIndices = [];
-  for (let i = 0; i < msgs.length; i++) {
-    if (msgs[i].role === 'user') userIndices.push(i);
-  }
-  const totalTurns = userIndices.length;
-  let startIndex = 0;
-  let hiddenTurns = 0;
-  if (totalTurns > visibleUserTurns && visibleUserTurns > 0) {
-    startIndex = userIndices[totalTurns - visibleUserTurns];
-    hiddenTurns = totalTurns - visibleUserTurns;
-  }
 
-  if (startIndex > 0) {
-    const hiddenMsgs = startIndex;
-    const nextStep = Math.min(USER_TURNS_STEP, hiddenTurns);
-    const stepLabel = nextStep === 1 ? "1 turn" : `${nextStep} turns`;
-    const banner = el('div', { class: 'load-earlier-banner' },
-      el('span', { class: 'load-earlier-info' }, `${hiddenTurns} earlier turn${hiddenTurns === 1 ? '' : 's'} (${hiddenMsgs} message${hiddenMsgs === 1 ? '' : 's'}) hidden`),
-      el('div', { class: 'load-earlier-actions' },
-        el('button', {
-          class: 'btn btn-sm load-earlier-btn',
-          onclick: () => {
-            visibleUserTurns += USER_TURNS_STEP;
-            renderMessages(true);
-          }
-        }, `📜 Load +${stepLabel}`),
-        el('button', {
-          class: 'btn btn-sm btn-ghost load-earlier-all',
-          onclick: () => {
-            visibleUserTurns = totalTurns;
-            renderMessages(true);
-          }
-        }, `Load all (${totalTurns})`)
-      )
-    );
-    box.append(banner);
-    appendMessagesGrouped(box, msgs, startIndex);
-  } else {
-    appendMessagesGrouped(box, msgs, 0);
+  renderIndex = buildRenderIndex(msgs, state.fileChanges);
+  try {
+    // User-turn based paging: display the most recent user messages + replies,
+    // with an expandable banner to load earlier turns (from memory or server).
+    const userIndices = [];
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i].role === 'user') userIndices.push(i);
+    }
+    const loadedTurns = userIndices.length;
+    let startIndex = 0;
+    let clientHiddenTurns = 0;
+    if (loadedTurns > visibleUserTurns && visibleUserTurns > 0) {
+      startIndex = userIndices[loadedTurns - visibleUserTurns];
+      clientHiddenTurns = loadedTurns - visibleUserTurns;
+    }
+    const serverHiddenTurns = state.pagination?.has_more ? (state.pagination.hidden_turns || 0) : 0;
+    const serverHiddenMsgs = state.pagination?.has_more ? (state.pagination.hidden_messages || 0) : 0;
+    const totalHiddenTurns = clientHiddenTurns + serverHiddenTurns;
+    const totalHiddenMsgs = startIndex + serverHiddenMsgs;
+    const totalTurns = loadedTurns + serverHiddenTurns;
+
+    if (totalHiddenMsgs > 0) {
+      const nextStep = Math.min(USER_TURNS_STEP, Math.max(1, totalHiddenTurns));
+      const stepLabel = nextStep === 1 ? '1 turn' : `${nextStep} turns`;
+      const banner = el('div', { class: 'load-earlier-banner' },
+        el('span', { class: 'load-earlier-info' }, `${totalHiddenTurns} earlier turn${totalHiddenTurns === 1 ? '' : 's'} (${totalHiddenMsgs.toLocaleString()} message${totalHiddenMsgs === 1 ? '' : 's'}) hidden`),
+        el('div', { class: 'load-earlier-actions' },
+          el('button', {
+            class: 'btn btn-sm load-earlier-btn',
+            onclick: (e) => {
+              if (clientHiddenTurns > 0) {
+                visibleUserTurns += USER_TURNS_STEP;
+                renderMessages(true);
+              } else {
+                loadEarlierMessages(false, e.currentTarget);
+              }
+            }
+          }, `📜 Load +${stepLabel}`),
+          el('button', {
+            class: 'btn btn-sm btn-ghost load-earlier-all',
+            onclick: (e) => {
+              if (state.pagination?.has_more) {
+                loadEarlierMessages(true, e.currentTarget);
+              } else {
+                visibleUserTurns = totalTurns;
+                renderMessages(true);
+              }
+            }
+          }, `Load all (${totalTurns})`)
+        )
+      );
+      box.append(banner);
+      appendMessagesGrouped(box, msgs, startIndex);
+    } else {
+      appendMessagesGrouped(box, msgs, 0);
+    }
+  } finally {
+    renderIndex = null;
   }
   if (preserveScroll) {
     const newScrollHeight = box.scrollHeight;
@@ -957,7 +1318,7 @@ function buildEmptyState() {
  * so there is still a single copy of every control and no state to sync; the
  * same nodes go back into the menu as soon as the chat has content. */
 const SETUP_INLINE_SECTIONS = ['chat-options', 'pm-mcp-tools', 'pm-mcp-builtin', 'pm-mcp-custom'];
-const SETUP_MENU_ORDER = ['pm-mcp-tools', 'pm-mcp-builtin', 'pm-mcp-custom', 'pm-attach', 'chat-options', 'image-url-row'];
+const SETUP_MENU_ORDER = ['pm-attach', 'image-url-row', 'chat-options', 'pm-mcp-tools', 'pm-mcp-builtin', 'pm-mcp-custom'];
 
 function attachInlinePlus(empty) {
   const menu = $('#plus-menu');
@@ -1155,7 +1516,9 @@ function renderMessage(m) {
     // not repeated after intermediate tool-call assistant steps.
     if (isLastAssistantInTurn(m)) {
       const userMsg = priorUserMessage(m);
-      const changes = (state.fileChanges || []).filter((c) => (userMsg ? c.message_id === userMsg.id : false));
+      const changes = userMsg
+        ? (renderIndex ? (renderIndex.fileChangesByMsgId.get(userMsg.id) || []) : (state.fileChanges || []).filter((c) => c.message_id === userMsg.id))
+        : [];
       if (changes.length) body.append(fileChangeList(changes));
     }
   }
@@ -1754,6 +2117,7 @@ function toolNameForCall(callId) {
 /** The stored tool-result row (if any) for a call id — merged into its chip. */
 function toolResultForCall(callId) {
   if (!callId) return null;
+  if (renderIndex) return renderIndex.toolResultByCallId.get(callId) || null;
   return state.messages.find((m) => m.role === 'tool' && m.tool_call_id === callId) || null;
 }
 
@@ -3028,6 +3392,205 @@ async function browseFolder(p) {
   }
 }
 
+/* ───────────────────────── Server File Attachment Picker ───────────────────────── */
+const serverFilePicker = {
+  path: '',
+  parent: null,
+  home: '',
+  drives: [],
+  entries: [],
+  selected: new Map(), // absPath -> entry
+  filter: '',
+  adminMode: false
+};
+
+function serverFileError(msg) {
+  const elErr = $('#sf-error');
+  if (!elErr) return;
+  elErr.textContent = msg || '';
+  elErr.classList.toggle('hidden', !msg);
+}
+
+function updateServerFileSelectionUi() {
+  const count = serverFilePicker.selected.size;
+  const info = $('#sf-selected-info');
+  const btn = $('#btn-sf-attach');
+  if (info) {
+    if (!count) info.textContent = 'Click files to select (double-click to attach immediately)';
+    else if (count === 1) {
+      const only = [...serverFilePicker.selected.values()][0];
+      info.textContent = `1 file selected: ${only.name}`;
+    } else {
+      info.textContent = `${count} files selected`;
+    }
+  }
+  if (btn) {
+    btn.disabled = count === 0;
+    btn.textContent = count > 0 ? `Attach (${count})` : 'Attach selected';
+  }
+}
+
+function renderServerFileList() {
+  const list = $('#sf-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const q = serverFilePicker.filter.trim().toLowerCase();
+  const visible = (serverFilePicker.entries || []).filter(
+    (e) => !q || (e.name || '').toLowerCase().includes(q)
+  );
+  if (!visible.length) {
+    list.append(el('div', { class: 'muted', style: 'padding:16px;text-align:center;' },
+      q ? `No matches for "${serverFilePicker.filter.trim()}"` : 'Empty folder'
+    ));
+    updateServerFileSelectionUi();
+    return;
+  }
+
+  for (const e of visible) {
+    if (e.dir) {
+      list.append(el('div', {
+        class: 'sf-row is-dir',
+        onclick: () => browseServerFiles(e.path)
+      },
+      el('span', { class: 'sf-row-ico' }, '📁'),
+      el('span', { class: 'sf-row-name', title: e.path }, e.name),
+      el('span', { class: 'sf-row-meta' }, 'folder')));
+    } else {
+      const checked = serverFilePicker.selected.has(e.path);
+      const isImg = PREVIEW_IMAGE.test(e.name || '');
+      const isVid = PREVIEW_VIDEO.test(e.name || '');
+      const ico = isImg ? '🖼️' : isVid ? '🎬' : '📄';
+      const chk = el('input', { type: 'checkbox', class: 'sf-row-chk', tabindex: '-1' });
+      chk.checked = checked;
+      list.append(el('div', {
+        class: `sf-row is-file${checked ? ' is-selected' : ''}`,
+        onclick: () => {
+          if (serverFilePicker.selected.has(e.path)) serverFilePicker.selected.delete(e.path);
+          else serverFilePicker.selected.set(e.path, e);
+          renderServerFileList();
+        },
+        ondblclick: async () => {
+          serverFilePicker.selected.set(e.path, e);
+          await attachSelectedServerFiles();
+        }
+      },
+      chk,
+      el('span', { class: 'sf-row-ico' }, ico),
+      el('span', { class: 'sf-row-name', title: e.path }, e.name),
+      el('span', { class: 'sf-row-meta' }, e.size != null ? fmtSize(e.size) : '')));
+    }
+  }
+  updateServerFileSelectionUi();
+}
+
+async function browseServerFiles(dirPath = '') {
+  serverFileError('');
+  try {
+    let r;
+    if (serverFilePicker.adminMode) {
+      const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : '';
+      r = await api(`/fs/browse${qs}`);
+      serverFilePicker.drives = r.drives || [];
+      serverFilePicker.home = r.home || '';
+    } else {
+      if (!state.currentId) await newConversation();
+      const qs = dirPath ? `?path=${encodeURIComponent(dirPath)}` : '';
+      r = await api(`/conversations/${state.currentId}/fs${qs}`);
+      serverFilePicker.drives = [];
+      serverFilePicker.home = r.root || '';
+    }
+    serverFilePicker.path = r.path || '';
+    serverFilePicker.parent = r.parent || null;
+    serverFilePicker.entries = r.entries || [];
+    const pathInp = $('#sf-path');
+    if (pathInp) pathInp.value = serverFilePicker.path;
+    const drivesEl = $('#sf-drives');
+    if (drivesEl) {
+      drivesEl.innerHTML = '';
+      for (const d of serverFilePicker.drives) {
+        drivesEl.append(el('button', {
+          type: 'button',
+          class: 'btn sm',
+          onclick: () => browseServerFiles(d.path)
+        }, d.name));
+      }
+      drivesEl.classList.toggle('hidden', !serverFilePicker.drives.length);
+    }
+    renderServerFileList();
+  } catch (e) {
+    serverFileError(e.message || 'Could not list folder');
+  }
+}
+
+async function openServerFilePicker() {
+  setPlusMenu(false);
+  if (!state.currentId) await newConversation();
+  const c = current();
+  serverFilePicker.adminMode = !!state.currentUser?.is_admin;
+  serverFilePicker.selected.clear();
+  serverFilePicker.filter = '';
+  const filterInp = $('#sf-filter');
+  if (filterInp) filterInp.value = '';
+  const sub = $('#sf-subtitle');
+  if (sub) {
+    sub.textContent = serverFilePicker.adminMode
+      ? 'Pick one or more files from the server disk to attach to this chat. Files outside the working folder are copied into the workspace automatically.'
+      : 'Pick one or more files from this chat\'s working folder to attach to your message.';
+  }
+  const homeBtn = $('#btn-sf-home');
+  if (homeBtn) homeBtn.classList.toggle('hidden', !serverFilePicker.adminMode);
+  serverFileError('');
+  openModal('#dlg-server-file');
+  await browseServerFiles(serverFilePicker.adminMode ? (c?.workdir || '') : '');
+}
+
+async function attachSelectedServerFiles() {
+  const chosen = [...serverFilePicker.selected.values()];
+  if (!chosen.length) return;
+  if (!state.currentId) await newConversation();
+  const btn = $('#btn-sf-attach');
+  if (btn) { btn.disabled = true; btn.textContent = 'Attaching…'; }
+  serverFileError('');
+  let attached = 0;
+  const errors = [];
+  for (const f of chosen) {
+    try {
+      const res = await api(`/conversations/${state.currentId}/fs/attach-server`, {
+        method: 'POST',
+        body: { path: f.path }
+      });
+      const entry = res.entry;
+      entry.attachmentKind = res.kind;
+      const isImg = res.kind === 'image';
+      const previewUrl = isImg
+        ? `/api/conversations/${state.currentId}/fs/raw?path=${encodeURIComponent(entry.path)}&inline=1`
+        : '';
+      state.attachments.push({
+        name: entry.name,
+        size: entry.size ?? f.size ?? 0,
+        mime: res.mime || 'application/octet-stream',
+        kind: res.kind || 'file',
+        data: res.data_base64 || '',
+        previewUrl,
+        serverEntry: entry,
+        fromServer: true
+      });
+      attached++;
+    } catch (e) {
+      errors.push(`${f.name}: ${e.message}`);
+    }
+  }
+  renderAttachments();
+  if (errors.length) {
+    serverFileError(errors.join('\n'));
+    updateServerFileSelectionUi();
+    return;
+  }
+  $('#dlg-server-file')?.close();
+  if (attached) toast(`Attached ${attached} file${attached === 1 ? '' : 's'} from server`);
+  $('#input')?.focus();
+}
+
 function openFolderPicker() {
   if (adminOnly()) return;
   const c = current();
@@ -3605,6 +4168,191 @@ async function refreshRunning() {
 // Live viewer state for the conversation on screen (null when idle).
 let run = null;
 
+let gufoEnsureAbort = null;
+
+function gufoKindIcon(kind) {
+  if (kind === 'video') return '🎬';
+  if (kind === 'image') return '🎨';
+  if (kind === 'upscale') return '✨';
+  if (kind === 'bench') return '⏱';
+  return '⚙️';
+}
+
+/**
+ * Before sending a new message (or regenerating/continuing), check whether the
+ * local gufo LLM server is running:
+ * - If LLM is already running (or remote/unmanaged) -> returns true immediately.
+ * - If no gufo process is running -> auto-starts the LLM server and waits until ready.
+ * - If another non-LLM gufo process is running -> shows a confirmation dialog asking
+ *   whether to close the running process and start the LLM server.
+ */
+async function ensureLlmBeforeSend() {
+  let info;
+  try {
+    info = await api('/chat/llm-preflight');
+  } catch {
+    return true;
+  }
+  if (!info || info.status === 'ready' || info.status === 'skipped' || info.status === 'no_script') {
+    return true;
+  }
+
+  const dlg = $('#dlg-gufo-conflict');
+  if (!dlg) return true;
+
+  const titleEl = $('#gufo-conflict-title');
+  const msgEl = $('#gufo-conflict-msg');
+  const listEl = $('#gufo-conflict-list');
+  const progEl = $('#gufo-conflict-progress');
+  const progTextEl = $('#gufo-progress-text');
+  const errEl = $('#gufo-conflict-error');
+  const btnConfirm = $('#btn-gufo-confirm');
+  const btnCancel = $('#btn-gufo-cancel');
+  const btnClose = $('#btn-gufo-close');
+  const btnLogs = $('#btn-gufo-logs');
+
+  const renderProcessList = (procs) => {
+    listEl.innerHTML = '';
+    for (const p of procs || []) {
+      listEl.append(
+        el('div', { class: 'gufo-proc-item', title: p.command || `${p.name} (PID ${p.pid})` },
+          el('span', { class: 'gufo-proc-ico' }, gufoKindIcon(p.kind)),
+          el('div', { class: 'gufo-proc-info' },
+            el('div', { class: 'gufo-proc-label' }, p.label || p.name || 'gufo process'),
+            p.command ? el('div', { class: 'gufo-proc-cmd' }, p.command) : null
+          ),
+          el('span', { class: 'gufo-proc-pid' }, `PID ${p.pid}`)
+        )
+      );
+    }
+  };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (gufoEnsureAbort) {
+        try { gufoEnsureAbort.abort(); } catch {}
+        gufoEnsureAbort = null;
+      }
+      btnConfirm.onclick = null;
+      btnCancel.onclick = null;
+      btnClose.onclick = null;
+      btnLogs.onclick = null;
+      dlg.oncancel = null;
+      if (dlg.open) dlg.close();
+      resolve(ok);
+    };
+
+    const showConflict = (procs, canManage = true) => {
+      titleEl.textContent = 'LLM server is not running';
+      msgEl.textContent = 'Another gufo process is currently running. Do you want to close the running process and start the LLM server?';
+      renderProcessList(procs);
+      progEl.classList.add('hidden');
+      errEl.classList.add('hidden');
+      btnConfirm.classList.remove('hidden');
+      btnConfirm.disabled = !canManage;
+      btnConfirm.textContent = 'Close process & start LLM';
+      btnCancel.textContent = 'Cancel';
+      if (!canManage) {
+        errEl.textContent = 'Only an administrator can close running processes and start the LLM server.';
+        errEl.classList.remove('hidden');
+      }
+    };
+
+    const runEnsure = async (forceKillOthers) => {
+      const pill = $('#server-status');
+      if (pill) {
+        pill.innerHTML = '<span class="dot dot-grey"></span><span>starting LLM…</span>';
+      }
+      titleEl.textContent = forceKillOthers ? 'Switching to LLM server…' : 'Starting LLM server…';
+      msgEl.textContent = forceKillOthers
+        ? 'Closing the running gufo process and starting the LLM server. Your message will send automatically once ready.'
+        : 'No gufo process was running. Starting the LLM server — your message will send automatically once ready.';
+      if (!forceKillOthers) listEl.innerHTML = '';
+      progEl.classList.remove('hidden');
+      progTextEl.textContent = forceKillOthers
+        ? 'Closing running process & waiting for LLM…'
+        : 'Waiting for LLM server to become ready…';
+      errEl.classList.add('hidden');
+      btnConfirm.classList.add('hidden');
+      btnCancel.textContent = 'Cancel';
+
+      const ac = new AbortController();
+      gufoEnsureAbort = ac;
+      try {
+        const res = await fetch('/api/chat/ensure-llm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force_kill_others: forceKillOthers }),
+          signal: ac.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        if (settled) return;
+
+        if (res.status === 409 && data?.status === 'other_gufo_running') {
+          showConflict(data.processes || [], info.can_manage !== false);
+          return;
+        }
+        if (!res.ok || !data?.ok) {
+          progEl.classList.add('hidden');
+          errEl.textContent = data?.error || `Failed to start LLM server (${res.status})`;
+          errEl.classList.remove('hidden');
+          btnConfirm.classList.remove('hidden');
+          btnConfirm.disabled = info.can_manage === false;
+          btnConfirm.textContent = forceKillOthers ? 'Retry' : 'Start LLM server';
+          refreshHealth();
+          return;
+        }
+
+        refreshHealth();
+        toast(data.closed_others ? 'Closed running gufo process and started LLM server' : (data.started ? 'LLM server started' : 'LLM server is ready'));
+        finish(true);
+      } catch (e) {
+        if (settled || e?.name === 'AbortError') return;
+        progEl.classList.add('hidden');
+        errEl.textContent = e?.message || 'Failed to contact server while starting LLM.';
+        errEl.classList.remove('hidden');
+        btnConfirm.classList.remove('hidden');
+        btnConfirm.disabled = false;
+        btnConfirm.textContent = 'Retry';
+      } finally {
+        if (gufoEnsureAbort === ac) gufoEnsureAbort = null;
+      }
+    };
+
+    const onCancel = (ev) => {
+      if (ev) ev.preventDefault?.();
+      finish(false);
+    };
+    btnCancel.onclick = onCancel;
+    btnClose.onclick = onCancel;
+    dlg.oncancel = onCancel;
+    btnLogs.onclick = () => {
+      if (typeof openLlmTerminalModal === 'function') openLlmTerminalModal();
+    };
+    btnConfirm.onclick = () => {
+      runEnsure(true);
+    };
+
+    if (info.status === 'other_gufo_running') {
+      showConflict(info.processes || [], info.can_manage !== false);
+      if (!dlg.open) dlg.showModal();
+    } else if (info.status === 'none_running' || info.status === 'llm_starting') {
+      if (info.status === 'none_running' && info.can_manage === false) {
+        toast('LLM server is not running. Ask an administrator to start it.', true);
+        finish(false);
+        return;
+      }
+      if (!dlg.open) dlg.showModal();
+      runEnsure(false);
+    } else {
+      finish(true);
+    }
+  });
+}
+
 async function sendMessage(regenerate = false) {
   if (state.streaming) {
     const inp = $('#input');
@@ -3618,7 +4366,6 @@ async function sendMessage(regenerate = false) {
     }
     return;
   }
-  if (!state.currentId) await newConversation();
   const input = $('#input');
   let content = input.value.trim();
   const image = await pendingImage();
@@ -3627,6 +4374,12 @@ async function sendMessage(regenerate = false) {
   // and the first image also goes to the model as a vision input.
   const files = state.attachments;
   if (!regenerate && !content && !image && !files.length) return;
+
+  // Ensure the local LLM server is up (or confirm closing another running gufo process)
+  // BEFORE creating a chat or clearing the composer so Cancel leaves the draft intact.
+  if (!(await ensureLlmBeforeSend())) return;
+
+  if (!state.currentId) await newConversation();
 
   if (!regenerate) {
     if (files.length) {
@@ -3673,10 +4426,12 @@ async function sendMessage(regenerate = false) {
   input.value = '';
   autoresize();
   try {
-    const fresh = await api(`/conversations/${convId}`);
+    const keepTurns = Math.max(INITIAL_USER_TURNS, visibleUserTurns);
+    const fresh = await api(`/conversations/${convId}?limit_turns=${keepTurns}&include_changes=1`);
     if (convId === state.currentId) {
       state.messages = fresh.messages || [];
-      state.fileChanges = await fetchFileChanges(convId);
+      state.pagination = fresh.pagination || null;
+      state.fileChanges = Array.isArray(fresh.file_changes) ? fresh.file_changes : await fetchFileChanges(convId);
       if (convId === state.currentId) renderMessages();
     }
   } catch {
@@ -4287,9 +5042,12 @@ function updateAppBusy() {
  */
 function priorUserMessage(m) {
   if (!m || m.role !== 'assistant') return null;
-  return [...state.messages]
-    .reverse()
-    .find((x) => x.role === 'user' && x.id < m.id) || null;
+  if (renderIndex) return renderIndex.priorUserByAssistantId.get(m.id) || null;
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const x = state.messages[i];
+    if (x.role === 'user' && x.id < m.id) return x;
+  }
+  return null;
 }
 
 /**
@@ -4298,6 +5056,7 @@ function priorUserMessage(m) {
  */
 function isLastAssistantInTurn(m) {
   if (!m || m.role !== 'assistant') return false;
+  if (renderIndex) return renderIndex.lastAssistantInTurnIds.has(m.id);
   const idx = state.messages.findIndex((x) => x.id === m.id);
   if (idx === -1) return true;
   for (let i = idx + 1; i < state.messages.length; i++) {
@@ -4310,6 +5069,7 @@ function isLastAssistantInTurn(m) {
 
 /** True when an assistant reply exists after this user message. */
 function hasReplyAfter(m) {
+  if (renderIndex) return m.id < renderIndex.lastAssistantId;
   return state.messages.some((x) => x.role === 'assistant' && x.id > m.id);
 }
 
@@ -4351,6 +5111,7 @@ async function continueReply() {
     toast('The last message is not a reply to continue.', true);
     return false;
   }
+  if (!(await ensureLlmBeforeSend())) return false;
   const convId = state.currentId;
   let ack;
   try {
@@ -4428,13 +5189,21 @@ function renderAttachments() {
   box.innerHTML = '';
   box.classList.toggle('hidden', !state.attachments.length);
   for (const [i, a] of state.attachments.entries()) {
+    const thumbSrc = a.previewUrl || a.url || (a.data ? `data:${a.mime};base64,${a.data}` : '');
+    const isImg = a.kind === 'image' && !!thumbSrc;
+    const isVid = PREVIEW_VIDEO.test(a.name || '');
     box.append(
-      el('div', { class: `att${a.uploading ? ' uploading' : ''}`, title: a.name },
-        a.kind === 'image'
-          ? el('img', { src: a.url || `data:${a.mime};base64,${a.data}`, alt: a.name })
-          : el('span', { class: 'att-ico' }, '📄'),
-        el('span', { class: 'att-name' }, a.name),
-        el('span', { class: 'att-size' }, a.url ? 'image URL' : fmtSize(a.size)),
+      el('div', { class: `att${a.uploading ? ' uploading' : ''}`, title: a.serverEntry?.path || a.name },
+        isImg
+          ? el('img', { src: thumbSrc, alt: a.name })
+          : el('span', { class: 'att-ico' }, isVid ? '🎬' : '📄'),
+        el('div', { class: 'att-meta' },
+          el('span', { class: 'att-name' }, a.name),
+          el('span', { class: 'att-sub' },
+            el('span', {}, a.url ? 'image URL' : fmtSize(a.size)),
+            a.fromServer ? el('span', { class: 'att-badge' }, 'server') : null
+          )
+        ),
         el('button', { type: 'button', class: 'att-x', title: 'Remove', onclick: () => removeAttachment(i) }, '✕'))
     );
   }
@@ -4559,6 +5328,10 @@ async function uploadAttachments() {
   const saved = [];
   const failed = [];
   for (const a of state.attachments) {
+    if (a.serverEntry) {
+      saved.push(a.serverEntry);
+      continue;
+    }
     a.uploading = true;
     renderAttachments();
     try {
@@ -4709,7 +5482,7 @@ async function restartAiServer() {
     toast(`Failed to restart AI server: ${e.message}`, true);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '🔄 Restart server';
+      btn.textContent = '🔄 Restart';
     }
     refreshHealth();
     return;
@@ -4728,7 +5501,7 @@ async function restartAiServer() {
         refreshHealth();
         if (btn) {
           btn.disabled = false;
-          btn.textContent = '🔄 Restart server';
+          btn.textContent = '🔄 Restart';
         }
         return;
       }
@@ -4741,7 +5514,7 @@ async function restartAiServer() {
       refreshHealth();
       if (btn) {
         btn.disabled = false;
-        btn.textContent = '🔄 Restart server';
+        btn.textContent = '🔄 Restart';
       }
     }
   }, 2000);
@@ -5758,14 +6531,33 @@ async function afterLogin() {
   renderUserChip();
   connectApprovalStream();
   connectQuestionStream();
+
+  // If we know the last open chat from URL hash or localStorage, pre-fetch its
+  // latest turns IN PARALLEL with settings/prompts/conversations/mcp so page
+  // refresh restores the open chat in one single network round-trip.
+  const savedId = readSavedConvId();
+  const prefetchedConvPromise = savedId
+    ? api(`/conversations/${savedId}?limit_turns=${INITIAL_USER_TURNS}&include_changes=1`).catch(() => null)
+    : null;
+
   await Promise.all([loadSettings(), loadPrompts(), loadConversations(), loadMcp()]);
   applyAdminUi();
   fillModelOptions(state.settings.model ? [state.settings.model] : []);
-  if (state.conversations.length) await openConversation(state.conversations[0].id);
-  else { renderMessages(); renderChatOptions(); }
+
+  if (state.conversations.length) {
+    const savedExists = savedId && state.conversations.some((c) => c.id === savedId);
+    const targetId = savedExists ? savedId : state.conversations[0].id;
+    const prefetched = savedExists ? await prefetchedConvPromise : null;
+    await openConversation(targetId, prefetched ? { prefetched: Promise.resolve(prefetched) } : {});
+  } else {
+    saveActiveConvId(null);
+    renderMessages();
+    renderChatOptions();
+  }
   updateToolsHint();
   await refreshRunning();
   if (!authPollTimer) authPollTimer = setInterval(refreshRunning, 4000);
+  startSystemMetricsPolling();
 }
 
 function renderUserChip() {
@@ -5814,9 +6606,15 @@ async function doLogout() {
   disconnectApprovalStream();
   disconnectQuestionStream();
   if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
+  stopSystemMetricsPolling();
   state.currentUser = null;
+  state.currentId = null;
   state.conversations = [];
   state.messages = [];
+  state.pagination = null;
+  try {
+    if (window.location.hash) history.replaceState(null, '', window.location.pathname + window.location.search);
+  } catch { /* ignore */ }
   renderUserChip();
   renderConvList();
   renderMessages();
@@ -5903,6 +6701,7 @@ async function changePassword(e) {
 /* ───────────────────────── Wiring ───────────────────────── */
 function wire() {
   initTheme();
+  initSystemMetricsCard();
   $('#btn-new-chat').onclick = () => newConversation();
   $('#empty-new')?.addEventListener('click', () => newConversation());
   $('#empty-settings')?.addEventListener('click', () => openModal('#dlg-settings'));
@@ -5930,6 +6729,12 @@ function wire() {
     state.search = e.target.value;
     renderConvList();
   };
+  $('#btn-clear-search')?.addEventListener('click', () => {
+    state.search = '';
+    const inp = $('#conv-search');
+    if (inp) { inp.value = ''; inp.focus(); }
+    renderConvList();
+  });
 
   $('#chat-title').onchange = async (e) => {
     if (!state.currentId) return;
@@ -5993,6 +6798,23 @@ function wire() {
     setPlusMenu();
   };
   $('#btn-attach').onclick = () => $('#attach-input').click();
+  $('#btn-attach-server')?.addEventListener('click', openServerFilePicker);
+  $('#btn-sf-go')?.addEventListener('click', () => browseServerFiles($('#sf-path').value.trim()));
+  $('#sf-path')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); browseServerFiles($('#sf-path').value.trim()); }
+  });
+  $('#btn-sf-up')?.addEventListener('click', () => {
+    if (serverFilePicker.parent !== null) browseServerFiles(serverFilePicker.parent);
+    else if (serverFilePicker.adminMode) browseServerFiles('');
+  });
+  $('#btn-sf-chat')?.addEventListener('click', () => browseServerFiles(serverFilePicker.adminMode ? (current()?.workdir || '') : ''));
+  $('#btn-sf-home')?.addEventListener('click', () => browseServerFiles(serverFilePicker.home || '~'));
+  $('#sf-filter')?.addEventListener('input', (e) => {
+    serverFilePicker.filter = e.target.value;
+    renderServerFileList();
+  });
+  $('#btn-sf-cancel')?.addEventListener('click', () => $('#dlg-server-file')?.close());
+  $('#btn-sf-attach')?.addEventListener('click', attachSelectedServerFiles);
   $('#attach-input').onchange = (e) => {
     addFiles(e.target.files);
     e.target.value = '';
@@ -6390,6 +7212,15 @@ async function init() {
   renderUserChip();
   await afterLogin();
 }
+
+window.addEventListener('hashchange', () => {
+  const m = /^#chat=(\d+)$/.exec(window.location.hash || '');
+  if (!m) return;
+  const targetId = Number(m[1]);
+  if (targetId && targetId !== state.currentId && state.conversations.some((c) => c.id === targetId)) {
+    openConversation(targetId);
+  }
+});
 
 window.addEventListener('DOMContentLoaded', init);
 

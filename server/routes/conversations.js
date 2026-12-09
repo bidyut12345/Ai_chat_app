@@ -5,6 +5,7 @@ import { db, DEFAULT_WORKDIR, POLICY_DEFAULTS, aitempRoot } from '../db.js';
 import { normalizeEffort, runtimeConfig } from '../services/openai.js';
 import { generateTitle, contextStatus } from '../services/context.js';
 import { loadConversation } from '../services/chatService.js';
+import { listConversationChanges } from '../services/fileChanges.js';
 
 const router = Router();
 
@@ -103,23 +104,48 @@ function jsonArray(raw) {
   }
 }
 
+const MSG_COLS_FAST = `
+  id, conversation_id, role, content,
+  CASE WHEN image_url LIKE 'data:%' THEN '__inline__' ELSE image_url END AS image_url,
+  tool_calls, tool_call_id, tokens, error, created_at,
+  reasoning, duration_ms, prompt_tokens, completion_tokens,
+  pp_tok_s, tg_tok_s, files, segments, token_detail,
+  tool_duration_ms, tool_cancelled
+`;
+
+function formatMessagesForClient(convId, rows, inlineImages = false) {
+  if (inlineImages) return rows;
+  for (const m of rows) {
+    if (m.image_url === '__inline__') {
+      m.image_url = `/api/conversations/${convId}/messages/${m.id}/image`;
+    }
+  }
+  return rows;
+}
+
 // GET /api/conversations
 router.get('/', (req, res) => {
   const rows = db
     .prepare(
-      `SELECT c.*,
+      `SELECT c.id, c.title, c.prompt_id, c.model, c.image_url, c.workdir,
+              c.approval_mode, c.file_access, c.shell_access,
+              c.files_enabled, c.shell_enabled, c.mcp_disabled,
+              c.reasoning_effort, c.summarized_upto, c.pinned, c.user_id,
+              c.created_at, c.updated_at,
+              p.name AS prompt_name,
               (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
-              (SELECT substr(replace(coalesce(
-                        nullif((SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1), ''),
-                        (SELECT m.error FROM messages m WHERE m.conversation_id = c.id AND m.error IS NOT NULL ORDER BY m.id DESC LIMIT 1),
-                        ''), char(10), ' '), 1, 120) AS preview
-        ) AS preview
+              coalesce(
+                (SELECT substr(replace(coalesce(nullif(m.content, ''), m.error, ''), char(10), ' '), 1, 120)
+                 FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1),
+                ''
+              ) AS preview
        FROM conversations c
+       LEFT JOIN system_prompts p ON p.id = c.prompt_id
        WHERE c.user_id = ?
        ORDER BY c.pinned DESC, datetime(c.updated_at) DESC, c.id DESC`
     )
     .all(req.user.id);
-  res.json(rows.map(withPrompt));
+  res.json(rows);
 });
 
 // POST /api/conversations { title?, prompt_id?, model?, image_url?, workdir?, approval_mode?,
@@ -168,13 +194,178 @@ router.post('/', (req, res) => {
 });
 
 // GET /api/conversations/:id
+// Supports optional pagination (?limit_turns=N) and bundled file changes (?include_changes=1)
+// so large chats open in milliseconds instead of shipping thousands of rows or multi-MB base64 images.
 router.get('/:id', (req, res) => {
   const conv = ownedConv(req, req.params.id);
   if (!conv) return res.status(404).json({ error: 'conversation not found' });
-  const messages = db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY id').all(conv.id);
-  const full = loadConversation(conv.id);
-  const ctx = contextStatus(full, runtimeConfig({}));
-  res.json({ ...withPrompt(conv), messages, context: ctx });
+
+  const inlineImages = String(req.query.inline_images || '') === '1';
+  const includeChanges = String(req.query.include_changes || '') === '1';
+  const rawLimit = req.query.limit_turns != null && req.query.limit_turns !== ''
+    ? Math.max(1, Math.min(500, Math.floor(Number(req.query.limit_turns))))
+    : 0;
+  const cols = inlineImages ? '*' : MSG_COLS_FAST;
+
+  let messages;
+  let pagination = null;
+  let minMessageId = null;
+
+  if (rawLimit > 0) {
+    const totalMessages = db
+      .prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?')
+      .get(conv.id).n;
+    const totalTurns = db
+      .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND role = 'user'")
+      .get(conv.id).n;
+    const recentUsers = db
+      .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY id DESC LIMIT ?")
+      .all(conv.id, rawLimit);
+
+    if (totalTurns > rawLimit && recentUsers.length === rawLimit) {
+      const startId = recentUsers[recentUsers.length - 1].id;
+      minMessageId = startId;
+      messages = db
+        .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? AND id >= ? ORDER BY id`)
+        .all(conv.id, startId);
+      const hiddenMessages = Math.max(0, totalMessages - messages.length);
+      pagination = {
+        total_messages: totalMessages,
+        total_turns: totalTurns,
+        hidden_turns: Math.max(0, totalTurns - rawLimit),
+        hidden_messages: hiddenMessages,
+        has_more: hiddenMessages > 0,
+        earliest_id: messages.length ? messages[0].id : null
+      };
+    } else {
+      messages = db
+        .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? ORDER BY id`)
+        .all(conv.id);
+      pagination = {
+        total_messages: totalMessages,
+        total_turns: totalTurns,
+        hidden_turns: 0,
+        hidden_messages: 0,
+        has_more: false,
+        earliest_id: messages.length ? messages[0].id : null
+      };
+    }
+  } else {
+    messages = db
+      .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? ORDER BY id`)
+      .all(conv.id);
+  }
+
+  formatMessagesForClient(conv.id, messages, inlineImages);
+  const ctx = contextStatus(conv, runtimeConfig({}));
+  const payload = { ...withPrompt(conv), messages, context: ctx };
+  if (pagination) payload.pagination = pagination;
+  if (includeChanges) {
+    payload.file_changes = listConversationChanges(conv.id, { minMessageId });
+  }
+  res.json(payload);
+});
+
+// GET /api/conversations/:id/messages?before_id=X&limit_turns=N (or all=1)
+// Fetches earlier message turns on demand for "Load earlier" / "Load all".
+router.get('/:id/messages', (req, res) => {
+  const conv = ownedConv(req, req.params.id);
+  if (!conv) return res.status(404).json({ error: 'conversation not found' });
+
+  const beforeId = Number(req.query.before_id);
+  if (!Number.isFinite(beforeId) || beforeId <= 0) {
+    return res.status(400).json({ error: 'before_id must be a positive integer' });
+  }
+  const loadAll = String(req.query.all || '') === '1';
+  const limitTurns = Math.max(1, Math.min(500, Math.floor(Number(req.query.limit_turns) || 4)));
+  const inlineImages = String(req.query.inline_images || '') === '1';
+  const includeChanges = String(req.query.include_changes || '') === '1';
+  const cols = inlineImages ? '*' : MSG_COLS_FAST;
+
+  let messages;
+  let hiddenTurns = 0;
+  let hiddenMessages = 0;
+  let minId = null;
+
+  if (loadAll) {
+    messages = db
+      .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id`)
+      .all(conv.id, beforeId);
+    minId = messages.length ? messages[0].id : null;
+  } else {
+    const earlierTurns = db
+      .prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND role = 'user' AND id < ?")
+      .get(conv.id, beforeId).n;
+    const chunkUsers = db
+      .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' AND id < ? ORDER BY id DESC LIMIT ?")
+      .all(conv.id, beforeId, limitTurns);
+
+    if (earlierTurns > limitTurns && chunkUsers.length === limitTurns) {
+      const startId = chunkUsers[chunkUsers.length - 1].id;
+      minId = startId;
+      messages = db
+        .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? AND id >= ? AND id < ? ORDER BY id`)
+        .all(conv.id, startId, beforeId);
+      hiddenTurns = Math.max(0, earlierTurns - limitTurns);
+      hiddenMessages = db
+        .prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND id < ?')
+        .get(conv.id, startId).n;
+    } else {
+      messages = db
+        .prepare(`SELECT ${cols} FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id`)
+        .all(conv.id, beforeId);
+      minId = messages.length ? messages[0].id : null;
+    }
+  }
+
+  formatMessagesForClient(conv.id, messages, inlineImages);
+  const out = {
+    messages,
+    pagination: {
+      hidden_turns: hiddenTurns,
+      hidden_messages: hiddenMessages,
+      has_more: hiddenMessages > 0,
+      earliest_id: messages.length ? messages[0].id : beforeId
+    }
+  };
+  if (includeChanges && minId != null) {
+    out.file_changes = listConversationChanges(conv.id, { minMessageId: minId })
+      .filter((c) => c.message_id < beforeId);
+  }
+  res.json(out);
+});
+
+// GET /api/conversations/:id/messages/:messageId/image
+// Serves inline data-URI images stored on a message as immutable cached binary responses
+// so conversation JSON never transfers multi-megabyte base64 strings.
+router.get('/:id/messages/:messageId/image', (req, res) => {
+  const conv = ownedConv(req, req.params.id);
+  if (!conv) return res.status(404).json({ error: 'conversation not found' });
+
+  const row = db
+    .prepare('SELECT image_url FROM messages WHERE id = ? AND conversation_id = ?')
+    .get(Number(req.params.messageId), conv.id);
+  if (!row || !row.image_url) return res.status(404).json({ error: 'image not found' });
+
+  const raw = String(row.image_url);
+  if (raw.startsWith('data:')) {
+    const comma = raw.indexOf(',');
+    if (comma === -1) return res.status(400).json({ error: 'malformed data uri' });
+    const header = raw.slice(5, comma);
+    const isBase64 = /;base64$/i.test(header);
+    const mime = header.replace(/;base64$/i, '').trim() || 'image/png';
+    const body = raw.slice(comma + 1);
+    const buf = isBase64 ? Buffer.from(body, 'base64') : Buffer.from(decodeURIComponent(body), 'utf8');
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('Content-Length', buf.length);
+    return res.end(buf);
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    return res.redirect(302, raw);
+  }
+  return res.status(404).json({ error: 'image not found' });
 });
 
 // GET /api/conversations/:id/export?format=md|json

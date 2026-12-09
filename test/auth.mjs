@@ -128,6 +128,16 @@ async function main() {
   check('bob cannot read alice chat (404)', bobTouch.status === 404, `status=${bobTouch.status}`);
   const bobExport = await bob.raw(`/conversations/${aliceConvId}/export?format=md`);
   check('bob cannot export alice chat (404)', bobExport.status === 404, `status=${bobExport.status}`);
+  const bobPaged = await bob.req(`/conversations/${aliceConvId}/messages?before_id=999999`);
+  check('bob cannot page alice messages (404)', bobPaged.status === 404, `status=${bobPaged.status}`);
+  const aliceImgMsg = await alice.req(`/conversations/${aliceConvId}/messages`, {
+    method: 'POST',
+    body: { role: 'user', content: 'pic', image_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }
+  });
+  const aliceImgRaw = await alice.raw(`/conversations/${aliceConvId}/messages/${aliceImgMsg.data.id}/image`);
+  check('alice can fetch her cached message image (200)', aliceImgRaw.status === 200 && /image\/png/.test(aliceImgRaw.headers.get('content-type') || ''), `status=${aliceImgRaw.status}`);
+  const bobImgRaw = await bob.raw(`/conversations/${aliceConvId}/messages/${aliceImgMsg.data.id}/image`);
+  check('bob cannot fetch alice message image (404)', bobImgRaw.status === 404, `status=${bobImgRaw.status}`);
   const aliceExport = await alice.raw(`/conversations/${aliceConvId}/export?format=md`);
   check('alice can export her own chat', aliceExport.status === 200 && /attachment/.test(aliceExport.headers.get('content-disposition') || ''), `status=${aliceExport.status}`);
   const bobAdmin = await bob.req('/auth/users');
@@ -148,6 +158,30 @@ async function main() {
   check('bob cannot call MCP tools directly (403)', bobMcpCall.status === 403, `status=${bobMcpCall.status}`);
   const bobFs = await bob.req('/fs/browse');
   check('bob cannot browse the server disk (403)', bobFs.status === 403, `status=${bobFs.status}`);
+
+  const outsideFile = path.join(tmp, 'server-only.txt');
+  fs.writeFileSync(outsideFile, 'admin-only server asset\n');
+  const bobConv = await bob.req('/conversations', { method: 'POST', body: { title: 'Bob chat' } });
+  const bobAttachOutside = await bob.req(`/conversations/${bobConv.data.id}/fs/attach-server`, {
+    method: 'POST',
+    body: { path: outsideFile },
+  });
+  check('bob cannot attach an outside server file (403)', bobAttachOutside.status === 403, `status=${bobAttachOutside.status}`);
+  const bobAttachAlice = await bob.req(`/conversations/${aliceConvId}/fs/attach-server`, {
+    method: 'POST',
+    body: { path: outsideFile },
+  });
+  check('bob cannot attach to alice chat (404)', bobAttachAlice.status === 404, `status=${bobAttachAlice.status}`);
+  const aliceConv = await alice.req('/conversations', { method: 'POST', body: { title: 'Alice chat' } });
+  const aliceAttachOutside = await alice.req(`/conversations/${aliceConv.data.id}/fs/attach-server`, {
+    method: 'POST',
+    body: { path: outsideFile },
+  });
+  check(
+    'admin alice can attach an outside server file into her workspace',
+    aliceAttachOutside.status === 200 && aliceAttachOutside.data?.copied === true && aliceAttachOutside.data?.entry?.name?.startsWith('server-only'),
+    JSON.stringify(aliceAttachOutside.data)
+  );
 
   console.log('\n== MCP secrets are only visible to admins ==');
   db.prepare(

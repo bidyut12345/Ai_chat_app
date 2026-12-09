@@ -362,6 +362,80 @@ conversationFsRouter.post('/upload', async (req, res) => {
   }
 });
 
+/**
+ * Attach an existing file from the server disk (admins) or from this chat's
+ * permitted workspace (non-admins) to the conversation. Files outside the
+ * chat working folder are copied into the workspace so tools (`edit_image`,
+ * `files__*`, `minimax_video`) can access them even in restricted mode.
+ */
+conversationFsRouter.post('/attach-server', async (req, res) => {
+  const conv = conversation(req, res);
+  if (!conv) return undefined;
+  try {
+    const raw = String(req.body?.path || '').trim();
+    if (!raw) return res.status(400).json({ error: 'path is required' });
+
+    const srcAbs = req.user?.is_admin
+      ? expand(raw)
+      : convPath(conv, raw, { mustExist: true });
+
+    let st;
+    try {
+      st = await fsp.stat(srcAbs);
+    } catch (e) {
+      return sendError(res, e);
+    }
+    if (!st.isFile()) return res.status(400).json({ error: `Not a file: ${srcAbs}` });
+    if (st.size > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ error: `File is too large (${MAX_UPLOAD_BYTES} bytes max)` });
+    }
+
+    const root = path.resolve(runWithPolicy(conv, () => fileRoot()));
+    const resolvedSrc = path.resolve(srcAbs);
+    const relToRoot = path.relative(root, resolvedSrc);
+    const insideWorkspace = relToRoot !== '' && !relToRoot.startsWith('..') && !path.isAbsolute(relToRoot);
+
+    const ext = path.extname(resolvedSrc).toLowerCase();
+    const isImage = !!IMAGE_MIME[ext];
+    const mime = IMAGE_MIME[ext] || VIDEO_MIME[ext] || 'application/octet-stream';
+
+    let destAbs = resolvedSrc;
+    let copied = false;
+    if (!insideWorkspace) {
+      const baseName = path.basename(resolvedSrc);
+      const targetSubdir = isImage ? path.join(root, 'uploaded') : root;
+      await fsp.mkdir(targetSubdir, { recursive: true });
+      destAbs = path.join(targetSubdir, baseName);
+      if (fs.existsSync(destAbs)) {
+        const stem = path.basename(baseName, ext);
+        destAbs = path.join(targetSubdir, `${stem}-${crypto.randomBytes(3).toString('hex')}${ext}`);
+      }
+      await fsp.copyFile(resolvedSrc, destAbs);
+      copied = true;
+    }
+
+    let dataBase64 = '';
+    if (isImage && st.size <= 12 * 1024 * 1024) {
+      const buf = await fsp.readFile(destAbs);
+      dataBase64 = buf.toString('base64');
+    }
+
+    const entry = entryOf(path.dirname(destAbs), path.basename(destAbs));
+    res.json({
+      entry,
+      kind: isImage ? 'image' : 'file',
+      mime,
+      data_base64: dataBase64,
+      source_path: resolvedSrc,
+      copied
+    });
+    return undefined;
+  } catch (e) {
+    sendError(res, e);
+    return undefined;
+  }
+});
+
 conversationFsRouter.post('/rename', (req, res) => {
   const conv = conversation(req, res);
   if (!conv) return undefined;

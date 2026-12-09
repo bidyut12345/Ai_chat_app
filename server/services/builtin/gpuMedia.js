@@ -185,8 +185,18 @@ async function killLlmServer() {
   }
 }
 
-/** Poll the configured LLM server's /ready and /models endpoints until up. */
-async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS) {
+/** Check whether a URL points at the local machine. */
+export function isLocalUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    const h = u.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]' || h === '0.0.0.0';
+  } catch {
+    return false;
+  }
+}
+
+async function resolveLlmEndpoints() {
   let baseUrl = 'http://127.0.0.1:8080/v1';
   let apiKey = '';
   try {
@@ -207,22 +217,275 @@ async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS) {
 
   const readyUrl = `${origin}/ready`;
   const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+  return { baseUrl, origin, readyUrl, modelsUrl, headers, isLocal: isLocalUrl(baseUrl) };
+}
+
+/** Fast probe: true when the configured LLM server responds OK on /ready or /models. */
+export async function isLlmEndpointReady(timeoutMs = 1000) {
+  const { readyUrl, modelsUrl, headers } = await resolveLlmEndpoints();
+  const probe = async (url) => {
+    const res = await fetch(url, {
+      headers: url === modelsUrl ? headers : undefined,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return true;
+  };
+  try {
+    return await Promise.any([probe(readyUrl), probe(modelsUrl)]);
+  } catch {
+    return false;
+  }
+}
+
+/** Poll the configured LLM server's /ready and /models endpoints until up. */
+async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS, signal = null) {
+  const { readyUrl, modelsUrl, headers } = await resolveLlmEndpoints();
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
+    if (signal?.aborted) throw makeAbortError();
     for (const url of [readyUrl, modelsUrl]) {
       try {
+        const reqSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(2000)])
+          : AbortSignal.timeout(2000);
         const res = await fetch(url, {
           headers: url === modelsUrl ? headers : undefined,
-          signal: AbortSignal.timeout(2000)
+          signal: reqSignal
         });
         if (res.ok) return true;
-      } catch { /* not ready yet */ }
+      } catch (e) {
+        if (signal?.aborted || e?.name === 'AbortError') {
+          if (signal?.aborted) throw makeAbortError();
+        }
+      }
     }
-    await new Promise((r) => setTimeout(r, 1500));
+    await abortableSleep(1200, signal);
   }
   console.warn(`[gpuMedia] LLM server did not become ready within ${Math.round(timeoutMs / 1000)}s`);
   return false;
+}
+
+/**
+ * Classify a running gufo command line into a friendly workload kind.
+ * Splits respecting quotes and ignores flag values (like --model "...llm...")
+ * so path names never misclassify an image/video worker as an LLM server.
+ */
+export function classifyGufoCommand(commandLine) {
+  const raw = String(commandLine || '').trim();
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  const positional = [];
+  let skipNext = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (skipNext) { skipNext = false; continue; }
+    if (t.startsWith('-')) {
+      const lower = t.toLowerCase();
+      // Flags that take a following argument vs standalone boolean flags
+      if (!t.includes('=') && !['--profile', '--log-progress', '--help', '-h', '--version'].includes(lower)) {
+        skipNext = true;
+      }
+      continue;
+    }
+    positional.push(t.toLowerCase());
+  }
+
+  if (positional.includes('bench')) {
+    return { kind: 'bench', label: 'Benchmark (gufo bench)' };
+  }
+  if (positional.includes('image')) {
+    return { kind: 'image', label: 'Image generation (gufo image)' };
+  }
+  if (positional.includes('video')) {
+    if (/seedvr2|upscal/i.test(raw)) {
+      return { kind: 'upscale', label: 'Upscaler (gufo SeedVR2)' };
+    }
+    return { kind: 'video', label: 'Video generation (gufo video)' };
+  }
+  if (positional.includes('llm')) {
+    return { kind: 'llm', label: 'LLM server (gufo llm)' };
+  }
+  return { kind: 'other', label: 'gufo process' };
+}
+
+/**
+ * List running gufo processes on this host (Windows Win32_Process via PowerShell).
+ * Returns [{ pid, name, commandLine, kind, label }].
+ */
+export async function listGufoProcesses() {
+  if (!IS_WINDOWS) return [];
+  const stem = path.basename(LLM_PROCESS_NAME || 'gufo.exe', '.exe').replace(/[^A-Za-z0-9_.-]/g, '') || 'gufo';
+  const psScript = `Get-CimInstance Win32_Process -Filter "Name LIKE '${stem}%'" | Select-Object ProcessId, Name, CommandLine | ConvertTo-Json -Compress`;
+  return new Promise((resolve) => {
+    let out = '';
+    const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+    const timer = setTimeout(() => {
+      try { ps.kill(); } catch {}
+      resolve([]);
+    }, 5000);
+    timer.unref?.();
+    ps.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    ps.on('error', () => { clearTimeout(timer); resolve([]); });
+    ps.on('exit', () => {
+      clearTimeout(timer);
+      const trimmed = out.trim();
+      if (!trimmed) return resolve([]);
+      try {
+        const parsed = JSON.parse(trimmed);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const results = list
+          .filter((p) => p && Number(p.ProcessId) > 0)
+          .map((p) => {
+            const cmd = String(p.CommandLine || '');
+            const { kind, label } = classifyGufoCommand(cmd);
+            return {
+              pid: Number(p.ProcessId),
+              name: String(p.Name || LLM_PROCESS_NAME),
+              commandLine: cmd,
+              kind,
+              label
+            };
+          });
+        resolve(results);
+      } catch {
+        resolve([]);
+      }
+    });
+  });
+}
+
+/**
+ * Inspect whether the LLM server is reachable, starting up, absent, or blocked
+ * by another running gufo process (e.g. image/video/upscaler).
+ */
+export async function inspectGufoLlmState() {
+  const { baseUrl, isLocal } = await resolveLlmEndpoints();
+  if (await isLlmEndpointReady(1200)) {
+    return { status: 'ready', baseUrl, isLocal, processes: [] };
+  }
+  if (!LLM_MANAGE || !IS_WINDOWS || !isLocal) {
+    return { status: 'skipped', baseUrl, isLocal, processes: [] };
+  }
+
+  const startCmd = resolveLlmStartCmd();
+  const hasScript = !!(startCmd && fs.existsSync(startCmd));
+  const processes = await listGufoProcesses();
+  const llmProcs = processes.filter((p) => p.kind === 'llm');
+  const otherProcs = processes.filter((p) => p.kind !== 'llm');
+
+  if (llmProcs.length > 0 || (llmChild && llmChild.exitCode === null)) {
+    return { status: 'llm_starting', baseUrl, isLocal, scriptPath: startCmd, hasScript, processes: llmProcs };
+  }
+  if (otherProcs.length > 0) {
+    return { status: 'other_gufo_running', baseUrl, isLocal, scriptPath: startCmd, hasScript, processes: otherProcs };
+  }
+  if (!hasScript) {
+    return { status: 'no_script', baseUrl, isLocal, scriptPath: startCmd, hasScript: false, processes: [] };
+  }
+  return { status: 'none_running', baseUrl, isLocal, scriptPath: startCmd, hasScript: true, processes: [] };
+}
+
+let llmStartInFlight = null;
+
+/**
+ * Ensure the local gufo LLM server is running before sending a message:
+ * - Already ready -> returns immediately.
+ * - No gufo process running -> starts LLM script and waits until ready.
+ * - LLM gufo already starting -> waits until ready without spawning a duplicate.
+ * - Another non-LLM gufo process is running -> returns { ok: false, status: 'other_gufo_running', processes }
+ *   unless forceKillOthers is true, in which case it closes the running gufo process(es) and starts LLM.
+ */
+export async function ensureLlmReady({ forceKillOthers = false, signal = null } = {}) {
+  const state = await inspectGufoLlmState();
+  if (state.status === 'ready' || state.status === 'skipped' || state.status === 'no_script') {
+    return { ok: true, ...state, started: false, closedOthers: false };
+  }
+  if (state.status === 'other_gufo_running' && !forceKillOthers) {
+    return { ok: false, ...state, started: false, closedOthers: false };
+  }
+  if (!state.hasScript) {
+    return {
+      ok: false,
+      status: 'no_script',
+      error: `LLM startup script not found: ${state.scriptPath || '(not configured)'}`
+    };
+  }
+
+  let closedOthers = false;
+  if (state.status === 'other_gufo_running' && forceKillOthers) {
+    appendLlmLog('[llm] Closing running non-LLM gufo process(es) before starting LLM…');
+    stopGpuChild();
+    for (const p of state.processes || []) {
+      await new Promise((resolve) => {
+        try {
+          const tk = spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true
+          });
+          tk.once('exit', () => resolve());
+          tk.once('error', () => resolve());
+          setTimeout(resolve, 4000).unref?.();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    await killLlmServer();
+    closedOthers = true;
+  }
+
+  const doStartAndWait = async () => {
+    const stillUp = await isLlmEndpointReady(800);
+    if (stillUp) return { ok: true, status: 'ready', started: false, closedOthers };
+
+    let started = false;
+    if (state.status === 'none_running' || closedOthers) {
+      if (llmChild && llmChild.exitCode === null) {
+        await killChild(llmChild);
+        llmChild = null;
+      }
+      spawnLlmProcess(state.scriptPath);
+      started = true;
+    }
+
+    const ready = await waitLlmReady(LLM_READY_TIMEOUT_MS, signal);
+    if (!ready) {
+      return {
+        ok: false,
+        status: 'timeout',
+        started,
+        closedOthers,
+        error: 'LLM server did not become ready in time. Check LLM Logs for details.'
+      };
+    }
+    return { ok: true, status: 'ready', started, closedOthers };
+  };
+
+  if (llmStartInFlight && !forceKillOthers) {
+    return llmStartInFlight;
+  }
+
+  const run = doStartAndWait();
+  llmStartInFlight = run;
+  try {
+    return await run;
+  } catch (e) {
+    if (e?.name === 'AbortError' || signal?.aborted) {
+      return { ok: false, status: 'aborted', error: 'Cancelled while waiting for LLM server.' };
+    }
+    return { ok: false, status: 'error', error: e?.message || String(e) };
+  } finally {
+    if (llmStartInFlight === run) llmStartInFlight = null;
+  }
 }
 
 const LLM_LOG_LIMIT = 2000;

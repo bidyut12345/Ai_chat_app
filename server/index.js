@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { initDb, ensureBuiltinServers, DB_PATH } from './db.js';
 import settingsRouter from './routes/settings.js';
@@ -17,6 +18,7 @@ import { attachUser, requireAuth, requireAdmin } from './services/auth.js';
 import { connectAll, stopAll } from './services/mcpManager.js';
 import { BUILTIN_SERVERS } from './services/builtin/index.js';
 import { denyAll } from './services/approvals.js';
+import { stopSystemMetrics } from './services/systemMetrics.js';
 
 import os from 'node:os';
 
@@ -38,7 +40,38 @@ ensureBuiltinServers(Object.entries(BUILTIN_SERVERS).map(([key, def]) => ({ name
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '256mb' }));
-app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// Lightweight zero-dependency gzip compression for JSON responses (> 1 KB)
+// so large transcripts and sidebar lists transfer 5-8x faster.
+// Skips SSE streams, binary assets, and range requests.
+app.use((req, res, next) => {
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/i.test(accept) || req.method === 'HEAD' || req.headers.range) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const str = JSON.stringify(body);
+    if (!str || str.length < 1024 || res.headersSent) return origJson(body);
+    try {
+      const gz = zlib.gzipSync(str, { level: 4 });
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', gz.length);
+      return res.end(gz);
+    } catch {
+      return origJson(body);
+    }
+  };
+  next();
+});
+
+app.use(express.static(path.join(__dirname, '..', 'public'), {
+  setHeaders(res, filePath) {
+    if (/\.(js|css)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+  }
+}));
 
 app.get('/api/health', (req, res) => res.json({ ok: true, db: DB_PATH, uptime: process.uptime() }));
 // Auth: attachUser populates req.user from the cookie on every /api request;
@@ -87,6 +120,7 @@ const server = app.listen(PORT, HOST, async () => {
 async function shutdown(signal) {
   console.log(`\n${signal} received, shutting down…`);
   denyAll('The app shut down while waiting for your decision.');
+  stopSystemMetrics();
   await stopAll().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();

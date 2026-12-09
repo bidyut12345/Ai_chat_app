@@ -7,6 +7,7 @@ import { listModels, runtimeConfig, REASONING_EFFORTS } from '../services/openai
 import { policySnapshot } from '../services/builtin/policy.js';
 import { requireAdmin } from '../services/auth.js';
 import { launchLlmServer, stopLlmServer, getLlmLogs, subscribeLlmLogs, clearLlmLogs } from '../services/builtin/gpuMedia.js';
+import { getSystemMetrics } from '../services/systemMetrics.js';
 
 const router = Router();
 
@@ -142,10 +143,10 @@ router.put('/', requireAdmin, (req, res) => {
 });
 
 /** Ping a model server and list its models. Never returns the API key. */
-async function pingServer(cfg) {
+async function pingServer(cfg, timeoutMs = 15000) {
   const r = await fetch(`${cfg.baseUrl}/models`, {
     headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {},
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
   const text = await r.text().catch(() => '');
   let models = [];
@@ -165,7 +166,7 @@ async function pingServer(cfg) {
 router.get('/health', async (req, res) => {
   const cfg = runtimeConfig({});
   try {
-    res.json(await pingServer(cfg));
+    res.json(await pingServer(cfg, 3000));
   } catch (e) {
     res.json({ ok: false, baseUrl: cfg.baseUrl, error: e.message });
   }
@@ -223,6 +224,15 @@ router.post('/stop-ai-server', requireAdmin, async (req, res) => {
     res.json({ ok: true, message: 'LLM server stopped' });
   } catch (e) {
     res.status(500).json({ error: `Failed to stop LLM server: ${e.message}` });
+  }
+});
+
+// GET /api/settings/system-metrics -> live CPU / RAM / GPU / VRAM utilization
+router.get('/system-metrics', async (req, res) => {
+  try {
+    res.json(await getSystemMetrics());
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 

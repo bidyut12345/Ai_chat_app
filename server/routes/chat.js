@@ -6,6 +6,7 @@ import { loadConversation } from '../services/chatService.js';
 import { compressNow, normalizeCompactLevel, contextStatus } from '../services/context.js';
 import { startRun, subscribe, stopRun, cancelToolCall, activeRuns, addSteering } from '../services/runManager.js';
 import { requestBatchPause, getVideoBatchStatus } from '../services/builtin/videoServer.js';
+import { inspectGufoLlmState, ensureLlmReady } from '../services/builtin/gpuMedia.js';
 
 const router = Router();
 
@@ -244,6 +245,94 @@ router.post('/steer', (req, res) => {
   if (!content) return res.status(400).json({ error: 'content is required' });
   const steered = addSteering(id, { content, target: req.body?.target || 'auto' });
   res.json({ ok: true, steered });
+});
+
+/**
+ * GET /api/chat/llm-preflight
+ * Fast check before sending a new message:
+ * - 'ready'              -> configured LLM server is up
+ * - 'none_running'       -> no gufo process running (safe to auto-start LLM)
+ * - 'llm_starting'       -> gufo LLM process already booting up
+ * - 'other_gufo_running' -> a non-LLM gufo process (image/video/upscaler) is running; UI should ask user before closing it
+ * - 'skipped' | 'no_script' -> auto-management not applicable
+ */
+router.get('/llm-preflight', async (req, res) => {
+  try {
+    const info = await inspectGufoLlmState();
+    const isAdmin = !!req.user?.is_admin;
+    res.json({
+      status: info.status,
+      can_manage: isAdmin,
+      processes: (info.processes || []).map((p) => ({
+        pid: p.pid,
+        name: p.name,
+        kind: p.kind,
+        label: p.label,
+        ...(isAdmin ? { command: p.commandLine } : {})
+      }))
+    });
+  } catch (e) {
+    res.status(500).json({ error: e?.message || String(e) });
+  }
+});
+
+/**
+ * POST /api/chat/ensure-llm { force_kill_others?: boolean }
+ * Starts the local gufo LLM server (if not running) and waits until it answers.
+ * Refuses to kill a running non-LLM gufo process unless force_kill_others is true.
+ * Starting/stopping host processes requires admin privileges.
+ */
+router.post('/ensure-llm', async (req, res) => {
+  const forceKillOthers = !!req.body?.force_kill_others;
+  const pre = await inspectGufoLlmState();
+  if (pre.status === 'ready' || pre.status === 'skipped' || pre.status === 'no_script') {
+    return res.json({ ok: true, status: pre.status, started: false, closed_others: false });
+  }
+  if (pre.status === 'other_gufo_running' && !forceKillOthers) {
+    return res.status(409).json({
+      ok: false,
+      status: 'other_gufo_running',
+      processes: (pre.processes || []).map((p) => ({
+        pid: p.pid,
+        name: p.name,
+        kind: p.kind,
+        label: p.label,
+        ...(req.user?.is_admin ? { command: p.commandLine } : {})
+      }))
+    });
+  }
+  if (!req.user?.is_admin && (pre.status === 'none_running' || forceKillOthers)) {
+    return res.status(403).json({
+      ok: false,
+      status: 'forbidden',
+      error: 'Only an administrator can start or stop the local LLM server.'
+    });
+  }
+
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  res.on('close', onClose);
+  try {
+    const result = await ensureLlmReady({ forceKillOthers, signal: ac.signal });
+    if (res.writableEnded) return undefined;
+    if (result.status === 'other_gufo_running') {
+      return res.status(409).json({ ok: false, status: 'other_gufo_running', processes: result.processes || [] });
+    }
+    if (!result.ok) {
+      const code = result.status === 'aborted' ? 499 : 502;
+      return res.status(code).json({ ok: false, status: result.status, error: result.error || 'Failed to start LLM server' });
+    }
+    return res.json({
+      ok: true,
+      status: result.status,
+      started: !!result.started,
+      closed_others: !!result.closedOthers
+    });
+  } finally {
+    res.off('close', onClose);
+  }
 });
 
 /**
