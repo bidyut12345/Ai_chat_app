@@ -45,7 +45,14 @@ const SERVER_ALIASES = {
   image: 'qwen_image',
   qwen_image: 'qwen_image',
   video: 'minimax_video',
-  minimax_video: 'minimax_video'
+  minimax_video: 'minimax_video',
+  tts: 'qwen3_tts',
+  speech: 'qwen3_tts',
+  qwen3_tts: 'qwen3_tts',
+  asr: 'qwen3_asr',
+  stt: 'qwen3_asr',
+  transcribe: 'qwen3_asr',
+  qwen3_asr: 'qwen3_asr'
 };
 
 /**
@@ -182,7 +189,7 @@ export async function executeSubagentTask({
   // Compose subagent system prompt (including shared cross-conversation memory unless disabled for this chat)
   const toolNamesStr = availableTools.map((t) => t.qualifiedName || t.name).join(', ') || 'none';
   const memDisabled = Array.isArray(convDisabled) && convDisabled.includes('memory');
-  const sharedMemoryBlock = memDisabled ? '' : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools: false });
+  const sharedMemoryBlock = memDisabled ? '' : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools: false, conversationId: conversation.id });
   const sysPrompt = [
     `You are an autonomous sub-agent performing a specific task for the main orchestrator agent.`,
     `Task Goal: ${task}`,

@@ -425,8 +425,8 @@ async function main() {
       useBtns: document.querySelectorAll('#mem-list .mem-use-btn').length
     })`);
     check(
-      'Manual tab renders visual memory thumbnails, Across all chats badge, and Use in chat buttons',
-      manualVisUi.open && /Across all chats/i.test(manualVisUi.scopeBadge) && manualVisUi.thumbs.length === 2 && manualVisUi.thumbs.every((t) => t.complete && t.w > 0) && manualVisUi.useBtns === 2,
+      'Manual tab renders visual memory thumbnails, project+global scope badge, and Use in chat buttons',
+      manualVisUi.open && /Across all chats|Project .* \+ Global/i.test(manualVisUi.scopeBadge) && manualVisUi.thumbs.length === 2 && manualVisUi.thumbs.every((t) => t.complete && t.w > 0) && manualVisUi.useBtns === 2,
       JSON.stringify(manualVisUi)
     );
 
@@ -518,6 +518,105 @@ async function main() {
     body: { conversation_id: bobConv.data.id }
   });
   check('bob cannot attach alice visual memory to his chat (404)', bobAttachBlocked.status === 404);
+
+  console.log('\n== Project (main chat) memory shared across sub-chats ==');
+  // Re-enable auto-memory on user 1
+  await fetch(`${BASE}/api/memories/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_enabled: true })
+  });
+  // Save a global memory + two project-scoped memories on Project A, then test sub-chat + grandchild + unrelated Project B
+  await fetch(`${BASE}/api/memories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ store: 'manual', scope: 'global', content: 'Global rule: keep responses concise' })
+  });
+  const projA = await (await fetch(`${BASE}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Project Alpha', approval_mode: 'auto' })
+  })).json();
+  const subA1 = await (await fetch(`${BASE}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent_id: projA.id, title: 'Sub Alpha 1' })
+  })).json();
+  const subA2 = await (await fetch(`${BASE}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent_id: subA1.id, title: 'Sub Alpha Grandchild' })
+  })).json();
+  const projB = await (await fetch(`${BASE}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Project Beta', approval_mode: 'auto' })
+  })).json();
+
+  await fetch(`${BASE}/api/memories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      store: 'manual',
+      scope: 'project',
+      conversation_id: projA.id,
+      category: 'project',
+      key: 'alpha_palette',
+      content: 'Project Alpha uses midnight indigo and warm gold palette'
+    })
+  });
+  await fetch(`${BASE}/api/memories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      store: 'auto',
+      scope: 'project',
+      conversation_id: subA1.id,
+      category: 'project',
+      key: 'alpha_stack',
+      content: 'Project Alpha targets 9:16 vertical 480x864 reels'
+    })
+  });
+
+  const subA2Mems = await (await fetch(`${BASE}/api/memories?conversation_id=${subA2.id}`)).json();
+  const projBMems = await (await fetch(`${BASE}/api/memories?conversation_id=${projB.id}`)).json();
+  check(
+    'grandchild sub-chat sees both main-chat and sibling-sub-chat project memories + global memory',
+    subA2Mems.project_id === projA.id &&
+      subA2Mems.manual.some((m) => m.key === 'alpha_palette' && m.scope === 'project') &&
+      subA2Mems.auto.some((m) => m.key === 'alpha_stack' && m.scope === 'project') &&
+      subA2Mems.manual.some((m) => m.content.includes('Global rule') && m.scope === 'global'),
+    JSON.stringify({ project_id: subA2Mems.project_id, project_counts: subA2Mems.project_counts })
+  );
+  check(
+    'unrelated Project Beta does NOT see Project Alpha memories (only global)',
+    !projBMems.manual.some((m) => m.key === 'alpha_palette') &&
+      !projBMems.auto.some((m) => m.key === 'alpha_stack') &&
+      projBMems.manual.some((m) => m.content.includes('Global rule')),
+    JSON.stringify(projBMems.project_counts)
+  );
+
+  // Verify system prompt sent on a sub-chat includes Project Alpha's shared memory block
+  allRequests = [];
+  await runChatTurn(subA2.id, 'What palette and aspect ratio are we using?');
+  const subPromptSys = allRequests.flatMap((r) => r.messages || [])
+    .filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+  check(
+    'sub-chat system prompt includes Project Alpha shared manual + auto memories',
+    subPromptSys.includes('Project Alpha uses midnight indigo') &&
+      subPromptSys.includes('Project Alpha targets 9:16 vertical') &&
+      subPromptSys.includes('Global rule: keep responses concise')
+  );
+
+  // Clearing only scope=project removes Project Alpha memories while keeping Global intact
+  const clrProj = await (await fetch(`${BASE}/api/memories?store=all&scope=project&conversation_id=${subA1.id}`, { method: 'DELETE' })).json();
+  const afterProjClear = await (await fetch(`${BASE}/api/memories?conversation_id=${projA.id}`)).json();
+  check(
+    'clearing scope=project deletes Project Alpha memories without touching Global memory',
+    clrProj.total_cleared === 2 &&
+      afterProjClear.project_counts.total === 0 &&
+      afterProjClear.manual.some((m) => m.content.includes('Global rule'))
+  );
 }
 
 main()

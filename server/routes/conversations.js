@@ -527,9 +527,6 @@ router.patch('/:id', (req, res) => {
   if (touched) sets.push("updated_at = datetime('now')");
 
   db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
-  if (b.title !== undefined && b.workdir === undefined) {
-    syncDefaultChatWorkdir(id, nextTitle);
-  }
   res.json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(id)));
 });
 
@@ -556,7 +553,9 @@ router.post('/:id/generate-title', async (req, res) => {
   const title = await generateTitle(full, cfg, { question, answer });
   if (!title) return res.status(502).json({ error: 'The model did not return a usable title.' });
   db.prepare("UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?").run(title, conv.id);
-  syncDefaultChatWorkdir(conv.id, title);
+  if (!conv.title || conv.title === 'New chat') {
+    syncDefaultChatWorkdir(conv.id, title);
+  }
   res.json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(conv.id)));
 });
 

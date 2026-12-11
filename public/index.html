@@ -421,6 +421,16 @@
                 <input id="set-video_model_script" type="text" placeholder="C:\AI\gufo\run-minimax-h3-ref2va-int8.cmd" spellcheck="false" />
                 <small>MiniMax H3 Ref2VA launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
               </label>
+              <label class="field">
+                <span>TTS model script / folder</span>
+                <input id="set-tts_model_script" type="text" placeholder="C:\AI\gufo\run-qwen3-tts.cmd" spellcheck="false" />
+                <small>Qwen3-TTS launcher (<code>.cmd</code>/<code>.ps1</code>) or models root directory.</small>
+              </label>
+              <label class="field">
+                <span>ASR model script / folder</span>
+                <input id="set-asr_model_script" type="text" placeholder="C:\AI\gufo\run-qwen3-asr.cmd" spellcheck="false" />
+                <small>Qwen3-ASR launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
+              </label>
             </div>
           </section>
 
@@ -494,12 +504,25 @@
 
           <section id="accounts-section" class="settings-tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-accounts">
             <div class="settings-card">
-              <div class="settings-card-title">Registration</div>
+              <div class="settings-card-title">Registration &amp; Sign-up</div>
               <label class="field checkbox-field">
                 <input id="set-allow_registration" type="checkbox" />
                 <span>Allow new sign-ups</span>
               </label>
-              <small class="muted">When off, only admins can create accounts via User menu → Manage users.</small>
+              <small class="muted">When enabled, the sign-in screen shows a "Create one" sign-up link for new users. When off, only admins can create accounts below or via User menu → Manage users.</small>
+            </div>
+            <div class="settings-card" id="settings-users-card">
+              <div class="settings-card-title">Users</div>
+              <div id="settings-users-list" class="users-list"></div>
+              <div class="new-user-box">
+                <div class="nu-title">Create / sign up a user</div>
+                <div class="nu-row">
+                  <input id="su-username" type="text" placeholder="username" autocomplete="off" />
+                  <input id="su-password" type="password" placeholder="password (min 8 chars)" autocomplete="new-password" />
+                  <label class="nu-admin"><input id="su-admin" type="checkbox" /> admin</label>
+                  <button type="button" id="su-create" class="btn btn-primary">Add</button>
+                </div>
+              </div>
             </div>
           </section>
         </div>
@@ -555,6 +578,7 @@
           <button type="button" class="btn" id="btn-folder-go">Go</button>
           <button type="button" class="btn" id="btn-folder-up" title="Parent folder">⬆</button>
           <button type="button" class="btn" id="btn-folder-home" title="Home folder">🏠</button>
+          <button type="button" class="btn" id="btn-folder-rename" title="Rename current folder">✎ Rename</button>
         </div>
         <div id="folder-drives" class="folder-drives"></div>
         <div id="folder-list" class="file-list"></div>
@@ -668,6 +692,11 @@
 
         <div class="row mem-controls-row">
           <input id="mem-search" type="search" class="grow" placeholder="Search memories, faces, objects, tags…" autocomplete="off" />
+          <div id="mem-scope-filters" class="mem-kind-filters" role="group" aria-label="Filter by memory scope">
+            <button type="button" class="mem-kind-pill active" data-scope="all">All</button>
+            <button type="button" class="mem-kind-pill" data-scope="project" id="mem-scope-project-pill">📁 Project</button>
+            <button type="button" class="mem-kind-pill" data-scope="global">🌐 Global</button>
+          </div>
           <div id="mem-kind-filters" class="mem-kind-filters" role="group" aria-label="Filter by memory type">
             <button type="button" class="mem-kind-pill active" data-kind="all">All</button>
             <button type="button" class="mem-kind-pill" data-kind="text">💬 Text</button>
@@ -697,6 +726,10 @@
           <input type="file" id="mem-img-file" accept="image/*" class="hidden" />
           <button type="button" id="btn-mem-pick-img" class="btn sm" title="Attach an image, face, or object to remember">🖼 + Image</button>
           <input id="mem-new-text" type="text" class="grow" placeholder="Description or memory (or tell the LLM in chat: &quot;remember this face as…&quot;)" autocomplete="off" />
+          <select id="mem-new-scope" title="Memory scope (Project shares with main chat &amp; sub-chats; Global shares across all chats)">
+            <option value="project">📁 This Project</option>
+            <option value="global">🌐 Global</option>
+          </select>
           <select id="mem-new-cat" title="Memory category">
             <option value="general">general</option>
             <option value="preference">preference</option>

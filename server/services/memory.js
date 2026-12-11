@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { db, DB_PATH, getSetting, setSetting } from '../db.js';
+import { db, DB_PATH, getSetting, setSetting, resolveProjectRootId } from '../db.js';
 
 export const MEMORY_STORES = ['manual', 'auto'];
 export const MEMORY_CATEGORIES = ['general', 'preference', 'fact', 'project', 'workflow', 'person'];
@@ -67,6 +67,15 @@ export function normalizeStore(raw, { allowAll = false, fallback = 'manual' } = 
   if (s === 'auto' || s === 'automatic' || s === 'learned') return 'auto';
   if (allowAll && (s === 'all' || s === 'both')) return 'all';
   return null;
+}
+
+export function normalizeScope(raw, { allowAll = false, fallback = 'global' } = {}) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === 'project' || s === 'chat' || s === 'local' || s === 'tree') return 'project';
+  if (s === 'global' || s === 'account' || s === 'all_chats') return 'global';
+  if (allowAll && (s === 'all' || s === 'both')) return 'all';
+  return fallback;
 }
 
 export function normalizeCategory(raw) {
@@ -159,10 +168,13 @@ function decorateRow(row, store) {
   if (!row) return null;
   const kind = MEMORY_KINDS.includes(row.kind) ? row.kind : 'text';
   const hasImage = !!(row.image_path && fs.existsSync(row.image_path));
+  const pid = row.project_id != null ? Number(row.project_id) : null;
   return {
     id: row.id,
     store,
     kind,
+    scope: pid ? 'project' : 'global',
+    project_id: pid,
     key: row.key || null,
     category: row.category || 'general',
     content: row.content,
@@ -261,13 +273,27 @@ export function persistMemoryImage(userId, { sourcePath = null, dataBase64 = nul
   return { imagePath: destAbs, imageMime: resolvedMime, bytes: buf.length };
 }
 
-function queryStore(userId, store, { query = '', kind = 'all' } = {}) {
+function scopeWhereClause(scope, projectId) {
+  const pid = projectId != null && Number.isFinite(Number(projectId)) && Number(projectId) > 0
+    ? Number(projectId)
+    : null;
+  if (scope === 'global') return { sql: 'AND project_id IS NULL', params: [] };
+  if (scope === 'project') {
+    if (!pid) return { sql: 'AND 1 = 0', params: [] };
+    return { sql: 'AND project_id = ?', params: [pid] };
+  }
+  if (pid) return { sql: 'AND (project_id IS NULL OR project_id = ?)', params: [pid] };
+  return { sql: '', params: [] };
+}
+
+function queryStore(userId, store, { query = '', kind = 'all', scope = 'all', projectId = null } = {}) {
   const table = TABLE_FOR[store];
   const q = String(query || '').trim().toLowerCase();
   const k = normalizeKind(kind, { allowAll: true, fallback: 'all' });
+  const sc = scopeWhereClause(scope, projectId);
   const rows = db
-    .prepare(`SELECT * FROM ${table} WHERE user_id = ? ORDER BY id ASC`)
-    .all(Number(userId));
+    .prepare(`SELECT * FROM ${table} WHERE user_id = ? ${sc.sql} ORDER BY id ASC`)
+    .all(Number(userId), ...sc.params);
 
   const filtered = rows.filter((r) => {
     const rowKind = MEMORY_KINDS.includes(r.kind) ? r.kind : 'text';
@@ -281,24 +307,44 @@ function queryStore(userId, store, { query = '', kind = 'all' } = {}) {
   return filtered.map((r) => decorateRow(r, store));
 }
 
-export function listMemories(userId, { store = 'all', query = '', kind = 'all' } = {}) {
+export function listMemories(userId, { store = 'all', query = '', kind = 'all', scope = 'all', projectId = null } = {}) {
+  const uid = Number(userId);
   const s = normalizeStore(store, { allowAll: true, fallback: 'all' });
   if (!s) throw new Error('store must be "manual", "auto", or "all"');
-  const manual = (s === 'all' || s === 'manual') ? queryStore(userId, 'manual', { query, kind }) : [];
-  const auto = (s === 'all' || s === 'auto') ? queryStore(userId, 'auto', { query, kind }) : [];
-  const manualTotal = db.prepare('SELECT COUNT(*) AS n FROM manual_memories WHERE user_id = ?').get(Number(userId)).n;
-  const autoTotal = db.prepare('SELECT COUNT(*) AS n FROM auto_memories WHERE user_id = ?').get(Number(userId)).n;
-  const visualManual = db.prepare("SELECT COUNT(*) AS n FROM manual_memories WHERE user_id = ? AND kind != 'text'").get(Number(userId)).n;
-  const visualAuto = db.prepare("SELECT COUNT(*) AS n FROM auto_memories WHERE user_id = ? AND kind != 'text'").get(Number(userId)).n;
+  const scName = normalizeScope(scope, { allowAll: true, fallback: 'all' });
+  const pid = projectId != null && Number.isFinite(Number(projectId)) && Number(projectId) > 0
+    ? Number(projectId)
+    : null;
+
+  const manual = (s === 'all' || s === 'manual') ? queryStore(uid, 'manual', { query, kind, scope: scName, projectId: pid }) : [];
+  const auto = (s === 'all' || s === 'auto') ? queryStore(uid, 'auto', { query, kind, scope: scName, projectId: pid }) : [];
+
+  const scAll = scopeWhereClause('all', pid);
+  const manualTotal = db.prepare(`SELECT COUNT(*) AS n FROM manual_memories WHERE user_id = ? ${scAll.sql}`).get(uid, ...scAll.params).n;
+  const autoTotal = db.prepare(`SELECT COUNT(*) AS n FROM auto_memories WHERE user_id = ? ${scAll.sql}`).get(uid, ...scAll.params).n;
+  const visualManual = db.prepare(`SELECT COUNT(*) AS n FROM manual_memories WHERE user_id = ? ${scAll.sql} AND kind != 'text'`).get(uid, ...scAll.params).n;
+  const visualAuto = db.prepare(`SELECT COUNT(*) AS n FROM auto_memories WHERE user_id = ? ${scAll.sql} AND kind != 'text'`).get(uid, ...scAll.params).n;
+
+  const projManual = pid ? db.prepare('SELECT COUNT(*) AS n FROM manual_memories WHERE user_id = ? AND project_id = ?').get(uid, pid).n : 0;
+  const projAuto = pid ? db.prepare('SELECT COUNT(*) AS n FROM auto_memories WHERE user_id = ? AND project_id = ?').get(uid, pid).n : 0;
+  const projRow = pid ? db.prepare('SELECT title FROM conversations WHERE id = ? AND user_id = ?').get(pid, uid) : null;
+
   return {
     manual,
     auto,
-    auto_enabled: isAutoMemoryEnabled(userId),
+    auto_enabled: isAutoMemoryEnabled(uid),
+    project_id: pid,
+    project_title: projRow?.title || null,
     counts: {
       manual: manualTotal,
       auto: autoTotal,
       total: manualTotal + autoTotal,
       visual: visualManual + visualAuto
+    },
+    project_counts: {
+      manual: projManual,
+      auto: projAuto,
+      total: projManual + projAuto
     }
   };
 }
@@ -325,7 +371,8 @@ export function saveMemory(userId, {
   imageBase64 = null,
   imageDataUrl = null,
   imageFilename = null,
-  sourceConversationId = null
+  sourceConversationId = null,
+  projectId = null
 } = {}) {
   const uid = Number(userId);
   if (!Number.isFinite(uid) || uid <= 0) throw new Error('valid user_id is required');
@@ -363,17 +410,22 @@ export function saveMemory(userId, {
   const normKey = normalizeKey(key);
   const normTags = normalizeTags(tags);
   const tagsJson = normTags.length ? JSON.stringify(normTags) : null;
+  const pid = projectId != null && Number.isFinite(Number(projectId)) && Number(projectId) > 0
+    ? Number(projectId)
+    : null;
   const table = TABLE_FOR[s];
 
-  // Dedupe by normalized key first, then by exact case-insensitive content within the same store + kind.
+  // Dedupe by normalized key first, then by exact case-insensitive content within the same store + kind + project scope.
   let existing = null;
   if (normKey) {
-    existing = db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND key = ? LIMIT 1`).get(uid, normKey);
+    existing = pid
+      ? db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND project_id = ? AND key = ? LIMIT 1`).get(uid, pid, normKey)
+      : db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND project_id IS NULL AND key = ? LIMIT 1`).get(uid, normKey);
   }
   if (!existing) {
-    existing = db
-      .prepare(`SELECT * FROM ${table} WHERE user_id = ? AND kind = ? AND lower(trim(content)) = lower(trim(?)) LIMIT 1`)
-      .get(uid, resolvedKind, text);
+    existing = pid
+      ? db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND project_id = ? AND kind = ? AND lower(trim(content)) = lower(trim(?)) LIMIT 1`).get(uid, pid, resolvedKind, text)
+      : db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND project_id IS NULL AND kind = ? AND lower(trim(content)) = lower(trim(?)) LIMIT 1`).get(uid, resolvedKind, text);
   }
 
   if (existing) {
@@ -403,10 +455,10 @@ export function saveMemory(userId, {
 
   const info = db
     .prepare(
-      `INSERT INTO ${table} (user_id, key, category, kind, content, tags, image_path, image_mime, source_conversation_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO ${table} (user_id, project_id, key, category, kind, content, tags, image_path, image_mime, source_conversation_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(uid, normKey, cat, resolvedKind, text, tagsJson, savedImgPath, savedImgMime, sourceConversationId ?? null);
+    .run(uid, pid, normKey, cat, resolvedKind, text, tagsJson, savedImgPath, savedImgMime, sourceConversationId ?? null);
 
   // Enforce per-store cap by trimming oldest entries if exceeded.
   const limit = s === 'manual' ? MAX_MANUAL_ITEMS : MAX_AUTO_ITEMS;
@@ -479,7 +531,8 @@ export function promoteAutoToManual(userId, autoId) {
     key: row.key,
     imagePath: row.image_path || null,
     imageMime: row.image_mime || null,
-    sourceConversationId: row.source_conversation_id
+    sourceConversationId: row.source_conversation_id,
+    projectId: row.project_id ?? null
   });
   db.prepare('DELETE FROM auto_memories WHERE id = ? AND user_id = ?').run(row.id, uid);
   // Only delete if manual didn't keep referencing the file (e.g. if overwritten).
@@ -491,11 +544,16 @@ export function promoteAutoToManual(userId, autoId) {
  * Search remembered visual items (faces, objects, images) with relevance scoring
  * across key/name, tags, description, category, and kind.
  */
-export function findVisualMemories(userId, { store = 'all', kind = 'all', query = '' } = {}) {
+export function findVisualMemories(userId, { store = 'all', kind = 'all', query = '', scope = 'all', projectId = null } = {}) {
   const uid = Number(userId);
   const s = normalizeStore(store, { allowAll: true, fallback: 'all' });
   if (!s) throw new Error('store must be "manual", "auto", or "all"');
   const k = normalizeKind(kind, { allowAll: true, fallback: 'all' });
+  const scName = normalizeScope(scope, { allowAll: true, fallback: 'all' });
+  const pid = projectId != null && Number.isFinite(Number(projectId)) && Number(projectId) > 0
+    ? Number(projectId)
+    : null;
+  const sc = scopeWhereClause(scName, pid);
   const stores = s === 'all' ? ['manual', 'auto'] : [s];
   const q = String(query || '').trim().toLowerCase();
   const tokens = q ? q.split(/[\s,]+/).filter(Boolean) : [];
@@ -504,8 +562,8 @@ export function findVisualMemories(userId, { store = 'all', kind = 'all', query 
   for (const st of stores) {
     const table = TABLE_FOR[st];
     const rows = db
-      .prepare(`SELECT * FROM ${table} WHERE user_id = ? AND kind != 'text' AND image_path IS NOT NULL ORDER BY id DESC`)
-      .all(uid);
+      .prepare(`SELECT * FROM ${table} WHERE user_id = ? ${sc.sql} AND kind != 'text' AND image_path IS NOT NULL ORDER BY id DESC`)
+      .all(uid, ...sc.params);
     for (const r of rows) {
       if (!r.image_path || !fs.existsSync(r.image_path)) continue;
       if (k !== 'all' && k !== 'visuals' && r.kind !== k) continue;
@@ -517,6 +575,7 @@ export function findVisualMemories(userId, { store = 'all', kind = 'all', query 
       const catLow = String(r.category || '').toLowerCase();
 
       let score = st === 'manual' ? 2 : 1; // manual slightly prioritized on ties
+      if (pid && Number(r.project_id) === pid) score += 3; // current project visuals prioritized on ties
       if (tokens.length) {
         let matchedTokens = 0;
         for (const tok of tokens) {
@@ -546,7 +605,7 @@ export function findVisualMemories(userId, { store = 'all', kind = 'all', query 
  * (`<targetDir>/memory_refs/<slug>.<ext>`) so restricted-mode tools and media
  * generators (`qwen_image`, `minimax_video`, `files`) can use it immediately.
  */
-export function stageVisualMemoryToDir(userId, { id = null, store = 'all', query = '', kind = 'all', targetDir }) {
+export function stageVisualMemoryToDir(userId, { id = null, store = 'all', query = '', kind = 'all', scope = 'all', projectId = null, targetDir }) {
   const uid = Number(userId);
   if (!targetDir) throw new Error('targetDir is required to stage a visual memory');
 
@@ -566,7 +625,7 @@ export function stageVisualMemoryToDir(userId, { id = null, store = 'all', query
     }
     if (!picked) throw new Error(`Visual memory #${id} not found.`);
   } else if (String(query || '').trim()) {
-    const hits = findVisualMemories(uid, { store, kind, query });
+    const hits = findVisualMemories(uid, { store, kind, query, scope, projectId });
     if (!hits.length) throw new Error(`No remembered image/face/object matched "${query}".`);
     pickedStore = hits[0].store;
     picked = getMemoryRaw(uid, pickedStore, hits[0].id);
@@ -607,10 +666,12 @@ export function stageVisualMemoryToDir(userId, { id = null, store = 'all', query
 }
 
 /** Forget memories by id or substring query in one or both stores. */
-export function forgetMatchingMemories(userId, { store = 'all', id = null, query = '' } = {}) {
+export function forgetMatchingMemories(userId, { store = 'all', id = null, query = '', scope = 'all', projectId = null } = {}) {
   const uid = Number(userId);
   const s = normalizeStore(store, { allowAll: true, fallback: 'all' });
   if (!s) throw new Error('store must be "manual", "auto", or "all"');
+  const scName = normalizeScope(scope, { allowAll: true, fallback: 'all' });
+  const sc = scopeWhereClause(scName, projectId);
   const targets = s === 'all' ? ['manual', 'auto'] : [s];
   const removed = [];
 
@@ -634,7 +695,7 @@ export function forgetMatchingMemories(userId, { store = 'all', id = null, query
 
   for (const st of targets) {
     const table = TABLE_FOR[st];
-    const rows = db.prepare(`SELECT * FROM ${table} WHERE user_id = ?`).all(uid);
+    const rows = db.prepare(`SELECT * FROM ${table} WHERE user_id = ? ${sc.sql}`).all(uid, ...sc.params);
     for (const r of rows) {
       const hay = `${r.content || ''} ${r.key || ''} ${r.category || ''} ${r.tags || ''} ${r.kind || ''}`.toLowerCase();
       if (hay.includes(q)) {
@@ -648,31 +709,34 @@ export function forgetMatchingMemories(userId, { store = 'all', id = null, query
   return { removed, count: removed.length };
 }
 
-export function clearMemories(userId, store = 'all') {
+export function clearMemories(userId, store = 'all', { scope = 'all', projectId = null } = {}) {
   const uid = Number(userId);
   const s = normalizeStore(store, { allowAll: true, fallback: 'all' });
   if (!s) throw new Error('store must be "manual", "auto", or "all"');
+  const scName = normalizeScope(scope, { allowAll: true, fallback: 'all' });
+  const sc = scopeWhereClause(scName, projectId);
   let manualCleared = 0;
   let autoCleared = 0;
   const mediaToCheck = [];
 
   if (s === 'all' || s === 'manual') {
-    for (const r of db.prepare('SELECT image_path FROM manual_memories WHERE user_id = ? AND image_path IS NOT NULL').all(uid)) {
+    for (const r of db.prepare(`SELECT image_path FROM manual_memories WHERE user_id = ? ${sc.sql} AND image_path IS NOT NULL`).all(uid, ...sc.params)) {
       mediaToCheck.push(r.image_path);
     }
-    manualCleared = db.prepare('DELETE FROM manual_memories WHERE user_id = ?').run(uid).changes;
+    manualCleared = db.prepare(`DELETE FROM manual_memories WHERE user_id = ? ${sc.sql}`).run(uid, ...sc.params).changes;
   }
   if (s === 'all' || s === 'auto') {
-    for (const r of db.prepare('SELECT image_path FROM auto_memories WHERE user_id = ? AND image_path IS NOT NULL').all(uid)) {
+    for (const r of db.prepare(`SELECT image_path FROM auto_memories WHERE user_id = ? ${sc.sql} AND image_path IS NOT NULL`).all(uid, ...sc.params)) {
       mediaToCheck.push(r.image_path);
     }
-    autoCleared = db.prepare('DELETE FROM auto_memories WHERE user_id = ?').run(uid).changes;
+    autoCleared = db.prepare(`DELETE FROM auto_memories WHERE user_id = ? ${sc.sql}`).run(uid, ...sc.params).changes;
   }
   for (const p of mediaToCheck) cleanupOrphanedMedia(p);
 
   return {
     ok: true,
     store: s,
+    scope: scName,
     manual_cleared: manualCleared,
     auto_cleared: autoCleared,
     total_cleared: manualCleared + autoCleared
@@ -681,34 +745,55 @@ export function clearMemories(userId, store = 'all') {
 
 /**
  * Build the persistent memory block appended to the system prompt.
+ * Includes account-wide Global memories plus Project memories shared across the
+ * active project's main chat and all of its sub-chats.
  * Items are ordered oldest-first (`id ASC`) so appending new memories keeps the
  * existing prefix stable for KV caching.
  */
-export function buildMemorySystemBlock(userId, { hasMemoryTools = true } = {}) {
+export function buildMemorySystemBlock(userId, { hasMemoryTools = true, conversationId = null } = {}) {
   if (userId == null) return '';
   const uid = Number(userId);
   if (!Number.isFinite(uid) || uid <= 0) return '';
 
+  const projectId = conversationId ? resolveProjectRootId(conversationId) : null;
+  const projRow = projectId
+    ? db.prepare('SELECT id, title FROM conversations WHERE id = ? AND user_id = ?').get(projectId, uid)
+    : null;
+  const activeProjId = projRow ? Number(projRow.id) : null;
+
   const autoEnabled = isAutoMemoryEnabled(uid);
-  const manualRows = db
-    .prepare('SELECT id, key, category, kind, content, tags, image_path FROM manual_memories WHERE user_id = ? ORDER BY id ASC LIMIT ?')
+  const globalManual = db
+    .prepare('SELECT id, key, category, kind, content, tags, image_path FROM manual_memories WHERE user_id = ? AND project_id IS NULL ORDER BY id ASC LIMIT ?')
     .all(uid, MAX_PROMPT_MANUAL);
-  const autoRows = db
-    .prepare('SELECT id, key, category, kind, content, tags, image_path FROM auto_memories WHERE user_id = ? ORDER BY id ASC LIMIT ?')
+  const globalAuto = db
+    .prepare('SELECT id, key, category, kind, content, tags, image_path FROM auto_memories WHERE user_id = ? AND project_id IS NULL ORDER BY id ASC LIMIT ?')
     .all(uid, MAX_PROMPT_AUTO);
 
-  if (!hasMemoryTools && !manualRows.length && !autoRows.length) return '';
+  const projManual = activeProjId
+    ? db.prepare('SELECT id, key, category, kind, content, tags, image_path FROM manual_memories WHERE user_id = ? AND project_id = ? ORDER BY id ASC LIMIT ?')
+        .all(uid, activeProjId, MAX_PROMPT_MANUAL)
+    : [];
+  const projAuto = activeProjId
+    ? db.prepare('SELECT id, key, category, kind, content, tags, image_path FROM auto_memories WHERE user_id = ? AND project_id = ? ORDER BY id ASC LIMIT ?')
+        .all(uid, activeProjId, MAX_PROMPT_AUTO)
+    : [];
 
-  const lines = ['[Persistent Memory — Shared Across All Conversations]'];
+  if (!hasMemoryTools && !globalManual.length && !globalAuto.length && !projManual.length && !projAuto.length) return '';
+
+  const lines = ['[Persistent Memory — Global & Project Memory]'];
   if (hasMemoryTools) {
     lines.push(
-      'You have two separate account-wide persistent memory stores shared across ALL conversations (not limited to this chat): "manual" (explicitly requested by the user) and "auto" (learned automatically). Anything saved here is remembered in every other existing and future conversation.',
-      '- Text memories: When the user explicitly asks you to remember a fact/preference, call `memory__save_memory` with `store: "manual"`.',
-      '- Visual memories (images, faces, objects): When the user asks you to remember an image, person/face, character, outfit, or object (e.g. "remember this face as Priya", "remember this car"), call `memory__remember_visual` with `store: "manual"`, `kind` ("face" | "object" | "image"), a clear `name`/`key`, rich `description`, searchable `tags`, and `image_path` (or `"latest"` for the most recently attached/generated image).',
+      'You have two persistent memory stores ("manual" = explicitly requested by the user; "auto" = learned automatically) across two scopes:',
+      '- **Global scope (`scope: "global"`)**: Shared across ALL conversations in the user\'s account.',
+      activeProjId
+        ? `- **Project scope (\`scope: "project"\`, current project "${projRow.title || 'Project'}")**: Shared across this main/project chat AND all of its sub-chats (isolated from unrelated projects). Use \`scope: "project"\` whenever remembering project decisions, architecture, characters, scenes, or assets specific to this project and its sub-chats.`
+        : '- **Project scope (`scope: "project"`)**: Shared across a main/project chat and all of its sub-chats.',
+      '- Text memories: Call `memory__save_memory` with `store: "manual"` (when asked) or `store: "auto"`, and set `scope` to `"project"` or `"global"`.',
+      '- Visual memories (images, faces, objects): Call `memory__remember_visual` with `store`, `scope` (`"project"` or `"global"`), `kind` (`"face"` | `"object"` | `"image"`), `name`, rich `description`, `tags`, and `image_path` (or `"latest"`).',
       autoEnabled
-        ? '- Automatic memory is ENABLED: proactively call `memory__save_memory(store="auto")` for durable text preferences/workflows, and `memory__remember_visual(store="auto")` when a recurring character face, product/object, or key visual reference appears worth reusing across future chats.'
+        ? '- Automatic memory is ENABLED: proactively save durable global preferences with `store: "auto", scope: "global"` and recurring project facts/characters/assets with `store: "auto", scope: "project"`.'
         : '- Automatic memory is currently DISABLED by the user: do NOT save with `store: "auto"`. Only save with `store: "manual"` when explicitly asked.',
-      '- Finding & using remembered visuals later: When the user refers to a previously remembered face, object, or image (e.g. "generate a video with Priya", "use the car I saved"), call `memory__find_visual_memories` or directly `memory__use_visual_memory(id/query)` to stage the image into the current chat workspace (`memory_refs/...`) so you can inspect it and pass its returned path to `qwen_image`, `minimax_video`, or other tools.',
+      '- Finding & using remembered visuals: Call `memory__find_visual_memories` or `memory__use_visual_memory(id/query)` to stage a remembered image into the current chat workspace (`memory_refs/...`).',
       '- Forgetting/clearing: When asked to forget or clear memory, call `memory__forget_memory` or `memory__clear_memories`.'
     );
   }
@@ -733,13 +818,24 @@ export function buildMemorySystemBlock(userId, { hasMemoryTools = true } = {}) {
     return out;
   };
 
-  if (manualRows.length) {
-    lines.push('', 'Manual Memory (user-saved — follow these reliably):');
-    lines.push(...formatEntries(manualRows, 'manual'));
+  if (projManual.length || projAuto.length) {
+    lines.push('', `Project Memory ("${projRow.title || 'Project'}" — shared across main chat & all sub-chats):`);
+    if (projManual.length) {
+      lines.push('Manual (project):');
+      lines.push(...formatEntries(projManual, 'manual'));
+    }
+    if (projAuto.length) {
+      lines.push('Auto (project):');
+      lines.push(...formatEntries(projAuto, 'auto'));
+    }
   }
-  if (autoRows.length) {
-    lines.push('', 'Auto Memory (automatically learned context):');
-    lines.push(...formatEntries(autoRows, 'auto'));
+  if (globalManual.length) {
+    lines.push('', 'Global Manual Memory (user-saved — follow these reliably across all chats):');
+    lines.push(...formatEntries(globalManual, 'manual'));
+  }
+  if (globalAuto.length) {
+    lines.push('', 'Global Auto Memory (automatically learned across all chats):');
+    lines.push(...formatEntries(globalAuto, 'auto'));
   }
 
   return lines.join('\n');

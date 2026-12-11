@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { db } from '../db.js';
+import { db, resolveProjectRootId } from '../db.js';
 import { runWithPolicy, resolvePath, fileRoot } from '../services/builtin/policy.js';
 import {
   MEMORY_CATEGORIES,
@@ -18,7 +18,8 @@ import {
   clearMemories,
   isAutoMemoryEnabled,
   setAutoMemoryEnabled,
-  normalizeStore
+  normalizeStore,
+  normalizeScope
 } from '../services/memory.js';
 
 const router = Router();
@@ -27,25 +28,48 @@ function ownedConv(req, id) {
   return db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(Number(id), req.user.id) || null;
 }
 
-// GET /api/memories?store=all|manual|auto&kind=all|text|visuals|face|object|image&q=...
+function resolveOwnedProjectId(req, { conversationId = null, projectId = null } = {}) {
+  if (projectId != null && projectId !== '') {
+    const c = ownedConv(req, projectId);
+    return c ? resolveProjectRootId(c.id) : null;
+  }
+  if (conversationId != null && conversationId !== '') {
+    const c = ownedConv(req, conversationId);
+    return c ? resolveProjectRootId(c.id) : null;
+  }
+  return null;
+}
+
+// GET /api/memories?store=all|manual|auto&kind=all|text|visuals|face|object|image&scope=all|project|global&conversation_id=...&q=...
 router.get('/', (req, res) => {
   try {
     const store = req.query.store || 'all';
     const kind = req.query.kind || 'all';
+    const scope = req.query.scope || 'all';
     const query = req.query.q || '';
-    const data = listMemories(req.user.id, { store, kind, query });
+    const projectId = resolveOwnedProjectId(req, {
+      conversationId: req.query.conversation_id,
+      projectId: req.query.project_id
+    });
+    const data = listMemories(req.user.id, { store, kind, query, scope, projectId });
     res.json({ ...data, categories: MEMORY_CATEGORIES, kinds: MEMORY_KINDS, visual_kinds: VISUAL_KINDS });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
 });
 
-// GET /api/memories/visuals/search?q=...&kind=all|face|object|image&store=all|manual|auto
+// GET /api/memories/visuals/search?q=...&kind=all|face|object|image&store=all|manual|auto&scope=all|project|global&conversation_id=...
 router.get('/visuals/search', (req, res) => {
   try {
+    const projectId = resolveOwnedProjectId(req, {
+      conversationId: req.query.conversation_id,
+      projectId: req.query.project_id
+    });
     const items = findVisualMemories(req.user.id, {
       store: req.query.store || 'all',
       kind: req.query.kind || 'all',
+      scope: req.query.scope || 'all',
+      projectId,
       query: req.query.q || ''
     }).map(({ _image_path, ...pub }) => pub);
     res.json({ items, count: items.length });
@@ -81,6 +105,14 @@ router.post('/', (req, res) => {
       imageSourcePath = runWithPolicy(conv, () => resolvePath(String(b.image_path), { mustExist: true }));
     }
 
+    const scope = normalizeScope(b.scope, { allowAll: false, fallback: 'global' });
+    const projectId = scope === 'project'
+      ? resolveOwnedProjectId(req, { conversationId: b.conversation_id, projectId: b.project_id })
+      : null;
+    if (scope === 'project' && !projectId) {
+      return res.status(400).json({ error: 'conversation_id or project_id is required when scope="project"' });
+    }
+
     const result = saveMemory(req.user.id, {
       store,
       kind: b.kind || (imageSourcePath || b.image_base64 || b.image_data_url ? 'image' : 'text'),
@@ -93,13 +125,15 @@ router.post('/', (req, res) => {
       imageDataUrl: b.image_data_url || null,
       imageMime: b.image_mime || null,
       imageFilename: b.image_filename || b.name || null,
-      sourceConversationId: b.conversation_id ? Number(b.conversation_id) : null
+      sourceConversationId: b.conversation_id ? Number(b.conversation_id) : null,
+      projectId
     });
     if (result.skipped) {
       return res.status(409).json({ ok: false, skipped: true, error: result.reason });
     }
-    const snap = listMemories(req.user.id, { store: 'all' });
-    res.status(result.created ? 201 : 200).json({ ...result, counts: snap.counts, auto_enabled: snap.auto_enabled });
+    const ctxProjectId = resolveOwnedProjectId(req, { conversationId: b.conversation_id, projectId: b.project_id });
+    const snap = listMemories(req.user.id, { store: 'all', projectId: ctxProjectId });
+    res.status(result.created ? 201 : 200).json({ ...result, counts: snap.counts, project_counts: snap.project_counts, auto_enabled: snap.auto_enabled });
   } catch (e) {
     const status = e?.code === 'POLICY' ? 403 : 400;
     res.status(status).json({ error: e.message });
@@ -202,14 +236,19 @@ router.delete('/:store/:id', (req, res) => {
   }
 });
 
-// DELETE /api/memories?store=all|manual|auto -> clear one or both stores
+// DELETE /api/memories?store=all|manual|auto&scope=all|project|global&conversation_id=... -> clear one or both stores
 router.delete('/', (req, res) => {
   try {
     const store = normalizeStore(req.query.store ?? req.body?.store, { allowAll: true, fallback: 'all' });
     if (!store) return res.status(400).json({ error: 'store must be "manual", "auto", or "all"' });
-    const result = clearMemories(req.user.id, store);
-    const snap = listMemories(req.user.id, { store: 'all' });
-    res.json({ ...result, counts: snap.counts, auto_enabled: isAutoMemoryEnabled(req.user.id) });
+    const scope = normalizeScope(req.query.scope ?? req.body?.scope, { allowAll: true, fallback: 'all' });
+    const projectId = resolveOwnedProjectId(req, {
+      conversationId: req.query.conversation_id ?? req.body?.conversation_id,
+      projectId: req.query.project_id ?? req.body?.project_id
+    });
+    const result = clearMemories(req.user.id, store, { scope, projectId });
+    const snap = listMemories(req.user.id, { store: 'all', projectId });
+    res.json({ ...result, counts: snap.counts, project_counts: snap.project_counts, auto_enabled: isAutoMemoryEnabled(req.user.id) });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }

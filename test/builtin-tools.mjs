@@ -320,16 +320,31 @@ async function main() {
       fresh?.shell_enabled === 1,
     JSON.stringify(fresh)
   );
-  // Renaming the chat renames its default folder under aitemp_root and preserves files inside it.
+  // Renaming the chat manually does NOT rename the folder after initial creation / AI auto-naming.
   fs.writeFileSync(path.join(expectedDir, 'keep.txt'), 'kept');
   const renamed = (await api(`/conversations/${fresh.id}`, { method: 'PATCH', body: { title: 'My: Cool/Chat?' } })).data;
-  const expectedRenamedDir = path.join(tmp, 'aitemp', `${fresh.id} - My Cool Chat`);
   check(
-    'renaming a chat in the default parent folder renames its folder to "<id> - <sanitized title>"',
-    renamed?.workdir === expectedRenamedDir &&
-      fs.existsSync(path.join(expectedRenamedDir, 'keep.txt')) &&
-      !fs.existsSync(expectedDir),
+    'renaming a chat manually keeps its existing folder untouched',
+    renamed?.title === 'My: Cool/Chat?' &&
+      renamed?.workdir === expectedDir &&
+      fs.existsSync(path.join(expectedDir, 'keep.txt')),
     JSON.stringify(renamed)
+  );
+  // Explicitly renaming the folder via /fs/rename renames it on disk and auto-updates the chat folder link.
+  const sub = (await api('/conversations', { method: 'POST', body: { parent_id: fresh.id, title: 'Sub' } })).data;
+  const manualRenamedDir = path.join(tmp, 'aitemp', `${fresh.id} - Custom Folder Name`);
+  const fsRen = (await api('/fs/rename', { method: 'POST', body: { from: expectedDir, to: manualRenamedDir } })).data;
+  const freshAfter = (await api(`/conversations/${fresh.id}`)).data;
+  const subAfter = (await api(`/conversations/${sub.id}`)).data;
+  check(
+    'renaming the folder via /fs/rename renames on disk and auto-updates chat & sub-chat workdir links',
+    fsRen?.ok &&
+      fsRen?.path === manualRenamedDir &&
+      fs.existsSync(path.join(manualRenamedDir, 'keep.txt')) &&
+      !fs.existsSync(expectedDir) &&
+      freshAfter?.workdir === manualRenamedDir &&
+      subAfter?.workdir === manualRenamedDir,
+    JSON.stringify({ fsRen, freshWorkdir: freshAfter?.workdir, subWorkdir: subAfter?.workdir })
   );
   // A chat whose workdir is outside the default parent folder is NOT renamed on title change.
   const customDir = path.join(tmp, 'custom-project');

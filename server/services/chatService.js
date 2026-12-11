@@ -152,6 +152,39 @@ function describeProducedFile(qualifiedName, args) {
   }
 }
 
+/** Extract audio files produced by qwen3_tts tools so the UI renders an inline player. */
+function extractToolAudioFiles(name, resultText) {
+  if (!name || !name.startsWith('qwen3_tts__') || name === 'qwen3_tts__list_voices') return [];
+  if (typeof resultText !== 'string') return [];
+  const paths = [];
+  try {
+    const parsed = JSON.parse(resultText);
+    if (typeof parsed?.path === 'string') paths.push(parsed.path);
+    if (Array.isArray(parsed?.files)) {
+      for (const f of parsed.files) {
+        if (typeof f?.path === 'string') paths.push(f.path);
+      }
+    }
+  } catch { return []; }
+  const out = [];
+  for (const rel of paths) {
+    try {
+      const abs = resolvePath(rel, { mustExist: true });
+      const st = fs.statSync(abs);
+      if (st.isFile()) {
+        out.push({
+          path: abs,
+          name: path.basename(abs),
+          dir: false,
+          size: st.size,
+          mtime: st.mtime.toISOString()
+        });
+      }
+    } catch {}
+  }
+  return out;
+}
+
 /** Extract an image produced by screenshot tools so multimodal models can see it. */
 function extractToolImage(name, args, resultText) {
   let imgPath = null;
@@ -565,7 +598,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   } catch { /* ignore */ }
   const memorySystemBlock = memoryDisabledForChat
     ? ''
-    : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools });
+    : buildMemorySystemBlock(conversation.user_id, { hasMemoryTools, conversationId: conversation.id });
 
   const effectiveExtraSystem = [
     extraSystem,
@@ -931,6 +964,14 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
           addSeg({ t: 'f', i: roundFiles.length - 1 });
           emit('file_created', { id: tc.id, ...prod });
         } catch {}
+      }
+      for (const aud of extractToolAudioFiles(name, resultText)) {
+        if (!roundFiles.some((f) => f.path === aud.path)) {
+          producedFiles.push(aud);
+          roundFiles.push(aud);
+          addSeg({ t: 'f', i: roundFiles.length - 1 });
+          emit('file_created', { id: tc.id, ...aud });
+        }
       }
       const toolRow = msgInserter(db).run(conversation.id, 'tool', resultText, toolImg?.dataUrl || null, null, tc.id);
       lastRoundMsgId = toolRow.lastInsertRowid;

@@ -23,6 +23,8 @@ const EDITABLE_KEYS = [
   'llm_model_script',
   'image_model_script',
   'video_model_script',
+  'tts_model_script',
+  'asr_model_script',
   'reasoning_effort',
   'context_window',
   'context_compress_at',
@@ -91,7 +93,7 @@ router.put('/', requireAdmin, (req, res) => {
       }
       value = raw;
     }
-    if (key === 'llm_model_script' || key === 'image_model_script' || key === 'video_model_script') {
+    if (key === 'llm_model_script' || key === 'image_model_script' || key === 'video_model_script' || key === 'tts_model_script' || key === 'asr_model_script') {
       const raw = String(value || '').trim();
       if (raw && !path.isAbsolute(raw)) {
         return res.status(400).json({ error: `${key} must be an absolute path` });

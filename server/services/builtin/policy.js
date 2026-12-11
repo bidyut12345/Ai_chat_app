@@ -486,6 +486,57 @@ export function describeCall(qualifiedName, args) {
         ].filter(Boolean).join(' · ')
       };
     }
+    case 'qwen3_tts__list_voices':
+      return { kind: 'file', title: 'List Qwen3-TTS voices and variants', detail: '' };
+    case 'qwen3_tts__speak': {
+      const parts = [a.speaker || a.voice || 'Ryan', a.language || 'auto'];
+      if (a.instruct || a.instructions) parts.push(str(a.instruct || a.instructions).slice(0, 80));
+      return {
+        kind: 'file',
+        title: 'Synthesize speech (Qwen3-TTS CustomVoice)',
+        detail: str(a.text).slice(0, 300),
+        extra: parts.filter(Boolean).join(' · ')
+      };
+    }
+    case 'qwen3_tts__design_voice':
+      return {
+        kind: 'file',
+        title: 'Design voice & speak (Qwen3-TTS VoiceDesign)',
+        detail: str(a.text).slice(0, 300),
+        extra: str(a.voice_description || a.instruct).slice(0, 120)
+      };
+    case 'qwen3_tts__clone_voice':
+      return {
+        kind: 'file',
+        title: 'Clone voice & speak (Qwen3-TTS Base)',
+        detail: str(a.text).slice(0, 300),
+        extra: str(a.reference_audio || a.voice)
+      };
+    case 'qwen3_tts__speak_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : 0;
+      return {
+        kind: 'file',
+        title: `Synthesize batch of ${count} speech clip${count === 1 ? '' : 's'} (Qwen3-TTS)`,
+        detail: count ? str(a.items[0]?.text).slice(0, 220) : '',
+        extra: count ? `${count} clip(s)` : ''
+      };
+    }
+    case 'qwen3_asr__transcribe_audio':
+      return {
+        kind: 'file',
+        title: 'Transcribe audio (Qwen3-ASR)',
+        detail: str(a.path),
+        extra: [a.language || 'auto', a.npu ? 'NPU' : ''].filter(Boolean).join(' · ')
+      };
+    case 'qwen3_asr__transcribe_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : (Array.isArray(a.paths) ? a.paths.length : 0);
+      return {
+        kind: 'file',
+        title: `Transcribe batch of ${count} audio file${count === 1 ? '' : 's'} (Qwen3-ASR)`,
+        detail: count ? str(a.items?.[0]?.path || a.paths?.[0]).slice(0, 220) : '',
+        extra: [a.language || 'auto', a.npu ? 'NPU' : ''].filter(Boolean).join(' · ')
+      };
+    }
     case 'memory__clear_memories': {
       const st = str(a.store || 'all');
       const scope = st === 'manual' ? 'all Manual memories' : st === 'auto' ? 'all Auto memories' : 'ALL Manual & Auto memories';

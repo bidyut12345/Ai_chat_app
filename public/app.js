@@ -231,10 +231,15 @@ async function loadSettings() {
   $('#set-llm_model_script').value = s.llm_model_script ?? '';
   $('#set-image_model_script').value = s.image_model_script ?? '';
   $('#set-video_model_script').value = s.video_model_script ?? '';
+  const ttsScriptEl = $('#set-tts_model_script');
+  if (ttsScriptEl) ttsScriptEl.value = s.tts_model_script ?? '';
+  const asrScriptEl = $('#set-asr_model_script');
+  if (asrScriptEl) asrScriptEl.value = s.asr_model_script ?? '';
   const reg = $('#set-allow_registration');
   if (reg) reg.checked = String(s.allow_registration || '0') === '1';
   if (s.models) fillModelOptions(s.models);
   applyAdminUi();
+  if (state.currentUser?.is_admin) renderAllUsersLists();
   refreshHealth();
 }
 
@@ -906,6 +911,7 @@ async function openConversation(id, opts = {}) {
   // If this chat is generating, resume watching it live (skipping rounds already in DB).
   if (runningIds.has(id)) attachToRun(id, 0, runStartedAt.get(id), { sinceMsgId: maxLoadedMsgId() });
   loadPendingQuestions(id);
+  loadMemoriesSummary();
 }
 
 async function loadEarlierMessages(loadAll = false, btn = null) {
@@ -1930,8 +1936,25 @@ function tokenBreakdown(m) {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
 const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv)$/i;
+const AUDIO_EXT_RE = /\.(wav|mp3|ogg|flac|m4a|aac|opus)$/i;
 const isImageFile = (f) => !!f && !f.dir && IMAGE_EXT_RE.test(f.name || '');
 const isVideoFile = (f) => !!f && !f.dir && VIDEO_EXT_RE.test(f.name || '');
+const isAudioFile = (f) => !!f && !f.dir && AUDIO_EXT_RE.test(f.name || '');
+
+/** A produced audio file: inline audio player + filename + download link. */
+function audioChip(f) {
+  const inlineUrl = fileUrl(f.path, false);
+  const dlUrl = fileUrl(f.path);
+  return el('figure', { class: 'file-chip file-chip-audio', title: f.path || f.name },
+    el('audio', { class: 'file-audio', src: inlineUrl, controls: true, preload: 'metadata' }),
+    el('figcaption', {},
+      el('span', {}, '🔊'),
+      el('span', { class: 'file-chip-name' }, f.name),
+      el('span', { class: 'file-chip-size' }, fmtSize(f.size)),
+      el('a', { class: 'file-chip-dl', href: dlUrl, download: f.name, title: 'Download' }, '⬇ save')
+    )
+  );
+}
 
 /** A produced video file: inline player with dialog popup + download + SeedVR2 upscale buttons. */
 function videoChip(f) {
@@ -2409,13 +2432,15 @@ function fileChips(files) {
   const box = el('div', { class: 'file-chips' });
   const images = files.filter(isImageFile);
   const videos = files.filter(isVideoFile);
-  const others = files.filter((f) => !isImageFile(f) && !isVideoFile(f));
+  const audios = files.filter(isAudioFile);
+  const others = files.filter((f) => !isImageFile(f) && !isVideoFile(f) && !isAudioFile(f));
 
   // Several pictures read better as one grid than as a stack of chips.
   if (images.length > 1) box.append(imageGallery(images));
   else if (images.length === 1) box.append(imageChip(images[0]));
 
   for (const f of videos) box.append(videoChip(f));
+  for (const f of audios) box.append(audioChip(f));
 
   for (const f of others) {
     const chip = el('span', {
@@ -3733,13 +3758,25 @@ async function browseFolder(p) {
     list.innerHTML = '';
     if (!folderPicker.drives.length && !r.entries) list.append(el('div', { class: 'muted' }, 'No folders here'));
     for (const e of (r.entries || []).filter((x) => x.dir)) {
-      list.append(
-        el('div', { class: 'file-row', onclick: () => browseFolder(e.path) },
-          el('span', { class: 'file-ico' }, '📁'),
-          el('span', { class: 'file-name' }, e.name),
-          el('span', { class: 'file-meta' }, ''))
+      const row = el('div', { class: 'file-row', onclick: () => browseFolder(e.path) },
+        el('span', { class: 'file-ico' }, '📁'),
+        el('span', { class: 'file-name' }, e.name),
+        el('span', { class: 'file-meta' }, ''),
+        folderPicker.path
+          ? el('span', { class: 'file-acts', onclick: (ev) => ev.stopPropagation() },
+              el('button', {
+                type: 'button',
+                class: 'btn btn-ghost icon-btn',
+                title: 'Rename folder',
+                onclick: (ev) => { ev.stopPropagation(); renameFolderEntry(e, row); }
+              }, '✎')
+            )
+          : null
       );
+      list.append(row);
     }
+    const renameCurBtn = $('#btn-folder-rename');
+    if (renameCurBtn) renameCurBtn.disabled = !folderPicker.path || !folderPicker.parent;
     if (r.truncated) list.append(el('div', { class: 'muted' }, `… ${r.total - 3000} more entries not shown`));
     folderError('');
   } catch (e) {
@@ -4097,6 +4134,94 @@ async function createFolder() {
     const r = await api('/fs/mkdir', { method: 'POST', body: { path: `${base.replace(/[\\/]+$/, '')}${sep}${name}` } });
     $('#folder-new').value = '';
     await browseFolder(r.path);
+  } catch (e) {
+    folderError(e.message);
+  }
+}
+
+function applyRelinkedFolders(updatedConvs) {
+  if (!Array.isArray(updatedConvs) || !updatedConvs.length) return;
+  let touchedCurrent = false;
+  for (const upd of updatedConvs) {
+    const match = state.conversations.find((c) => c.id === upd.id);
+    if (match) {
+      match.workdir = upd.workdir;
+      if (upd.id === state.currentId) touchedCurrent = true;
+    }
+  }
+  if (touchedCurrent) {
+    const c = current();
+    if (c && $('#co-workdir')) $('#co-workdir').value = c.workdir || '';
+    updateToolsHint();
+  }
+  renderConvList();
+}
+
+async function performFolderRename(fromPath, newName, { navigateToRenamed = false } = {}) {
+  const cleanName = String(newName || '').trim();
+  const baseName = fromPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  if (!cleanName || cleanName === baseName) return false;
+  const parent = parentDirOf(fromPath.replace(/[\\/]+$/, ''));
+  if (!parent) {
+    folderError('Cannot rename a root folder');
+    return false;
+  }
+  const toPath = `${parent}${cleanName}`;
+  const res = await api('/fs/rename', { method: 'POST', body: { from: fromPath, to: toPath } });
+  applyRelinkedFolders(res.updated_conversations);
+  toast(res.updated_conversations?.length
+    ? `Folder renamed & updated ${res.updated_conversations.length} chat link(s)`
+    : `Renamed folder to ${cleanName}`);
+  await browseFolder(navigateToRenamed ? res.path : folderPicker.path);
+  return true;
+}
+
+function renameFolderEntry(e, row) {
+  const nameEl = $('.file-name', row);
+  if (!nameEl) return;
+  const input = el('input', {
+    class: 'file-rename',
+    value: e.name,
+    type: 'text',
+    spellcheck: 'false',
+    onclick: (ev) => ev.stopPropagation()
+  });
+  nameEl.replaceWith(input);
+  input.focus();
+  input.setSelectionRange(0, e.name.length);
+  let done = false;
+  const commit = async () => {
+    if (done) return;
+    done = true;
+    const next = input.value.trim();
+    if (!next || next === e.name) return browseFolder(folderPicker.path);
+    try {
+      await performFolderRename(e.path, next, { navigateToRenamed: false });
+    } catch (err) {
+      folderError(err.message);
+      await browseFolder(folderPicker.path);
+    }
+  };
+  input.addEventListener('keydown', (ev) => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+    if (ev.key === 'Escape') { ev.preventDefault(); done = true; browseFolder(folderPicker.path); }
+  });
+  input.addEventListener('blur', () => { if (input.isConnected) commit(); });
+}
+
+async function renameCurrentFolder() {
+  const cur = (folderPicker.path || $('#folder-path').value || '').trim();
+  if (!cur || !folderPicker.parent) {
+    return folderError('Open a subfolder first to rename it');
+  }
+  const oldName = cur.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  const next = prompt('Rename folder to:', oldName);
+  if (next == null) return;
+  const clean = next.trim();
+  if (!clean || clean === oldName) return;
+  try {
+    await performFolderRename(cur, clean, { navigateToRenamed: true });
   } catch (e) {
     folderError(e.message);
   }
@@ -6903,6 +7028,8 @@ async function saveSettings(e) {
     llm_model_script: $('#set-llm_model_script').value.trim(),
     image_model_script: $('#set-image_model_script').value.trim(),
     video_model_script: $('#set-video_model_script').value.trim(),
+    tts_model_script: $('#set-tts_model_script')?.value.trim() || '',
+    asr_model_script: $('#set-asr_model_script')?.value.trim() || '',
     allow_registration: $('#set-allow_registration')?.checked ? '1' : '0'
   };
   const key = $('#set-api_key').value.trim();
@@ -7819,6 +7946,7 @@ function applyAdminUi() {
     n.disabled = !admin;
   }
   $('#settings-admin-hint')?.classList.toggle('hidden', admin);
+  $('#settings-users-card')?.classList.toggle('hidden', !admin);
   const pick = $('#btn-pick-workdir');
   if (pick) {
     pick.disabled = !admin;
@@ -7865,35 +7993,49 @@ function hideUserMenu() { $('#user-menu')?.classList.add('hidden'); }
 async function openUsersDialog() {
   hideUserMenu();
   $('#dlg-users').showModal();
-  await renderUsersList();
+  await renderAllUsersLists();
 }
 
-async function renderUsersList() {
-  const box = $('#users-list');
+async function renderUsersInto(box, usersData = null) {
+  if (!box) return null;
   box.textContent = '';
-  let r;
-  try { r = await api('/auth/users'); } catch (e) { box.append(el('div', { class: 'muted' }, e.message)); return; }
+  let r = usersData;
+  if (!r) {
+    try { r = await api('/auth/users'); } catch (e) { box.append(el('div', { class: 'muted' }, e.message)); return null; }
+  }
   for (const u of r.users) {
     const row = el('div', { class: 'user-row' },
       el('span', { class: 'user-row-name' }, u.username, u.is_admin ? el('span', { class: 'tag tag-admin' }, 'admin') : null),
       el('span', { class: 'user-row-count muted' }, `${u.conversation_count} chats`)
     );
-    if (u.id !== state.currentUser.id) {
+    if (u.id !== state.currentUser?.id) {
       row.append(
-        el('button', { class: 'link-btn', onclick: () => toggleAdmin(u) }, u.is_admin ? 'Revoke admin' : 'Make admin'),
-        el('button', { class: 'link-btn danger', onclick: () => deleteUser(u) }, 'Delete')
+        el('button', { type: 'button', class: 'link-btn', onclick: () => toggleAdmin(u) }, u.is_admin ? 'Revoke admin' : 'Make admin'),
+        el('button', { type: 'button', class: 'link-btn danger', onclick: () => deleteUser(u) }, 'Delete')
       );
     } else {
       row.append(el('span', { class: 'muted' }, 'you'));
     }
     box.append(row);
   }
+  return r;
+}
+
+async function renderAllUsersLists() {
+  const dlgBox = $('#users-list');
+  const setBox = $('#settings-users-list');
+  const r = await renderUsersInto(dlgBox || setBox);
+  if (dlgBox && setBox) await renderUsersInto(setBox, r);
+}
+
+async function renderUsersList() {
+  await renderAllUsersLists();
 }
 
 async function toggleAdmin(u) {
   try {
     await api(`/auth/users/${u.id}`, { method: 'PATCH', body: { is_admin: !u.is_admin } });
-    await renderUsersList();
+    await renderAllUsersLists();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -7901,22 +8043,26 @@ async function deleteUser(u) {
   if (!confirm(`Delete user "${u.username}"? This permanently removes their chats.`)) return;
   try {
     await api(`/auth/users/${u.id}`, { method: 'DELETE' });
-    await renderUsersList();
+    await renderAllUsersLists();
     toast('User deleted');
   } catch (e) { toast(e.message, true); }
 }
 
-async function createUser() {
-  const username = $('#nu-username').value.trim();
-  const password = $('#nu-password').value;
-  const is_admin = $('#nu-admin').checked;
+async function createUserFrom(userSel, passSel, adminSel) {
+  const username = $(userSel).value.trim();
+  const password = $(passSel).value;
+  const is_admin = $(adminSel).checked;
   if (!username || !password) { toast('Username and password required', true); return; }
   try {
     await api('/auth/users', { method: 'POST', body: { username, password, is_admin } });
-    $('#nu-username').value = ''; $('#nu-password').value = ''; $('#nu-admin').checked = false;
-    await renderUsersList();
+    $(userSel).value = ''; $(passSel).value = ''; $(adminSel).checked = false;
+    await renderAllUsersLists();
     toast('User created');
   } catch (e) { toast(e.message, true); }
+}
+
+async function createUser() {
+  return createUserFrom('#nu-username', '#nu-password', '#nu-admin');
 }
 
 async function changePassword(e) {
@@ -7951,6 +8097,11 @@ function wire() {
     const btn = e.target.closest('.mem-kind-pill');
     if (!btn) return;
     setMemoryKindFilter(btn.dataset.kind || 'all');
+  });
+  $('#mem-scope-filters')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.mem-kind-pill');
+    if (!btn) return;
+    setMemoryScopeFilter(btn.dataset.scope || 'all');
   });
   $('#btn-mem-pick-img')?.addEventListener('click', () => $('#mem-img-file')?.click());
   $('#mem-img-file')?.addEventListener('change', (e) => handleMemoryImagePick(e.currentTarget));
@@ -8230,6 +8381,7 @@ function wire() {
   });
   $('#btn-folder-up').onclick = () => folderPicker.parent && browseFolder(folderPicker.parent);
   $('#btn-folder-home').onclick = () => browseFolder(folderPicker.home || '');
+  $('#btn-folder-rename')?.addEventListener('click', renameCurrentFolder);
   $('#btn-folder-create').onclick = createFolder;
   $('#folder-new').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -8533,6 +8685,10 @@ function wire() {
   $('#btn-logout').addEventListener('click', doLogout);
   $('#btn-manage-users').addEventListener('click', openUsersDialog);
   $('#nu-create').addEventListener('click', createUser);
+  $('#su-create')?.addEventListener('click', () => createUserFrom('#su-username', '#su-password', '#su-admin'));
+  $('#tab-btn-accounts')?.addEventListener('click', () => {
+    if (state.currentUser?.is_admin) renderAllUsersLists();
+  });
   $('#change-password-form').addEventListener('submit', changePassword);
   $('#btn-change-password').addEventListener('click', () => { hideUserMenu(); $('#dlg-change-password').showModal(); });
 
@@ -8819,10 +8975,14 @@ async function loadBackgroundTasks(filter = activeTasksFilter) {
 const memoryUi = {
   tab: 'manual',
   kindFilter: 'all',
+  scopeFilter: 'all',
+  projectId: null,
+  projectTitle: null,
   manual: [],
   auto: [],
   autoEnabled: true,
   counts: { manual: 0, auto: 0, total: 0, visual: 0 },
+  projectCounts: { manual: 0, auto: 0, total: 0 },
   editingKey: null, // `${store}:${id}`
   stagedImage: null // { previewUrl, dataUrl?, workspacePath?, conversationId?, mime, filename }
 };
@@ -8857,10 +9017,14 @@ function applyMemoryBadge(counts) {
 
 async function loadMemoriesSummary() {
   try {
-    const r = await api('/memories');
+    const qs = state.currentId ? `?conversation_id=${encodeURIComponent(state.currentId)}` : '';
+    const r = await api(`/memories${qs}`);
     memoryUi.manual = Array.isArray(r.manual) ? r.manual : [];
     memoryUi.auto = Array.isArray(r.auto) ? r.auto : [];
     memoryUi.autoEnabled = r.auto_enabled !== false;
+    memoryUi.projectId = r.project_id ?? null;
+    memoryUi.projectTitle = r.project_title || null;
+    if (r.project_counts) memoryUi.projectCounts = r.project_counts;
     applyMemoryBadge(r.counts);
   } catch { /* ignore when not logged in */ }
 }
@@ -8950,6 +9114,7 @@ async function openMemoryModal(initialTab = null, { keepStaged = false } = {}) {
   const searchEl = $('#mem-search');
   if (searchEl) searchEl.value = '';
   setMemoryKindFilter('all', false);
+  setMemoryScopeFilter('all', false);
   openModal('#dlg-memory');
   await loadMemories();
 }
@@ -8957,16 +9122,53 @@ async function openMemoryModal(initialTab = null, { keepStaged = false } = {}) {
 async function loadMemories() {
   const listEl = $('#mem-list');
   try {
-    const r = await api('/memories');
+    const qs = state.currentId ? `?conversation_id=${encodeURIComponent(state.currentId)}` : '';
+    const r = await api(`/memories${qs}`);
     memoryUi.manual = Array.isArray(r.manual) ? r.manual : [];
     memoryUi.auto = Array.isArray(r.auto) ? r.auto : [];
     memoryUi.autoEnabled = r.auto_enabled !== false;
+    memoryUi.projectId = r.project_id ?? null;
+    memoryUi.projectTitle = r.project_title || null;
+    if (r.project_counts) memoryUi.projectCounts = r.project_counts;
     applyMemoryBadge(r.counts);
+    syncMemoryScopeUi();
     const chk = $('#chk-auto-memory');
     if (chk) chk.checked = memoryUi.autoEnabled;
     renderMemoryList();
   } catch (e) {
     if (listEl) listEl.innerHTML = `<div class="mem-empty">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function setMemoryScopeFilter(scope, rerender = true) {
+  memoryUi.scopeFilter = scope || 'all';
+  for (const b of document.querySelectorAll('#mem-scope-filters .mem-kind-pill')) {
+    b.classList.toggle('active', (b.dataset.scope || 'all') === memoryUi.scopeFilter);
+  }
+  if (rerender) renderMemoryList();
+}
+
+function syncMemoryScopeUi() {
+  const hasProj = !!memoryUi.projectId;
+  const filt = $('#mem-scope-filters');
+  if (filt) filt.classList.toggle('hidden', !hasProj);
+  const pill = $('#mem-scope-project-pill');
+  if (pill) {
+    const n = memoryUi.projectCounts?.total || 0;
+    pill.textContent = n > 0 ? `📁 Project (${n})` : '📁 Project';
+    pill.title = memoryUi.projectTitle ? `Shared across "${memoryUi.projectTitle}" & all sub-chats` : 'Current project memories';
+  }
+  const sel = $('#mem-new-scope');
+  if (sel) {
+    const projOpt = sel.querySelector('option[value="project"]');
+    if (projOpt) projOpt.disabled = !hasProj;
+    if (!hasProj) sel.value = 'global';
+  }
+  const badge = $('#dlg-memory .mem-scope-badge');
+  if (badge) {
+    badge.textContent = hasProj
+      ? `Project "${memoryUi.projectTitle || 'Chat'}" + Global`
+      : 'Across all chats';
   }
 }
 
@@ -9061,10 +9263,13 @@ function renderMemoryList() {
   const q = ($('#mem-search')?.value || '').trim().toLowerCase();
   const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
   const kindFilter = memoryUi.kindFilter || 'all';
+  const scopeFilter = memoryUi.scopeFilter || 'all';
   const source = isManual ? memoryUi.manual : memoryUi.auto;
   const items = [...source].reverse().filter((m) => {
     const k = m.kind || 'text';
     if (kindFilter !== 'all' && k !== kindFilter) return false;
+    if (scopeFilter === 'project' && !m.project_id) return false;
+    if (scopeFilter === 'global' && m.project_id) return false;
     if (!tokens.length) return true;
     const hay = `${m.content || ''} ${m.category || ''} ${m.key || ''} ${(m.tags || []).join(' ')} ${k}`.toLowerCase();
     return tokens.every((tok) => hay.includes(tok));
@@ -9092,6 +9297,10 @@ function renderMemoryList() {
     const isVisual = !!(km && m.has_image && m.image_url);
 
     const meta = el('div', { class: 'mem-card-meta' },
+      el('span', {
+        class: `mem-scope-tag${m.project_id ? '' : ' is-global'}`,
+        title: m.project_id ? 'Shared across this project chat & all sub-chats' : 'Shared globally across all chats'
+      }, m.project_id ? '📁 Project' : '🌐 Global'),
       km ? el('span', { class: `mem-kind-badge ${km.cls}` }, `${km.icon} ${km.label}`) : null,
       el('span', { class: `mem-cat${isManual ? '' : ' is-auto'}` }, m.category || 'general'),
       m.key ? el('span', { class: 'mem-key' }, m.key) : null,
@@ -9233,8 +9442,11 @@ async function addMemoryFromModal() {
     (staged && !nameVal ? $('#mem-new-name') : inp)?.focus();
     return;
   }
+  const scopeVal = ($('#mem-new-scope')?.value || 'global') === 'project' && memoryUi.projectId ? 'project' : 'global';
   const body = {
     store: 'manual',
+    scope: scopeVal,
+    ...(state.currentId ? { conversation_id: state.currentId } : {}),
     kind: kindVal,
     content,
     category: cat?.value || (kindVal === 'face' ? 'person' : 'general'),
@@ -9276,14 +9488,20 @@ async function toggleAutoMemory(enabled) {
 }
 
 async function clearMemoryStore(store) {
+  const scope = memoryUi.scopeFilter === 'project' && memoryUi.projectId
+    ? 'project'
+    : (memoryUi.scopeFilter === 'global' ? 'global' : 'all');
+  const scopeLabel = scope === 'project' ? ` for project "${memoryUi.projectTitle || 'this project'}"` : (scope === 'global' ? ' (Global only)' : '');
   const label = store === 'manual'
-    ? `all ${memoryUi.counts.manual} Manual memories`
+    ? `all Manual memories${scopeLabel}`
     : store === 'auto'
-      ? `all ${memoryUi.counts.auto} Auto memories`
-      : `ALL ${memoryUi.counts.total} memories (both Manual and Auto)`;
+      ? `all Auto memories${scopeLabel}`
+      : `ALL memories (both Manual and Auto)${scopeLabel}`;
   if (!confirm(`Clear ${label}? This cannot be undone.`)) return;
   try {
-    const r = await api(`/memories?store=${encodeURIComponent(store)}`, { method: 'DELETE' });
+    const qs = new URLSearchParams({ store, scope });
+    if (state.currentId) qs.set('conversation_id', String(state.currentId));
+    const r = await api(`/memories?${qs.toString()}`, { method: 'DELETE' });
     await loadMemories();
     toast(`Cleared ${r.total_cleared || 0} memor${r.total_cleared === 1 ? 'y' : 'ies'}`);
   } catch (e) {

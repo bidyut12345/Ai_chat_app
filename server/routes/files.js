@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { db } from '../db.js';
+import { db, relinkRenamedWorkdir } from '../db.js';
 import { runWithPolicy, resolvePath, fileRoot, PolicyError } from '../services/builtin/policy.js';
 import { upscaleImage } from '../services/builtin/imageServer.js';
 import { upscaleVideo } from '../services/builtin/videoServer.js';
@@ -157,6 +157,44 @@ fsRouter.post('/mkdir', (req, res) => {
     const abs = expand(String(req.body?.path || ''));
     fs.mkdirSync(abs, { recursive: true });
     res.json({ path: abs });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// Admin-only folder/file rename on server disk; auto-updates any conversation
+// workdir (and stored path references) that pointed to or inside the renamed folder.
+fsRouter.post('/rename', (req, res) => {
+  try {
+    const rawFrom = String(req.body?.from || '').trim();
+    const rawTo = String(req.body?.to || '').trim();
+    if (!rawFrom || !rawTo) return res.status(400).json({ error: 'from and to are required' });
+    const fromAbs = expand(rawFrom);
+    const toAbs = expand(rawTo);
+    if (!fs.existsSync(fromAbs)) return res.status(404).json({ error: `Not found: ${fromAbs}` });
+    if (path.dirname(fromAbs) === fromAbs) {
+      return res.status(400).json({ error: 'Cannot rename a drive or filesystem root.' });
+    }
+    const sameCi = process.platform === 'win32' && fromAbs.toLowerCase() === toAbs.toLowerCase();
+    if (fromAbs === toAbs) {
+      return res.json({ ok: true, old_path: fromAbs, path: toAbs, updated_conversations: [] });
+    }
+    if (!sameCi && fs.existsSync(toAbs)) {
+      return res.status(409).json({ error: `Target already exists: ${toAbs}` });
+    }
+    const isDir = fs.statSync(fromAbs).isDirectory();
+    fs.mkdirSync(path.dirname(toAbs), { recursive: true });
+    fs.renameSync(fromAbs, toAbs);
+    let updated = [];
+    if (isDir) {
+      try {
+        updated = relinkRenamedWorkdir(fromAbs, toAbs);
+      } catch (dbErr) {
+        try { if (fs.existsSync(toAbs) && !fs.existsSync(fromAbs)) fs.renameSync(toAbs, fromAbs); } catch {}
+        throw dbErr;
+      }
+    }
+    res.json({ ok: true, old_path: fromAbs, path: toAbs, updated_conversations: updated });
   } catch (e) {
     sendError(res, e);
   }

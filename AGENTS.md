@@ -2387,6 +2387,98 @@ Status: **done**.
   - Headless Chrome verification (`verify_file_chip_editor.mjs`) + inspected screenshot (`file_chip_editor.png`): clicking `⬇ save` leaves the dialog closed, clicking the `dims.ps1` chip opens `#dlg-files` directly into the `dims.ps1` code editor with breadcrumbs (`🏠 work › dims.ps1`), and browser Back closes the dialog.
 - **Static-only changes** (`public/`) — just **reload the page** (if you haven't restarted since the earlier server-side changes, restart the port-3000 server too).
 
+### 2026-12-10 — Project (main chat) memory shared across sub-chats
+> "also remember project(main chat) memory and shared across sub chats"
+
+Status: **done**.
+- **Project-scoped persistent memory (`server/db.js`, `server/services/memory.js`)**:
+  - Added `project_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE` and indexes (`idx_manual_memories_project`, `idx_auto_memories_project`) to both `manual_memories` and `auto_memories` (`project_id IS NULL` = Global memory shared across all chats; `project_id = <root project id>` = Project memory shared across the main project chat and all descendant sub-chats, isolated from unrelated projects and auto-cleaned if the project chat is deleted).
+  - Added `resolveProjectRootId(conversationId)` in `server/db.js` to walk `parent_id` up to the root project chat.
+  - Updated `listMemories()`, `saveMemory()`, `findVisualMemories()`, `stageVisualMemoryToDir()`, `forgetMatchingMemories()`, `clearMemories()`, and `buildMemorySystemBlock()` to support `scope: "project" | "global" | "all"` and `projectId`, prioritizing current-project visuals on search ties and rendering dedicated `Project Memory ("<Project Title>" — shared across main chat & all sub-chats)` and `Global Memory` sections in the system prompt (passed from both `chatService.js` and `subagentService.js`).
+- **Built-in `memory` MCP tools & REST API (`server/services/builtin/memoryServer.js`, `server/routes/memories.js`)**:
+  - `save_memory` and `remember_visual` accept `scope: "project" | "global"` (defaulting to `"project"` when `category === "project"`, or `"global"` otherwise); `find_visual_memories`, `list_memories`, `forget_memory`, and `clear_memories` accept `scope` and automatically resolve `ctx.projectId`.
+  - `GET /api/memories`, `GET /api/memories/visuals/search`, `POST /api/memories`, and `DELETE /api/memories` accept `conversation_id` / `project_id` and `scope` (`all | project | global`).
+- **Memory Manager UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added scope filter pills (`All`, `📁 Project`, `🌐 Global`), a `#mem-new-scope` selector (`📁 This Project` / `🌐 Global`) when adding text or visual memories, `📁 Project` / `🌐 Global` badges on memory cards, project-aware badge/clear-store behavior, and automatic refresh when switching chats.
+- **Verified**:
+  - `node --check` clean on all 7 modified JS files (`server/db.js`, `server/services/memory.js`, `server/services/builtin/memoryServer.js`, `server/routes/memories.js`, `server/services/chatService.js`, `server/services/subagentService.js`, `public/app.js`).
+  - `test/memory.mjs`: **29 passed, 0 failed** (including main chat + sub-chat + grandchild sub-chat sharing project manual & auto memories + global memory, isolation from unrelated Project Beta, sub-chat system prompt injection, and `scope=project` clear keeping Global intact).
+- **Requires a server restart + page reload** (schema, routes, MCP tools, and client updates; running port-3000 instance left untouched).
+
+### 2026-12-10 — Restore user sign-up & user list; stop auto-renaming folder after AI title; allow renaming folder & updating chat link
+> "user sign up and user list is not there. 
+> on chat rename do not rename the folder after AI auto names it.
+> allow use to rename the folder and renaming it will auto update the chat folder link."
+
+Status: **done**.
+- **User Sign-Up & User List in Settings → Accounts (`public/index.html`, `public/app.js`)**:
+  - Added the **Users** card (`#settings-users-card`) directly inside Settings → Accounts (`#accounts-section`, visible to admins) alongside the **Registration & Sign-up** toggle (`#set-allow_registration`).
+  - Displays the live user list (`#settings-users-list`, with `admin` badges, chat counts, `Make admin` / `Revoke admin`, and `Delete`) and an inline **Create / sign up a user** form (`#su-username`, `#su-password`, `#su-admin`, `#su-create`), sharing `renderUsersInto()` / `renderAllUsersLists()` with `User menu → Manage users` (`#dlg-users`).
+- **Keep folder name unchanged on manual chat rename (`server/routes/conversations.js`)**:
+  - Removed `syncDefaultChatWorkdir()` from `PATCH /api/conversations/:id` so manual chat renames never rename the folder.
+  - Restricted `POST /api/conversations/:id/generate-title` to only call `syncDefaultChatWorkdir()` if the chat was still `'New chat'`; initial first-turn AI auto-naming (`autoTitle()` / `chatService.js`) continues naming `{id} - {title}` once.
+- **Explicit folder rename & automatic chat folder relinking (`server/db.js`, `server/routes/files.js`, `public/index.html`, `public/app.js`)**:
+  - Extracted `relinkRenamedWorkdir(oldDir, newDir)` in `server/db.js` to update `conversations.workdir` (including sub-chats and nested subdirectories) plus stored path references in `messages`, `file_changes`, and `video_batch_items` inside a transaction.
+  - Added admin-only `POST /api/fs/rename` (`{ from, to }`) in `server/routes/files.js`, renaming on disk and calling `relinkRenamedWorkdir()`.
+  - Added **`✎ Rename`** (`#btn-folder-rename`) for the active folder and inline **`✎`** rename buttons on every subfolder row in `#dlg-folder` (`#folder-list`), automatically updating `state.conversations`, `#co-workdir`, `updateToolsHint()`, and the sidebar list.
+- **Verified**:
+  - `node --check` clean on all modified JS files (`server/db.js`, `server/routes/conversations.js`, `server/routes/files.js`, `public/app.js`, `test/builtin-tools.mjs`).
+  - `test/builtin-tools.mjs`: **62 passed, 0 failed** (including manual chat rename leaving folder untouched + `/api/fs/rename` renaming on disk and updating chat + sub-chat workdir links).
+  - `test/auth.mjs`: **46 passed, 0 failed**.
+  - Headless Chrome verification (`verify_accounts_and_folder_rename.mjs`) + inspected screenshot (`settings_accounts_users.png`): Settings → Accounts shows registration toggle, user list, and creates users cleanly; renaming a folder in `#dlg-folder` updates disk and chat `workdir` links immediately.
+- **Requires a server restart + page reload** (new `/api/fs/rename` route, `server/db.js`, `server/routes/conversations.js`, and `public/` updates; running port-3000 instance left untouched).
+
+### 2026-12-10 — Qwen3-TTS MCP tools
+> "add tts mcp tools based on https://github.com/QwenLM/Qwen3-TTS/blob/main/README.md
+>
+> and sample gufo script "C:\AI\gufo\run-qwen3-tts.cmd". you have full right to make change."
+
+Status: **done**.
+- **Built-in `qwen3_tts` MCP server ([ttsServer.js](server/services/builtin/ttsServer.js), [index.js](server/services/builtin/index.js), [subagentService.js](server/services/subagentService.js))**:
+  - Added 5 tools covering all three Qwen3-TTS 12Hz 1.7B variants (`CustomVoice`, `VoiceDesign`, `Base`) via `gufo.exe serve ... tts`:
+    - `qwen3_tts__list_voices` (`readOnlyHint`): inspects `config.json` and `<ModelLocation>/voices/*.wav` without touching the GPU, returning installed variants, built-in speakers, supported languages, and pre-registered clone voices.
+    - `qwen3_tts__speak` (`CustomVoice`): predefined speakers (`Ryan`, `Vivian`, `Serena`, `Aiden`, etc.) with optional style/emotion `instruct`, language, and sampling parameters.
+    - `qwen3_tts__design_voice` (`VoiceDesign`): natural-language `voice_description` / `instruct` voice creation.
+    - `qwen3_tts__clone_voice` (`Base`): clones from `reference_audio` (WAV, or non-WAV converted via `ffmpeg`, with `icl` transcript or `speaker_embedding_only` / `x_vector_only` mode, auto-loading sibling `.txt`) or pre-registered named voices in `<ModelLocation>/voices/`.
+    - `qwen3_tts__speak_batch`: synthesizes multiple items grouped by variant so each model is loaded at most once per GPU session.
+  - Serialised inside `withGpuExclusive()`, uses `node:http` `POST /v1/audio/speech` (with long-text chunking + WAV PCM concatenation), saves `.wav` files in the chat folder, kills the child on exit/abort, and registers `stopTtsServer()` in `stopAllBuiltin()`.
+- **Settings, approval UI, & inline audio player ([settings.js](server/routes/settings.js), [policy.js](server/services/builtin/policy.js), [chatService.js](server/services/chatService.js), [index.html](public/index.html), [app.js](public/app.js), [styles.css](public/styles.css))**:
+  - Added `tts_model_script` setting (`#set-tts_model_script` in Settings → Local model scripts, defaulting to `C:\AI\gufo\run-qwen3-tts.cmd`).
+  - Added `describeCall()` approval summaries for all `qwen3_tts__*` tools.
+  - Extracted `.wav` files from `qwen3_tts__*` tool results into `producedFiles` / `file_created`, and added `audioChip()` in `public/app.js` + `.file-chip-audio` in `public/styles.css` so generated audio renders with an inline `<audio controls>` player and download link.
+- **Verified**:
+  - `node --check` clean on all modified JS files.
+  - `test/tts.mjs`: **7 passed, 0 failed** (with mock `gufo` TTS server).
+  - `test/builtin-tools.mjs`: **62 passed, 0 failed**.
+  - `test/auth.mjs`: **46 passed, 0 failed**.
+  - `test/context-compress.mjs`: **34 passed, 0 failed**.
+  - `test/e2e.mjs`: **All checks passed**.
+- **Requires a server restart + page reload** (new built-in MCP server, settings key, chatService extraction, and client audio chip; running port-3000 instance left untouched).
+
+### 2026-12-10 — Qwen3-ASR MCP tool & keep LLM running for ASR and TTS
+> "add mcp tool for qwen 3 asr
+> "C:\AI\gufo\run-qwen3-asr.cmd"
+>
+> for asr and tts , llm does not need closing and restarting."
+
+Status: **done**.
+- **Keep LLM running for ASR and TTS ([gpuMedia.js](server/services/builtin/gpuMedia.js), [ttsServer.js](server/services/builtin/ttsServer.js))**:
+  - Added `manageLlm = true` option to `withGpuExclusive()`; when `manageLlm: false`, calls still serialise behind the lock and set `activeChild` for cleanup, but skip `killLlmServer()` and `restartLlmServer()`.
+  - Updated `qwen3_tts` (`speak`, `design_voice`, `clone_voice`, `speak_batch`) to pass `manageLlm: false`.
+- **Built-in `qwen3_asr` MCP server ([asrServer.js](server/services/builtin/asrServer.js), [index.js](server/services/builtin/index.js), [subagentService.js](server/services/subagentService.js))**:
+  - Added `qwen3_asr__transcribe_audio` and `qwen3_asr__transcribe_batch` (both `readOnlyHint: true`, running with `manageLlm: false`).
+  - Resolves `gufo.exe` and `C:\AI\gufo-qwen3-asr` via `asr_model_script` (`C:\AI\gufo\run-qwen3-asr.cmd`), spawns `gufo.exe serve asr -m <modelDir> --host 127.0.0.1 --port <port> --no-webui` (plus optional `--npu`), polls `/v1/models`, posts `multipart/form-data` to `/v1/audio/transcriptions` via `node:http` (converting non-WAV via `ffmpeg` if available), optionally writes `save_text_path`, and kills the child in `finally`.
+- **Settings & approval UI ([settings.js](server/routes/settings.js), [policy.js](server/services/builtin/policy.js), [index.html](public/index.html), [app.js](public/app.js))**:
+  - Added `asr_model_script` (`#set-asr_model_script`) and `describeCall()` summaries for `qwen3_asr__transcribe_audio` and `qwen3_asr__transcribe_batch`.
+- **Verified**:
+  - `node --check` clean on all modified JS files.
+  - `test/asr.mjs`: **4 passed, 0 failed** (mock `gufo` ASR server).
+  - `test/tts.mjs`: **7 passed, 0 failed** (mock `gufo` TTS server).
+  - `test/builtin-tools.mjs`: **62 passed, 0 failed**.
+  - `test/context-compress.mjs`: **34 passed, 0 failed**.
+  - `test/e2e.mjs`: **All checks passed**.
+- **Requires a server restart + page reload** (new `qwen3_asr` server, `withGpuExclusive` option, settings key, and UI field; running port-3000 instance left untouched).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has

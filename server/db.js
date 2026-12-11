@@ -84,6 +84,95 @@ function replacePathPrefix(text, oldDir, newDir) {
   return out;
 }
 
+function isSameOrChildPath(candidate, baseDir) {
+  if (!candidate || !baseDir) return false;
+  const norm = (p) => path.resolve(String(p));
+  const c = norm(candidate);
+  const b = norm(baseDir);
+  const cCmp = IS_WIN_FS ? c.toLowerCase() : c;
+  const bCmp = IS_WIN_FS ? b.toLowerCase() : b;
+  if (cCmp === bCmp) return true;
+  const bPrefix = bCmp.endsWith(path.sep) ? bCmp : bCmp + path.sep;
+  return cCmp.startsWith(bPrefix);
+}
+
+/**
+ * Update stored `conversations.workdir` and message/file/batch path references
+ * whenever a folder is renamed on disk from `oldDir` to `newDir`.
+ * Returns `[{ id, workdir }]` for every conversation whose workdir changed.
+ */
+export function relinkRenamedWorkdir(oldDir, newDir) {
+  const fromAbs = path.resolve(String(oldDir));
+  const toAbs = path.resolve(String(newDir));
+  if (fromAbs === toAbs) return [];
+
+  const updatedConvs = [];
+  const runTx = db.transaction(() => {
+    const allConvs = db.prepare('SELECT id, workdir FROM conversations WHERE workdir IS NOT NULL').all();
+    const matched = allConvs.filter((c) => isSameOrChildPath(c.workdir, fromAbs));
+    const updConv = db.prepare('UPDATE conversations SET workdir = ? WHERE id = ?');
+    const selMsgs = db.prepare('SELECT id, content, files FROM messages WHERE conversation_id = ?');
+    const updMsg = db.prepare('UPDATE messages SET content = ?, files = ? WHERE id = ?');
+    const selChanges = db.prepare('SELECT id, path FROM file_changes WHERE conversation_id = ?');
+    const updChange = db.prepare('UPDATE file_changes SET path = ? WHERE id = ?');
+
+    for (const c of matched) {
+      const nextWorkdir = replacePathPrefix(path.resolve(String(c.workdir)), fromAbs, toAbs);
+      if (nextWorkdir !== c.workdir) {
+        updConv.run(nextWorkdir, c.id);
+        updatedConvs.push({ id: c.id, workdir: nextWorkdir });
+      }
+
+      const msgs = selMsgs.all(c.id);
+      for (const m of msgs) {
+        let changed = false;
+        let nextContent = m.content;
+        if (typeof nextContent === 'string' && nextContent) {
+          const replaced = replacePathPrefix(nextContent, fromAbs, toAbs);
+          if (replaced !== nextContent) { nextContent = replaced; changed = true; }
+        }
+        let nextFiles = m.files;
+        if (typeof nextFiles === 'string' && nextFiles) {
+          try {
+            const arr = JSON.parse(nextFiles);
+            if (Array.isArray(arr)) {
+              let fChanged = false;
+              for (const f of arr) {
+                if (f && typeof f.path === 'string') {
+                  const rp = replacePathPrefix(f.path, fromAbs, toAbs);
+                  if (rp !== f.path) { f.path = rp; fChanged = true; }
+                }
+              }
+              if (fChanged) { nextFiles = JSON.stringify(arr); changed = true; }
+            }
+          } catch { /* ignore malformed json */ }
+        }
+        if (changed) updMsg.run(nextContent, nextFiles, m.id);
+      }
+
+      const changes = selChanges.all(c.id);
+      for (const ch of changes) {
+        const rp = replacePathPrefix(ch.path, fromAbs, toAbs);
+        if (rp !== ch.path) updChange.run(rp, ch.id);
+      }
+
+      try {
+        const batchRows = db
+          .prepare('SELECT id, payload_json FROM video_batch_items WHERE scope_key = ?')
+          .all(`conv:${c.id}`);
+        const updBatch = db.prepare('UPDATE video_batch_items SET payload_json = ? WHERE id = ?');
+        for (const b of batchRows) {
+          const rp = replacePathPrefix(b.payload_json, fromAbs, toAbs);
+          if (rp !== b.payload_json) updBatch.run(rp, b.id);
+        }
+      } catch { /* table may not exist in older schemas */ }
+    }
+  });
+
+  runTx();
+  return updatedConvs;
+}
+
 /**
  * If a conversation's working folder lives in the default parent (`aitempRoot()`),
  * rename it on disk to `{aitemp_root}/{id} - {newTitle}` and update stored path
@@ -113,71 +202,8 @@ export function syncDefaultChatWorkdir(conversationId, newTitle) {
     return oldDir;
   }
 
-  const updateDb = db.transaction(() => {
-    db.prepare('UPDATE conversations SET workdir = ? WHERE id = ?').run(newDir, conv.id);
-    // Any sub-chats that inherited this project folder must follow the rename too.
-    const linked = db
-      .prepare('SELECT id FROM conversations WHERE workdir = ? AND id != ?')
-      .all(oldDir, conv.id);
-    const affectedIds = [conv.id, ...linked.map((r) => r.id)];
-    if (linked.length) {
-      db.prepare('UPDATE conversations SET workdir = ? WHERE workdir = ? AND id != ?').run(newDir, oldDir, conv.id);
-    }
-
-    const selMsgs = db.prepare('SELECT id, content, files FROM messages WHERE conversation_id = ?');
-    const updMsg = db.prepare('UPDATE messages SET content = ?, files = ? WHERE id = ?');
-    const selChanges = db.prepare('SELECT id, path FROM file_changes WHERE conversation_id = ?');
-    const updChange = db.prepare('UPDATE file_changes SET path = ? WHERE id = ?');
-
-    for (const cid of affectedIds) {
-      const msgs = selMsgs.all(cid);
-      for (const m of msgs) {
-        let changed = false;
-        let nextContent = m.content;
-        if (typeof nextContent === 'string' && nextContent) {
-          const replaced = replacePathPrefix(nextContent, oldDir, newDir);
-          if (replaced !== nextContent) { nextContent = replaced; changed = true; }
-        }
-        let nextFiles = m.files;
-        if (typeof nextFiles === 'string' && nextFiles) {
-          try {
-            const arr = JSON.parse(nextFiles);
-            if (Array.isArray(arr)) {
-              let fChanged = false;
-              for (const f of arr) {
-                if (f && typeof f.path === 'string') {
-                  const rp = replacePathPrefix(f.path, oldDir, newDir);
-                  if (rp !== f.path) { f.path = rp; fChanged = true; }
-                }
-              }
-              if (fChanged) { nextFiles = JSON.stringify(arr); changed = true; }
-            }
-          } catch { /* ignore malformed json */ }
-        }
-        if (changed) updMsg.run(nextContent, nextFiles, m.id);
-      }
-
-      const changes = selChanges.all(cid);
-      for (const ch of changes) {
-        const rp = replacePathPrefix(ch.path, oldDir, newDir);
-        if (rp !== ch.path) updChange.run(rp, ch.id);
-      }
-
-      try {
-        const batchRows = db
-          .prepare('SELECT id, payload_json FROM video_batch_items WHERE scope_key = ?')
-          .all(`conv:${cid}`);
-        const updBatch = db.prepare('UPDATE video_batch_items SET payload_json = ? WHERE id = ?');
-        for (const b of batchRows) {
-          const rp = replacePathPrefix(b.payload_json, oldDir, newDir);
-          if (rp !== b.payload_json) updBatch.run(rp, b.id);
-        }
-      } catch { /* table may not exist in older schemas */ }
-    }
-  });
-
   try {
-    updateDb();
+    relinkRenamedWorkdir(oldDir, newDir);
   } catch {
     // Roll back filesystem rename if DB transaction failed
     try { if (fs.existsSync(newDir) && !fs.existsSync(oldDir)) fs.renameSync(newDir, oldDir); } catch {}
@@ -362,7 +388,13 @@ export function initDb() {
     addMemCol('tags TEXT');
     addMemCol('image_path TEXT');
     addMemCol('image_mime TEXT');
+    addMemCol('project_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE');
   }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_manual_memories_project ON manual_memories(user_id, project_id, id);
+    CREATE INDEX IF NOT EXISTS idx_auto_memories_project ON auto_memories(user_id, project_id, id);
+  `);
 
   // Lightweight column migrations for databases created by earlier versions.
   const msgCols = db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name);
@@ -521,6 +553,25 @@ export function setSetting(key, value) {
   db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).run(key, value == null ? '' : String(value));
+}
+
+/**
+ * Walk `parent_id` up to the root project conversation id.
+ * Returns the conversation's own id if it is a root chat, or `null` if not found.
+ */
+export function resolveProjectRootId(conversationId) {
+  let curId = Number(conversationId);
+  if (!Number.isFinite(curId) || curId <= 0) return null;
+  const sel = db.prepare('SELECT id, parent_id FROM conversations WHERE id = ?');
+  const seen = new Set();
+  while (curId && !seen.has(curId)) {
+    seen.add(curId);
+    const row = sel.get(curId);
+    if (!row) return seen.size > 1 ? [...seen][seen.size - 2] : null;
+    if (!row.parent_id || Number(row.parent_id) === Number(row.id)) return Number(row.id);
+    curId = Number(row.parent_id);
+  }
+  return curId || null;
 }
 
 export function getAllSettings() {

@@ -748,30 +748,36 @@ export async function createProgressReporter(toolName, explicit = null) {
 }
 
 /**
- * Serialise all GPU media calls behind one lock:
+ * Serialise all GPU media calls behind one lock.
+ * When `manageLlm` is true (default, for heavy image/video/upscale models):
  * kill running LLM server -> run media workload -> restart LLM server.
+ * When `manageLlm` is false (e.g. lightweight TTS / ASR): keep the LLM running.
  */
 let busy = Promise.resolve();
-export async function withGpuExclusive(fn, { onLog, signal } = {}) {
+export async function withGpuExclusive(fn, { onLog, signal, manageLlm = true } = {}) {
   const prev = busy;
   let release;
   busy = new Promise((r) => { release = r; });
   await prev;
   try {
     if (signal?.aborted) throw makeAbortError();
-    if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] Stopping LLM server to free VRAM…');
-    await killLlmServer();
+    if (manageLlm) {
+      if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] Stopping LLM server to free VRAM…');
+      await killLlmServer();
+    }
     try {
       if (signal?.aborted) throw makeAbortError();
       return await fn();
     } finally {
       setActiveGpuChild(null);
-      if (LLM_MANAGE && IS_WINDOWS) {
-        const startCmd = resolveLlmStartCmd();
-        if (startCmd && fs.existsSync(startCmd)) onLog?.('[gpu] Restarting LLM server…');
+      if (manageLlm) {
+        if (LLM_MANAGE && IS_WINDOWS) {
+          const startCmd = resolveLlmStartCmd();
+          if (startCmd && fs.existsSync(startCmd)) onLog?.('[gpu] Restarting LLM server…');
+        }
+        await restartLlmServer();
+        if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] LLM server ready.');
       }
-      await restartLlmServer();
-      if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] LLM server ready.');
     }
   } finally {
     release();

@@ -15,6 +15,8 @@ import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
 import { imageTools, stopImageServer } from './imageServer.js';
 import { videoTools } from './videoServer.js';
+import { ttsTools, stopTtsServer } from './ttsServer.js';
+import { asrTools, stopAsrServer } from './asrServer.js';
 import { memoryTools } from './memoryServer.js';
 import { backgroundTasks } from '../backgroundTasks.js';
 import { stopBrowsers } from './cdp.js';
@@ -74,6 +76,18 @@ export const BUILTIN_SERVERS = {
     description: 'Generate and edit MP4 videos (with LoRAs, CFG, reference images, first/last frames) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
     tools: videoTools
   },
+  qwen3_tts: {
+    label: 'Built-in Qwen3-TTS speech synthesis',
+    version: '1.0.0',
+    description: 'Generate speech with Qwen3-TTS (CustomVoice speakers with style instructions, VoiceDesign from natural-language descriptions, and Base voice cloning from reference audio). Runs alongside the LLM server.',
+    tools: ttsTools
+  },
+  qwen3_asr: {
+    label: 'Built-in Qwen3-ASR speech-to-text',
+    version: '1.0.0',
+    description: 'Transcribe speech from audio files using Qwen3-ASR via gufo serve asr. Runs alongside the LLM server without stopping it.',
+    tools: asrTools
+  },
   memory: {
     label: 'Built-in persistent memory',
     version: '1.0.0',
@@ -100,4 +114,6 @@ export function stopAllBuiltin() {
   backgroundTasks.stopAllTasks();
   stopBrowsers();
   stopImageServer();
+  stopTtsServer();
+  stopAsrServer();
 }

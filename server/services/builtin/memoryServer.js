@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { db } from '../../db.js';
+import { db, resolveProjectRootId } from '../../db.js';
 import { resolvePath, fileRoot } from './policy.js';
 import {
   MEMORY_CATEGORIES,
@@ -21,7 +21,8 @@ import {
   findVisualMemories,
   stageVisualMemoryToDir,
   forgetMatchingMemories,
-  clearMemories
+  clearMemories,
+  normalizeScope
 } from '../memory.js';
 
 const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
@@ -31,23 +32,25 @@ async function resolveContext() {
     const { currentTurnContext } = await import('../chatService.js');
     const ctx = currentTurnContext();
     if (ctx?.conversation?.user_id) {
+      const convId = Number(ctx.conversation.id) || null;
       return {
         userId: Number(ctx.conversation.user_id),
-        conversationId: Number(ctx.conversation.id) || null,
+        conversationId: convId,
+        projectId: convId ? resolveProjectRootId(convId) : null,
         workdir: ctx.conversation.workdir || fileRoot(),
         emit: typeof ctx.emit === 'function' ? ctx.emit : null
       };
     }
   } catch { /* outside chat turn */ }
   const first = db.prepare('SELECT id FROM users ORDER BY id LIMIT 1').get();
-  return { userId: first ? Number(first.id) : null, conversationId: null, workdir: fileRoot(), emit: null };
+  return { userId: first ? Number(first.id) : null, conversationId: null, projectId: null, workdir: fileRoot(), emit: null };
 }
 
 function notifyMemoryChange(ctx) {
   if (!ctx?.emit || !ctx?.userId) return;
   try {
-    const snap = listMemories(ctx.userId, { store: 'all' });
-    ctx.emit('memory_updated', { counts: snap.counts, auto_enabled: snap.auto_enabled });
+    const snap = listMemories(ctx.userId, { store: 'all', projectId: ctx.projectId || null });
+    ctx.emit('memory_updated', { counts: snap.counts, project_counts: snap.project_counts, auto_enabled: snap.auto_enabled });
   } catch { /* best-effort */ }
 }
 
@@ -122,6 +125,11 @@ export const memoryTools = [
           type: 'array',
           items: { type: 'string' },
           description: 'Optional searchable keywords/tags.'
+        },
+        scope: {
+          type: 'string',
+          enum: ['project', 'global'],
+          description: '"project" to share across this main/project chat and all its sub-chats; "global" to share across all conversations in the account (default: "project" when category="project", otherwise "global").'
         }
       },
       required: ['content', 'store']
@@ -129,6 +137,10 @@ export const memoryTools = [
     async handler(args) {
       const ctx = await resolveContext();
       if (!ctx.userId) return 'Error: no user context available for memory storage.';
+      const requestedScope = args?.scope
+        ? normalizeScope(args.scope, { allowAll: false, fallback: 'global' })
+        : (args?.category === 'project' ? 'project' : 'global');
+      const projectId = requestedScope === 'project' ? ctx.projectId : null;
       const res = saveMemory(ctx.userId, {
         store: args?.store || 'manual',
         kind: 'text',
@@ -136,12 +148,14 @@ export const memoryTools = [
         category: args?.category || 'general',
         key: args?.key || null,
         tags: args?.tags || null,
-        sourceConversationId: ctx.conversationId
+        sourceConversationId: ctx.conversationId,
+        projectId
       });
       if (res.skipped) return `Skipped: ${res.reason}`;
       notifyMemoryChange(ctx);
       const verb = res.updated ? 'Updated' : 'Saved';
-      return `${verb} ${res.memory.store} memory #${res.memory.id} [${res.memory.category}]: ${res.memory.content}`;
+      const scopeTag = res.memory.project_id ? 'project' : 'global';
+      return `${verb} ${scopeTag} ${res.memory.store} memory #${res.memory.id} [${res.memory.category}]: ${res.memory.content}`;
     }
   },
 
@@ -184,6 +198,11 @@ export const memoryTools = [
           type: 'string',
           enum: MEMORY_CATEGORIES,
           description: 'Optional category tag (defaults to "person" for faces, "general" otherwise).'
+        },
+        scope: {
+          type: 'string',
+          enum: ['project', 'global'],
+          description: '"project" to share across this main/project chat and all its sub-chats; "global" to share across all conversations (default: "project" when category="project", otherwise "global").'
         }
       },
       required: ['kind', 'description', 'store']
@@ -216,6 +235,10 @@ export const memoryTools = [
       const content = desc.toLowerCase().startsWith(String(args?.name || '').trim().toLowerCase())
         ? desc
         : `${namePrefix}${desc}`;
+      const requestedScope = args?.scope
+        ? normalizeScope(args.scope, { allowAll: false, fallback: 'global' })
+        : (args?.category === 'project' ? 'project' : 'global');
+      const projectId = requestedScope === 'project' ? ctx.projectId : null;
 
       const res = saveMemory(ctx.userId, {
         store: args?.store || 'manual',
@@ -230,13 +253,15 @@ export const memoryTools = [
         imageSourcePath,
         imageDataUrl,
         imageFilename,
-        sourceConversationId: ctx.conversationId
+        sourceConversationId: ctx.conversationId,
+        projectId
       });
       if (res.skipped) return `Skipped: ${res.reason}`;
       notifyMemoryChange(ctx);
       const verb = res.updated ? 'Updated' : 'Remembered';
+      const scopeTag = res.memory.project_id ? 'project' : 'global';
       const tagStr = res.memory.tags?.length ? ` [tags: ${res.memory.tags.join(', ')}]` : '';
-      return `${verb} ${res.memory.store} ${res.memory.kind} memory #${res.memory.id} (key=${res.memory.key || 'none'})${tagStr}: ${res.memory.content}\nTo use this image in any future chat, call memory__use_visual_memory(id=${res.memory.id}, store="${res.memory.store}").`;
+      return `${verb} ${scopeTag} ${res.memory.store} ${res.memory.kind} memory #${res.memory.id} (key=${res.memory.key || 'none'})${tagStr}: ${res.memory.content}\nTo use this image in any future chat, call memory__use_visual_memory(id=${res.memory.id}, store="${res.memory.store}").`;
     }
   },
 
@@ -261,6 +286,11 @@ export const memoryTools = [
           type: 'string',
           enum: ['all', 'manual', 'auto'],
           description: 'Filter by memory store (default: "all").'
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'project', 'global'],
+          description: 'Filter by scope: "project", "global", or "all" (current project + global, default).'
         }
       }
     },
@@ -270,14 +300,17 @@ export const memoryTools = [
       const hits = findVisualMemories(ctx.userId, {
         store: args?.store || 'all',
         kind: args?.kind || 'all',
-        query: args?.query || ''
+        query: args?.query || '',
+        scope: args?.scope || 'all',
+        projectId: ctx.projectId
       });
       if (!hits.length) {
         return `No remembered visual memories found${args?.query ? ` matching "${args.query}"` : ''}.`;
       }
       const lines = hits.slice(0, 25).map((m) => {
         const tagStr = m.tags?.length ? ` [tags: ${m.tags.join(', ')}]` : '';
-        return `- [${m.store} #${m.id}] (${m.kind}${m.key ? `, key=${m.key}` : ''}) ${m.content}${tagStr}`;
+        const scTag = m.project_id ? 'project' : 'global';
+        return `- [${scTag} ${m.store} #${m.id}] (${m.kind}${m.key ? `, key=${m.key}` : ''}) ${m.content}${tagStr}`;
       });
       return `Found ${hits.length} visual memor${hits.length === 1 ? 'y' : 'ies'}:\n${lines.join('\n')}\n\nCall memory__use_visual_memory with id & store (or query) to stage an image into this chat's workspace and view/use it.`;
     }
@@ -319,6 +352,7 @@ export const memoryTools = [
         store: args?.store || 'all',
         query: args?.query || '',
         kind: args?.kind || 'all',
+        projectId: ctx.projectId,
         targetDir: ctx.workdir || fileRoot()
       });
       return JSON.stringify({
@@ -360,6 +394,11 @@ export const memoryTools = [
         query: {
           type: 'string',
           description: 'Optional case-insensitive filter.'
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'project', 'global'],
+          description: 'Filter by scope: "project", "global", or "all" (current project + global, default).'
         }
       }
     },
@@ -369,14 +408,17 @@ export const memoryTools = [
       const res = listMemories(ctx.userId, {
         store: args?.store || 'all',
         kind: args?.kind || 'all',
-        query: args?.query || ''
+        query: args?.query || '',
+        scope: args?.scope || 'all',
+        projectId: ctx.projectId
       });
       const fmt = (items) =>
         items.length
           ? items.map((m) => {
               const kindPrefix = m.kind && m.kind !== 'text' ? `[${m.kind.toUpperCase()}] ` : '';
+              const scopePrefix = m.project_id ? '[project] ' : '[global] ';
               const tagStr = m.tags?.length ? ` [tags: ${m.tags.join(', ')}]` : '';
-              return `- [#${m.id}] ${kindPrefix}(${m.category}${m.key ? `, key=${m.key}` : ''}) ${m.content}${tagStr}`;
+              return `- [#${m.id}] ${scopePrefix}${kindPrefix}(${m.category}${m.key ? `, key=${m.key}` : ''}) ${m.content}${tagStr}`;
             }).join('\n')
           : '(none)';
       const parts = [];
@@ -409,6 +451,11 @@ export const memoryTools = [
         query: {
           type: 'string',
           description: 'Substring to match memories to forget (optional if id is provided).'
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'project', 'global'],
+          description: 'Scope to search/delete from (default: "all" = current project + global).'
         }
       }
     },
@@ -418,7 +465,9 @@ export const memoryTools = [
       const res = forgetMatchingMemories(ctx.userId, {
         store: args?.store || 'all',
         id: args?.id ?? null,
-        query: args?.query || ''
+        query: args?.query || '',
+        scope: args?.scope || 'all',
+        projectId: ctx.projectId
       });
       if (!res.count) return 'No matching memories found.';
       notifyMemoryChange(ctx);
@@ -438,6 +487,11 @@ export const memoryTools = [
           type: 'string',
           enum: ['all', 'manual', 'auto'],
           description: 'Which store to clear: "manual", "auto", or "all" (default: "all").'
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'project', 'global'],
+          description: 'Which scope to clear: "project" (only this project), "global", or "all" (default: "all").'
         }
       },
       required: ['store']
@@ -445,7 +499,10 @@ export const memoryTools = [
     async handler(args) {
       const ctx = await resolveContext();
       if (!ctx.userId) return 'Error: no user context available for memory storage.';
-      const res = clearMemories(ctx.userId, args?.store || 'all');
+      const res = clearMemories(ctx.userId, args?.store || 'all', {
+        scope: args?.scope || 'all',
+        projectId: ctx.projectId
+      });
       notifyMemoryChange(ctx);
       return `Cleared ${res.store} memory store (${res.manual_cleared} manual, ${res.auto_cleared} auto removed).`;
     }
