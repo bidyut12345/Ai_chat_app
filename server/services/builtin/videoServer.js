@@ -129,7 +129,7 @@ function mediaMime(filePath) {
 }
 
 /** Ensure ffmpeg.exe is on PATH for MP4 muxing (mirrors run-minimax-h3.ps1). */
-function envWithFfmpeg() {
+export function envWithFfmpeg() {
   const env = { ...process.env };
   const pathVal = env.PATH || env.Path || '';
   const dirs = pathVal.split(path.delimiter).filter(Boolean);
@@ -198,7 +198,7 @@ export function discoverVideoLoras(dir = resolveVideoConfig().loraDir) {
 }
 
 /** Resolve LoRA arguments (registered names or file paths) into CLI flags + request entries. */
-function resolveVideoLoras(raw) {
+export function resolveVideoLoras(raw) {
   let list = [];
   if (Array.isArray(raw)) list = raw;
   else if (raw !== undefined && raw !== null && raw !== '') list = [raw];
@@ -504,8 +504,34 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   };
 }
 
+/**
+ * Locate the Gufo repo root containing `tools/vision/track_faces.py` (needed by
+ * `gufo.exe` when `face_refine` is enabled; `FindTrackerScript()` walks up
+ * from `cwd`).
+ */
+export function resolveGufoCwd(gufoExe) {
+  const candidates = [];
+  if (gufoExe) {
+    let cur = path.dirname(path.resolve(gufoExe));
+    for (let i = 0; i < 6; i++) {
+      candidates.push(cur);
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  if (process.env.RISRIGPT_GUFO_ROOT) candidates.push(process.env.RISRIGPT_GUFO_ROOT);
+  if (process.platform === 'win32') candidates.push('C:\\AI\\gufo');
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'tools', 'vision', 'track_faces.py'))) {
+      return dir;
+    }
+  }
+  return gufoExe ? path.dirname(path.resolve(gufoExe)) : undefined;
+}
+
 /** Start `gufo.exe serve video` one-shot and wait until /ready answers 200. */
-async function startVideoServer({ variant = 's3', loraArgs = [], timeoutMs = 300000, reporter = null } = {}) {
+export async function startVideoServer({ variant = 's3', loraArgs = [], timeoutMs = 300000, reporter = null } = {}) {
   const vcfg = resolveVideoConfig();
   if (!fs.existsSync(vcfg.gufoExe)) {
     throw new PolicyError(`gufo video server not found at "${vcfg.gufoExe}" (set RISRIGPT_VIDEO_EXE or Video model script in Settings).`);
@@ -538,7 +564,9 @@ async function startVideoServer({ variant = 's3', loraArgs = [], timeoutMs = 300
   reporter?.progress({ phase: 'loading', progress: 5, status: 'Starting MiniMax H3 video server…' });
   reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant})`);
 
+  const gufoCwd = resolveGufoCwd(vcfg.gufoExe);
   const child = spawnExecutable(vcfg.gufoExe, args, {
+    ...(gufoCwd ? { cwd: gufoCwd } : {}),
     env: envWithFfmpeg(),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
@@ -662,7 +690,7 @@ function errorFromResponse(status, text) {
   return new Error(`video API ${status}: ${String(msg).slice(0, 500)}`);
 }
 
-async function submitVideoJob(port, { payload, files }, reporter = null) {
+export async function submitVideoJob(port, { payload, files }, reporter = null) {
   reporter?.progress({ phase: 'queued', progress: 10, status: 'Submitting video job…' });
   reporter?.log('[video] Submitting POST /v1/videos…');
   let res;
@@ -686,7 +714,7 @@ async function submitVideoJob(port, { payload, files }, reporter = null) {
   return job.id;
 }
 
-async function pollVideoJob(port, jobId, child, reporter = null) {
+export async function pollVideoJob(port, jobId, child, reporter = null) {
   const pollPath = `/v1/videos/${encodeURIComponent(jobId)}`;
   const startedAt = Date.now();
   let lastLogSig = '';
@@ -742,7 +770,7 @@ async function pollVideoJob(port, jobId, child, reporter = null) {
   }
 }
 
-function downloadVideoContent(port, jobId, outAbs, reporter = null) {
+export function downloadVideoContent(port, jobId, outAbs, reporter = null) {
   const contentPath = `/v1/videos/${encodeURIComponent(jobId)}/content`;
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
   reporter?.progress({ phase: 'saving', progress: 98, status: 'Saving MP4…' });
@@ -828,7 +856,7 @@ function upscaledVideoName(absSrc, scaleNum) {
   return { dir, rel };
 }
 
-function assertUpscalerReady() {
+export function assertUpscalerReady() {
   const gufoExe = resolveVideoConfig().gufoExe;
   if (!fs.existsSync(gufoExe)) {
     throw new PolicyError(`gufo exe not found at "${gufoExe}" (set RISRIGPT_VIDEO_EXE).`);
@@ -849,7 +877,7 @@ function assertUpscalerReady() {
  * Execute one SeedVR2 video upscale (`gufo.exe video ...`). Caller must already hold
  * `withGpuExclusive()` (and have stopped any competing VRAM server).
  */
-async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, targetHeight = 0, steps = 0, seed, outDir, outRel, reporter = null }) {
+export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, targetHeight = 0, steps = 0, seed, outDir, outRel, reporter = null }) {
   if (!fs.existsSync(srcAbs)) throw new PolicyError(`Input video not found: "${srcAbs}".`);
   const { gufoExe, upscalerDir } = assertUpscalerReady();
 
@@ -953,7 +981,7 @@ const VIDEO_FILE_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'
 const IMAGE_OUT_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const lastVideoByWorkdir = new Map();
 
-function recordLastVideo(absPath) {
+export function recordLastVideo(absPath) {
   if (!absPath) return;
   try {
     const workdir = resolvePath('.', { mustExist: true });
@@ -1009,7 +1037,7 @@ function resolveTargetVideo(videoArg) {
   throw new PolicyError('No video found in the chat folder. Pass "video" or generate/add a video first.');
 }
 
-function runFfmpeg(args) {
+export function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
     const child = spawn('ffmpeg', args, {
       env: envWithFfmpeg(),
@@ -1203,7 +1231,7 @@ export async function extractVideoFrame({ video, which, path: outPath, anchor, r
 }
 
 /** Probe video stream dimensions and audio presence with ffprobe (best-effort; null if unavailable). */
-function probeVideoStream(absPath) {
+export function probeVideoStream(absPath) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
@@ -1599,7 +1627,7 @@ const SINGLE_BATCH_ITEM_PROPS = {
   variant: { type: 'string', enum: ['s3', 'original'] }
 };
 
-function isVideoPath(raw) {
+export function isVideoPath(raw) {
   const s = str(raw).trim();
   if (!s) return false;
   return VIDEO_FILE_EXTS.has(path.extname(s).toLowerCase());

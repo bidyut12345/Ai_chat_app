@@ -52,7 +52,11 @@ const SERVER_ALIASES = {
   asr: 'qwen3_asr',
   stt: 'qwen3_asr',
   transcribe: 'qwen3_asr',
-  qwen3_asr: 'qwen3_asr'
+  qwen3_asr: 'qwen3_asr',
+  video_agent: 'video_agent',
+  video_studio: 'video_agent',
+  director: 'video_agent',
+  memory: 'memory'
 };
 
 /**
@@ -251,9 +255,7 @@ export async function executeSubagentTask({
           };
           if (toolSchemas) reqBody.tools = toolSchemas;
 
-          const roundSignal = AbortSignal.any(
-            [callSignal || signal, AbortSignal.timeout(120000)].filter(Boolean)
-          );
+          const roundSignal = callSignal || signal;
 
           const upstream = await chatCompletion(cfg, reqBody, {
             stream: true,

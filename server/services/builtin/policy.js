@@ -552,6 +552,73 @@ export function describeCall(qualifiedName, args) {
       return { kind: 'tool', title: 'Load visual memory into workspace', detail: a.id != null ? `#${a.id}` : str(a.query) };
     case 'memory__forget_memory':
       return { kind: 'tool', title: `Forget memory (${str(a.store || 'all')})`, detail: a.id != null ? `#${a.id}` : str(a.query) };
+    case 'video_agent__init_project':
+      return {
+        kind: 'file',
+        title: 'Initialize video production project',
+        detail: str(a.title || 'Untitled Video Project'),
+        extra: [a.variant || 'original', `${a.steps ?? 30} steps`, `CFG ${a.cfg_scale ?? a.cfg ?? 1}`, a.video_size || '384x704', `${a.shot_seconds ?? 8}s`].join(' · ')
+      };
+    case 'video_agent__get_project_state':
+      return { kind: 'file', title: 'Read video project state', detail: 'studio/project.json' };
+    case 'video_agent__create_character_sheet': {
+      const sheetCount = Array.isArray(a.sheets) && a.sheets.length ? a.sheets.length : 1;
+      const fileLabel = a.filename ? `file: ${str(a.filename)}` : '';
+      const raceLabel = a.race ? `race: ${str(a.race)}` : '';
+      return {
+        kind: 'file',
+        title: `Generate character sheet(s): ${str(a.name || a.character_id || 'Character')}`,
+        detail: str(a.description).slice(0, 260),
+        extra: [`${sheetCount} sheet image(s) (each 1 close-up + 3 full body)`, raceLabel, fileLabel, a.size || '1280x960'].filter(Boolean).join(' · ')
+      };
+    }
+    case 'video_agent__create_object_sheet':
+      return {
+        kind: 'file',
+        title: `Generate object sheet: ${str(a.name || a.object_id || 'Object')}`,
+        detail: str(a.description).slice(0, 260),
+        extra: `1 sheet image (1 close-up + 2 side views) · ${a.size || '1280x960'}`
+      };
+    case 'video_agent__create_location_sheet': {
+      const condCount = Array.isArray(a.conditions) && a.conditions.length ? a.conditions.length : 4;
+      const sheetCount = Math.max(1, Math.ceil(condCount / 4));
+      return {
+        kind: 'file',
+        title: `Generate 4-quadrant location sheet(s): ${str(a.name || a.location_id || 'Location')}`,
+        detail: str(a.description).slice(0, 260),
+        extra: `${a.environment_type || 'both'} · ${sheetCount} 4-quadrant sheet(s) · ${a.size || '1280x960'}`
+      };
+    }
+    case 'video_agent__create_audio_asset':
+      return {
+        kind: 'file',
+        title: `Create/register audio asset (${str(a.kind || 'audio')})`,
+        detail: str(a.text || a.description || a.reference_audio || a.sound_preset).slice(0, 260),
+        extra: [a.character_id, a.reference_audio ? 'with reference audio' : ''].filter(Boolean).join(' · ')
+      };
+    case 'video_agent__plan_shots': {
+      const count = Array.isArray(a.shots) ? a.shots.length : 0;
+      return {
+        kind: 'file',
+        title: `Plan ${count} video shot(s)`,
+        detail: 'Validate 5 words/sec dialogue pacing & compile MiniMax H3 prompts',
+        extra: count ? `${count} shot(s)` : ''
+      };
+    }
+    case 'video_agent__generate_shots':
+      return {
+        kind: 'file',
+        title: 'Generate planned video shots (MiniMax H3)',
+        detail: Array.isArray(a.shot_ids) && a.shot_ids.length ? `Shots: ${a.shot_ids.join(', ')}` : 'Generate all pending planned shots',
+        extra: a.upscale ? `SeedVR2 ${a.upscale_scale || 2}x upscale` : ''
+      };
+    case 'video_agent__assemble_final_video':
+      return {
+        kind: 'file',
+        title: 'Assemble final video MP4',
+        detail: str(a.path) || 'studio/final/<project>-final.mp4',
+        extra: [a.bgm_asset_id || a.bgm_path ? 'with BGM mix' : '', a.reencode ? 'reencode' : ''].filter(Boolean).join(' · ')
+      };
     default:
       return { kind: 'tool', title: `Run ${qualifiedName}`, detail: JSON.stringify(a, null, 2).slice(0, 2000) };
   }

@@ -3106,7 +3106,9 @@ function applyChatQuestionState(widget, o) {
 
 const VIDEO_PROGRESS_TOOLS = new Set([
   'generate_video', 'edit_video', 'upscale_video', 'process_video_batch',
-  'generate_image', 'edit_image', 'upscale_image', 'generate_images_batch'
+  'generate_image', 'edit_image', 'upscale_image', 'generate_images_batch',
+  'create_character_sheet', 'create_object_sheet', 'create_location_sheet',
+  'create_audio_asset', 'generate_shots', 'assemble_final_video'
 ]);
 const videoJobs = new Map();
 let activeVideoModalId = null;
@@ -3136,6 +3138,12 @@ function formatVideoToolTitle(name) {
   if (base === 'edit_image') return 'Edit Image';
   if (base === 'upscale_image') return 'Upscale Image (SeedVR2)';
   if (base === 'generate_images_batch') return 'Generate Images Batch';
+  if (base === 'create_character_sheet') return 'Create Character Sheet(s)';
+  if (base === 'create_object_sheet') return 'Create Object Sheet';
+  if (base === 'create_location_sheet') return 'Create Location Sheet(s)';
+  if (base === 'create_audio_asset') return 'Create Audio Asset';
+  if (base === 'generate_shots') return 'Generate Video Shots';
+  if (base === 'assemble_final_video') return 'Assemble Final Video';
   return s || 'Media Generation';
 }
 
@@ -3144,7 +3152,8 @@ function formatVideoToolIcon(name) {
   const base = s.includes('__') ? s.split('__').pop() : s;
   if (base === 'llm_server_terminal') return '🖥';
   if (base === 'upscale_image' || base === 'upscale_video') return '⬆';
-  if (base === 'generate_image' || base === 'edit_image' || base === 'generate_images_batch') return '🎨';
+  if (base === 'create_audio_asset') return '🔊';
+  if (base === 'generate_image' || base === 'edit_image' || base === 'generate_images_batch' || base === 'create_character_sheet' || base === 'create_object_sheet' || base === 'create_location_sheet') return '🎨';
   return '🎬';
 }
 

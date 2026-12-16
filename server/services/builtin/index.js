@@ -15,6 +15,7 @@ import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
 import { imageTools, stopImageServer } from './imageServer.js';
 import { videoTools } from './videoServer.js';
+import { videoAgentTools } from './videoAgentServer.js';
 import { ttsTools, stopTtsServer } from './ttsServer.js';
 import { asrTools, stopAsrServer } from './asrServer.js';
 import { memoryTools } from './memoryServer.js';
@@ -75,6 +76,12 @@ export const BUILTIN_SERVERS = {
     version: '1.0.0',
     description: 'Generate and edit MP4 videos (with LoRAs, CFG, reference images, first/last frames) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
     tools: videoTools
+  },
+  video_agent: {
+    label: 'Built-in Video Generation Agent',
+    version: '1.0.0',
+    description: 'End-to-end video production pipeline: 1280x960 character/object/location sheets, voice/SFX/BGM & reference audio, 5-words/sec shot planning, 8s MiniMax H3 (original, 30 steps, CFG 1, TeaCache ON, 384x704 portrait) with last-frame continuation, and final assembly.',
+    tools: videoAgentTools
   },
   qwen3_tts: {
     label: 'Built-in Qwen3-TTS speech synthesis',

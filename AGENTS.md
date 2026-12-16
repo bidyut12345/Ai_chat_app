@@ -2479,6 +2479,15 @@ Status: **done**.
   - `test/e2e.mjs`: **All checks passed**.
 - **Requires a server restart + page reload** (new `qwen3_asr` server, `withGpuExclusive` option, settings key, and UI field; running port-3000 instance left untouched).
 
+### 2026-12-11 — MiniMax H3 face_refine fails without tools/vision/track_faces.py
+> "MiniMax H3 face-refine requires tools/vision/track_faces.py. It keep failing when face_refine is on."
+
+Status: **done**.
+- Root cause: `gufo.exe`'s `FindTrackerScript()` (`C:\AI\gufo\src\models\minimax_h3\face_refine.cpp`) searches `cwd` and its parent directories for `tools/vision/track_faces.py`, but `videoServer.js` spawned `gufo.exe` with `cwd` = the app's working directory (`C:\D_Drive\Ai_chat_app`).
+- Added `resolveGufoCwd(gufoExe)` in [videoServer.js](server/services/builtin/videoServer.js) to walk up from `gufoExe` (and check `RISRIGPT_GUFO_ROOT` / `C:\AI\gufo`) for `tools/vision/track_faces.py` and pass `cwd` to `spawnExecutable` in `startVideoServer()`.
+- Verified: `node --check server/services/builtin/videoServer.js` clean, and `resolveGufoCwd('C:\\AI\\gufo\\build\\windows-release\\gufo.exe')` returns `C:\AI\gufo`; `python` has `cv2` 4.13.0 and `face_detection_yunet_2023mar.onnx` is present under `%USERPROFILE%\.cache\gufo\vision`.
+- **Requires a server restart** (`server/services/builtin/videoServer.js` changed; running port-3000 instance left untouched).
+
 ## Open watch list
 
 - The blank-chat setup panel must keep every control that the `+` menu has
@@ -2558,3 +2567,133 @@ Status: **done**.
   `.tool-term-btn` stays attached on `generate_video` / `edit_video` /
   `upscale_video` `.tool-chip` summaries so users can hide/reopen the terminal
   dialog without interrupting an active run.
+
+### 2026-12-11 — allow LLM vision to read image files when only path is provided in message
+> "allow llm vision ro also be able to read files if only path is provided in message."
+
+Status: **done**. Added `resolveMessageImagePaths()` in `server/services/chatService.js` and wired it into `buildMessages()` for `user` messages. Detects quoted, Windows-drive, relative, and bare image paths (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`), resolves them through `resolvePath(raw, { mustExist: true })` (respecting per-chat `workdir` and `file_access` policy), and attaches them as `image_url` data URLs alongside any existing `image_url` attachment.
+
+### 2026-12-12 — LLM still trying to write script instead of using vision for image path
+> "it is trying to write script. but i want the llm vision to do it.
+>
+> sample prompt:
+> extract the text from this file 
+> \"C:\\AI\\aitemp\\221 - Extract Text From Screenshot\\uploaded\\image.png\""
+
+Status: **done**. Added an explicit inline text hint in `buildMessages()` whenever `resolveMessageImagePaths()` attaches images, instructing the model to inspect the attached image(s) directly with vision rather than writing a script to read or OCR them.
+
+### 2026-12-14 — End-to-end Video Generation Agent
+> "create a video generation agent that will generate video from start to end , create character sheet (1 close up and 4 full body from all sides and multiple sheets for different lighting conditions and dressing changes) , object sheet ( 1 close up and 2 side views), scene/location ( eenterior/ interior/ day night/ multiple weather ) as per requirement.
+>
+> character audio, object sounds, background music, etcs.
+>
+> and then plan the each shot ranging with dailogs (1 secs 5 words)
+> the video will be generated with 8 secs each (it can be a continue of previous shot or once video can contain multiple shot. if continue is previous shot add last from form last view to first from of ne view)
+> also reference audios as per need
+>
+> Minimac H3 
+> variat - original
+> steps - 30 steps
+> cfg - 1
+> teacache on
+> default res 704x384 (portrait)
+>
+> image size 1280 x 960"
+
+Status: **done**. Clarified with user: default portrait video resolution is `384x704` (`WIDTHxHEIGHT`) and defaults apply inside the Video Generation Agent + per-project config (preserving existing standalone `minimax_video`/`qwen_image` tool defaults).
+
+- **Built-in `video_agent` MCP server ([videoAgentServer.js](server/services/builtin/videoAgentServer.js), [index.js](server/services/builtin/index.js))**:
+  - Added 9 end-to-end production pipeline tools operating under `<workdir>/studio/` (`studio/project.json`, `studio/storyboard.md`, `studio/shots/shot_plan.json`):
+    - `video_agent__init_project` & `video_agent__get_project_state`: project defaults set to MiniMax H3 `variant: "original"`, `steps: 30`, `cfg_scale: 1`, `enable_teacache: true`, `shot_seconds: 8`, `video_size: "384x704"` (portrait), `image_size: "1280x960"`, `words_per_second: 5`, `decode_audio: true`.
+    - `video_agent__create_character_sheet`: generates 1 close-up + 4 full-body views (front, left, back, right) at `1280x960` per lighting condition & outfit/dressing change in one Qwen-Image-2.1 GPU session (`runImageBatchItems`), preserving facial identity across angles and sheet variants via `<image1>` edit chaining.
+    - `video_agent__create_object_sheet`: generates 1 close-up + 2 side views (left & right) at `1280x960` in one Qwen-Image-2.1 session.
+    - `video_agent__create_location_sheet`: generates `exterior`/`interior` plates across day/night times and multiple weather conditions at `1280x960` with layout-preserving edits.
+    - `video_agent__create_audio_asset`: creates/registers `character_voice_ref` & `character_dialogue` (Qwen3-TTS `VoiceDesign`, `CustomVoice`, `Base` cloning from reference audio, enforcing 5 words/sec pacing), `object_sound` (SFX from reference audio or FFmpeg synthesis), `bgm` (BGM from reference audio or FFmpeg synthesis), and `register_reference` for user reference audio files.
+    - `video_agent__plan_shots`: validates shot dialogue against `words_per_second: 5` (max 40 words per 8s shot), wires character/object/location sheets and reference audios, supports multi-cut `sub_shots` inside one 8s video or `continue_previous: true` (last-frame -> first-frame chaining), and compiles MiniMax H3 Ref2VA 6-section prompts.
+    - `video_agent__generate_shots`: generates planned shots on MiniMax H3 (`original`, 30 steps, CFG 1, TeaCache ON, 8s, `384x704`), extracts the previous shot's last frame as lossless `.png` (`extractVideoFrame` with color/detail restoration) and passes it as `first_frame` when `continue_previous: true`, and mixes any attached `reference_audios` via FFmpeg (`mixAudioIntoVideo`).
+    - `video_agent__assemble_final_video`: merges all generated shots via `mergeVideoFiles` with optional master BGM ducking & timeline audio cues.
+- **Persona, helper reuse, sub-agents & UI ([db.js](server/db.js), [imageServer.js](server/services/builtin/imageServer.js), [videoServer.js](server/services/builtin/videoServer.js), [policy.js](server/services/builtin/policy.js), [subagentService.js](server/services/subagentService.js), [chatService.js](server/services/chatService.js), [app.js](public/app.js))**:
+  - Seeded the **Video Production Agent** persona in `system_prompts` (idempotent on fresh and existing DBs).
+  - Exported shared `runImageBatchItems` (`imageServer.js`) and video lifecycle/FFmpeg helpers (`videoServer.js`) with zero duplicated GPU/HTTP code.
+  - Added `describeCall()` summaries for all `video_agent__*` tools, sub-agent `SERVER_ALIASES` (`video_agent`, `video_studio`, `director`, `memory`), inline audio player & vision preview extraction in `chatService.js`, and live progress/terminal support in `public/app.js`.
+- **Verified**:
+  - `node --check` clean across all modified/new JS files.
+  - `test/video-agent.mjs`: **13 passed, 0 failed**.
+  - Regression suites: `test/batch-media.mjs` (**39 passed, 0 failed**), `test/video-progress-and-prompt.mjs` (**16 passed, 0 failed**), `test/video-and-llm-lifecycle.mjs` (**49 passed, 0 failed**), `test/tts.mjs` (**7 passed, 0 failed**), `test/builtin-tools.mjs` (**62 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and `test/e2e.mjs` (**All checks passed**).
+  - Headless Chrome UI verification + inspected screenshots (dark 1400×900, light 1400×900, mobile 390×844): confirmed `Video Production Agent` persona chip and `video_agent` Built-in MCP toggle render cleanly.
+- **Requires a server restart + page reload** (new built-in MCP server, DB persona seed, chatService/subagent/policy updates, and `public/app.js` updates; running port-3000 instance left untouched).
+
+### 2026-12-16 — Single-image character/object sheets and 4-quadrant location sheets
+> "Each character sheet will be one image. Whicch contains (1 close up and 3 full body from all sides) and multiple sheets for different lighting conditions and dressing changes , One image for each object sheet  Which contains ( 1 close up and 2 side views) And four qudrant image of scene/location Whic contains ( exterior/ interior/ day night/ multiple weather )"
+
+Status: **done**. Updated `video_agent` (`create_character_sheet`, `create_object_sheet`, `create_location_sheet`, `resolveShotImageAttachments`, `buildShotRef2VaPrompt`, `get_project_state`), `Video Production Agent` persona ([db.js](server/db.js)), `chatService.js` guide, and `policy.js` approval descriptions:
+- **Character sheets**: 1 single `1280x960` PNG (`studio/characters/<char_id>/<variant_id>.png`) per lighting condition and outfit/dressing change, containing 1 close-up portrait + 3 full-body views from all sides (front, side profile, back), preserving identity and layout across variants via `<image1>` edits.
+- **Object sheets**: 1 single `1280x960` PNG (`studio/objects/<obj_id>.png`) containing 1 close-up + 2 side views.
+- **Scene/Location sheets**: 1 four-quadrant (2×2 grid) `1280x960` PNG (`studio/locations/<loc_id>/quadrant_sheet.png`) covering exterior/interior, day/night, and multiple weather conditions; `plan_shots` points MiniMax H3 to the matching quadrant (`top_left` / `top_right` / `bottom_left` / `bottom_right`) inside the 4-quadrant image.
+- **Verified**: `node --check` clean on `db.js`, `policy.js`, `videoAgentServer.js`, `chatService.js`, `test/video-agent.mjs`; `test/video-agent.mjs` (**13 passed, 0 failed**), `test/builtin-tools.mjs` (**62 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and isolated `test/e2e.mjs` (**All checks passed**).
+- **Requires a server restart** (`server/` changes; running port-3000 instance left untouched).
+
+### 2026-12-16 — Studio grey background for all character sheets
+> "All character sheets will be in studio grey background"
+
+Status: **done**. Updated `create_character_sheet` ([videoAgentServer.js](server/services/builtin/videoAgentServer.js)), the `Video Production Agent` persona ([db.js](server/db.js)), `videoAgentGuide` ([chatService.js](server/services/chatService.js)), and [test/video-agent.mjs](test/video-agent.mjs) so all character sheets (initial and lighting/outfit variants) are generated on a solid flat studio grey background.
+- **Verified**: `node --check` clean on `db.js`, `videoAgentServer.js`, `chatService.js`, `test/video-agent.mjs`; `test/video-agent.mjs` (**13 passed, 0 failed**) and `test/builtin-tools.mjs` (**62 passed, 0 failed**).
+- **Requires a server restart** (`server/` changes; running port-3000 instance left untouched).
+
+### 2026-12-16 — Main character appearance rules & fix character generation timeout
+> "Main Male characters will always be muscular and sexy looking and handsome
+> Main female character will always be super model goddess like and large breasts and hips. Very beautiful. And shows cleavage when not nude. 
+> There is timeout issue with character generation"
+
+Status: **done**.
+- Fixed the character-generation / multi-turn LLM timeout root cause (observed on messages `13568`/`13569` failing at `600031 ms` with `DOMException [TimeoutError]: The operation was aborted due to timeout`):
+  - `server/services/openai.js`: replaced `fetch(..., { signal: AbortSignal.timeout(600000) })` (and undici's 300s `headersTimeout`) in `requestOnce()` with `postChatRequest()` over `node:http` / `node:https` using a **reset-on-chunk inactivity watchdog** (`UPSTREAM_IDLE_TIMEOUT_MS` / `RISRIGPT_UPSTREAM_IDLE_TIMEOUT_MS`, default `1800000` ms = 30 min) that resets on response headers and every streamed chunk, while preserving `TimeoutError` on genuinely stalled streams, `AbortError` on Stop, and `RETRY_NET_CODES` retries.
+  - `server/services/subagentService.js`: removed the `AbortSignal.timeout(120000)` 2-minute hard cap on `roundSignal`.
+  - `server/services/builtin/imageServer.js`: raised default startup `/ready` timeout in `startImageServer()` from `300000` ms to `600000` ms (`RISRIGPT_IMAGE_READY_TIMEOUT_MS`).
+- Enforced main-character appearance directives:
+  - `server/services/builtin/videoAgentServer.js`: added `role` (`'main' | 'supporting'`, default `'main'`) and `gender` (`'male' | 'female' | 'other'`, auto-inferred from description when omitted) to `video_agent__create_character_sheet`; `buildMainTraitDirective()` injects muscular/athletic/sexy/handsome traits for main males and supermodel goddess-like/very beautiful/large full breasts/wide curvy hips (plus cleavage when not nude) for main females, storing `role`, `gender`, and `appearance_directive` on each character and carrying `appearance_directive` into `resolveShotImageAttachments()`.
+  - `server/db.js` & `server/services/chatService.js`: updated the `Video Production Agent` persona and `videoAgentGuide` prompt instructions with the studio grey background + main male/female character appearance rules.
+- Verified:
+  - `node --check` clean on `server/db.js`, `server/services/openai.js`, `server/services/subagentService.js`, `server/services/chatService.js`, `server/services/builtin/imageServer.js`, `server/services/builtin/videoAgentServer.js`, and `test/video-agent.mjs`.
+  - Isolated idle-watchdog check (`RISRIGPT_UPSTREAM_IDLE_TIMEOUT_MS=900`): active slow stream survived `1385ms` (>900ms cap) cleanly; stalled stream aborted with `TimeoutError`.
+  - `test/video-agent.mjs`: 14 passed, 0 failed.
+  - `test/upstream-retry.mjs`: 16 passed, 0 failed.
+  - `test/builtin-tools.mjs`: 62 passed, 0 failed.
+  - `test/auth.mjs`: 46 passed, 0 failed.
+  - `test/context-compress.mjs`: 34 passed, 0 failed.
+  - `test/e2e.mjs`: All checks passed (exit code `0` on isolated scratch server/temp DB).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-16 — Mandatory filename on character generation tool to prevent overwrites
+> "when character generation tool is called, make to also pass the filename mandatory, as the tool is create same name file and overwriting all files."
+
+Status: **done**.
+- Root cause confirmed in `data/app.db` (`227 - Wife System Roman Script`): calling `video_agent__create_character_sheet` without `variant_id`/`lighting`/`outfit` defaulted all sheets to `neutral_signature.png`, causing variants to overwrite each other on disk.
+- `server/services/builtin/videoAgentServer.js`: made `filename` mandatory on `create_character_sheet` (`required: ['name', 'description', 'filename']`) and mandatory on every entry in `sheets[]` (`sheets.items.required: ['filename']`) when multiple sheets are generated; added safe filename normalization (`normalizeSheetFilename()`), duplicate-filename rejection within the same batch, and an overwrite guard (`overwrite: false` by default, throwing a `PolicyError` if the target file already exists unless `overwrite: true` is passed).
+- `server/services/builtin/policy.js`: updated `describeCall` for `video_agent__create_character_sheet` to show the target `filename`.
+- `server/db.js` & `server/services/chatService.js`: updated the `Video Production Agent` system persona (plus auto-upgrade check) and `videoAgentGuide` to require unique mandatory `filename` arguments on `create_character_sheet`.
+- Verified:
+  - `node --check` clean on `server/db.js`, `server/services/chatService.js`, `server/services/builtin/policy.js`, `server/services/builtin/videoAgentServer.js`, and `test/video-agent.mjs`.
+  - `test/video-agent.mjs`: 14 passed, 0 failed (covers schema requirements, rejecting missing top-level `filename`, rejecting missing `sheets[i].filename`, rejecting duplicate filenames in the same batch, and rejecting collisions with an existing file unless `overwrite: true`).
+  - `test/builtin-tools.mjs`: 62 passed, 0 failed.
+  - `test/auth.mjs`: 46 passed, 0 failed.
+  - `test/context-compress.mjs`: 34 passed, 0 failed.
+  - `test/upstream-retry.mjs`: 16 passed, 0 failed.
+  - `test/e2e.mjs` (isolated scratch port & temp DB): All checks passed (exit code `0`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-16 — Default race to European / White and add `race` flag to character generation
+> "character as by default european descent/race white people by defualt when not mentioned. add a flag in character gen for race."
+
+Status: **done**.
+- `server/services/builtin/videoAgentServer.js`: added optional `race` string parameter to `video_agent__create_character_sheet` inputSchema, stored `race` on `project.characters[charId]` and returned it in tool JSON output; when `race` is omitted and no racial/ethnic descriptor is mentioned in `description` (ignoring clothing/hair/eye color words like `"black"`, `"brown"`, `"white"` unless paired as racial terms), defaults `race` to `'European / White'` and injects `'White European descent'` into the character sheet prompt and `appearance_directive` (used in shot generation); when `race` is passed (e.g. `'East Asian'`), injects `${race} descent`.
+- `server/services/builtin/policy.js`: displays `race: <value>` in `describeCall` when `race` is provided.
+- `server/db.js` & `server/services/chatService.js`: updated the `Video Production Agent` system persona (plus auto-upgrade check) and `videoAgentGuide` to document the `race` flag and `'European / White'` default.
+- Verified:
+  - `node --check` clean on `server/db.js`, `server/services/chatService.js`, `server/services/builtin/policy.js`, `server/services/builtin/videoAgentServer.js`, and `test/video-agent.mjs`.
+  - `test/video-agent.mjs`: 14 passed, 0 failed (covers `race` schema flag, default `European / White` + `White European descent` injection even with `"black rain jacket"` in outfit, and explicit `race: "East Asian"` override).
+  - `test/builtin-tools.mjs`: 62 passed, 0 failed.
+  - `test/auth.mjs`: 46 passed, 0 failed.
+  - `test/context-compress.mjs`: 34 passed, 0 failed.
+  - `test/e2e.mjs` (isolated scratch port & temp DB): All checks passed (exit code `0`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.

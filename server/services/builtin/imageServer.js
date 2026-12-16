@@ -108,7 +108,12 @@ export function resolveImageConfig() {
  * `["name=path", ...]`; gufo resolves request `loras` entries by that name.
  * The child is killed by the caller once the image call is done.
  */
-async function startImageServer(loraArgs = [], timeoutMs = 300000, reporter = null) {
+const IMAGE_READY_TIMEOUT_MS = (() => {
+  const n = parseInt(process.env.RISRIGPT_IMAGE_READY_TIMEOUT_MS ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : 600000;
+})();
+
+async function startImageServer(loraArgs = [], timeoutMs = IMAGE_READY_TIMEOUT_MS, reporter = null) {
   const { gufoExe, modelDir } = resolveImageConfig();
   if (!fs.existsSync(gufoExe)) {
     throw new PolicyError(`gufo image server not found at "${gufoExe}" (set RISRIGPT_IMAGE_EXE or Image model script in Settings).`);
@@ -337,7 +342,7 @@ function loraSpecs(args) {
 }
 
 /** Shared parameter handling for both tools. */
-function commonArgs(args) {
+function commonArgs(args, fallbackSize = DEFAULT_SIZE) {
   const prompt = str(args.prompt).trim();
   if (!prompt) throw new PolicyError('A non-empty "prompt" is required.');
   const out = { prompt };
@@ -355,7 +360,7 @@ function commonArgs(args) {
     else throw new PolicyError(`Unknown ratio "${ratio}". Use one of: ${Object.keys(RATIOS).join(', ')}.`);
   } else {
     // Small square default: generations and edits are far faster at 512 px.
-    out.size = DEFAULT_SIZE;
+    out.size = fallbackSize || DEFAULT_SIZE;
   }
 
   const neg = str(args.negative_prompt);
@@ -1028,122 +1033,131 @@ export const imageTools = [
     },
     async handler(args) {
       const items = Array.isArray(args.items) ? args.items : [];
-      if (!items.length) throw new PolicyError('"items" must be a non-empty array.');
-      if (items.length > 20) throw new PolicyError('At most 20 items are supported per image batch.');
-
-      const resolveRef = (raw, prevOutputs) => {
-        const s = str(raw).trim();
-        if (!s) return s;
-        if (/^(\$PREV|@prev)$/i.test(s)) {
-          if (!prevOutputs.length) throw new PolicyError('"$PREV" cannot be used on the first item.');
-          return prevOutputs[prevOutputs.length - 1];
-        }
-        const m = /^(?:\$ITEM_|@)(\d+)$/i.exec(s);
-        if (m) {
-          const idx = Number(m[1]);
-          if (idx < 0 || idx >= prevOutputs.length) {
-            throw new PolicyError(`Reference "${s}" points to item ${idx}, which has not been generated yet.`);
-          }
-          return prevOutputs[idx];
-        }
-        return s;
-      };
-
-      // Pre-validate basic prompt/LoRAs and collect all LoRA CLI registrations once.
-      const allLoraMap = new Map();
-      for (const item of items) {
-        const { loraArgs } = commonArgs(item || {});
-        for (const entry of loraArgs) {
-          const [name] = entry.split('=');
-          if (!allLoraMap.has(name)) allLoraMap.set(name, entry);
-        }
-      }
-      const allLoraArgs = [...allLoraMap.values()];
-      const batchStamp = stamp();
-      const reporter = await createProgressReporter('generate_images_batch');
-      const prevOutputs = [];
-      const allSaved = [];
-
-      try {
-        return await withGpuExclusive(async () => {
-          const { child, port } = await startImageServer(allLoraArgs, 300000, reporter);
-          try {
-            for (let i = 0; i < items.length; i++) {
-              if (reporter.signal?.aborted) throw makeAbortError();
-              const item = items[i] || {};
-              const { body } = commonArgs(item);
-
-              const rawImgs = Array.isArray(item.images) ? item.images : (item.images ? [item.images] : []);
-              const resolvedEditImgs = rawImgs.map((p) => resolveRef(p, prevOutputs)).filter(Boolean);
-              let resolvedStartImg = item.image ? resolveRef(item.image, prevOutputs) : '';
-
-              if (item.use_prev_output) {
-                if (i === 0 || !prevOutputs.length) {
-                  throw new PolicyError('use_prev_output cannot be used on the first item.');
-                }
-                const prev = prevOutputs[prevOutputs.length - 1];
-                if (body.strength !== undefined && body.strength < 1 && !resolvedStartImg && !resolvedEditImgs.length) {
-                  resolvedStartImg = prev;
-                } else if (!resolvedEditImgs.length) {
-                  resolvedEditImgs.push(prev);
-                }
-              }
-
-              const basePct = Math.round(15 + (i / items.length) * 80);
-              reporter.progress({
-                phase: 'generating',
-                progress: basePct,
-                step: i + 1,
-                total: items.length,
-                status: `Item ${i + 1}/${items.length}…`
-              });
-              reporter.log(`[image-batch] Running item ${i + 1}/${items.length}…`);
-
-              let out;
-              if (resolvedEditImgs.length) {
-                if (resolvedEditImgs.length > 10) throw new PolicyError('At most 10 reference images are supported.');
-                const bufs = resolvedEditImgs.map((p) => fs.readFileSync(resolvePath(p, { mustExist: true })));
-                out = await postMultipart(
-                  port,
-                  '/v1/images/edits',
-                  body,
-                  bufs.map((buf, idx) => [`image${idx > 0 ? '[]' : ''}`, buf]),
-                  reporter.signal
-                );
-              } else {
-                if (resolvedStartImg) {
-                  const startAbs = resolvePath(resolvedStartImg, { mustExist: true });
-                  const ext = path.extname(startAbs).toLowerCase();
-                  const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
-                  body.image = `data:${mime};base64,${fs.readFileSync(startAbs).toString('base64')}`;
-                }
-                out = await postJson(port, '/v1/images/generations', { ...body, response_format: 'b64_json' }, reporter.signal);
-              }
-
-              const baseName = str(item.path).trim() || `ai_images/batch-image-${batchStamp}-${i + 1}.png`;
-              const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
-              const saved = saveImages(rel, out.data || []);
-              if (!saved.length) throw new Error(`Batch item ${i + 1} returned no image data.`);
-              prevOutputs.push(saved[0].rel);
-              allSaved.push(...saved);
-              reporter.log(`[image-batch] Item ${i + 1}/${items.length} saved -> ${saved.map((s) => s.rel).join(', ')}`);
-            }
-
-            reporter.progress({ phase: 'done', progress: 100, step: items.length, total: items.length, status: 'Completed' });
-            const lines = allSaved.map((s, idx) => `${idx + 1}. ${s.rel} (${Math.round(s.bytes / 1024)} KB)`);
-            return `Generated ${allSaved.length} image(s) across ${items.length} batch item(s) in one gufo session:\n` +
-              lines.join('\n') +
-              '\nThe image server was stopped and the LLM server was restarted.';
-          } finally {
-            await killChild(child);
-          }
-        }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
-      } finally {
-        reporter.flush();
-      }
+      const res = await runImageBatchItems(items, { toolName: 'generate_images_batch', defaultSize: DEFAULT_SIZE });
+      return res.summary;
     }
   }
 ];
+
+/**
+ * Run 1..20 image generation/edit jobs in a single GPU session (`startImageServer` once).
+ * Reused by both `qwen_image__generate_images_batch` and `video_agent` sheet builders.
+ */
+export async function runImageBatchItems(items, { toolName = 'generate_images_batch', defaultSize = DEFAULT_SIZE } = {}) {
+  if (!Array.isArray(items) || !items.length) throw new PolicyError('"items" must be a non-empty array.');
+  if (items.length > 20) throw new PolicyError('At most 20 items are supported per image batch.');
+
+  const resolveRef = (raw, prevOutputs) => {
+    const s = str(raw).trim();
+    if (!s) return s;
+    if (/^(\$PREV|@prev)$/i.test(s)) {
+      if (!prevOutputs.length) throw new PolicyError('"$PREV" cannot be used on the first item.');
+      return prevOutputs[prevOutputs.length - 1];
+    }
+    const m = /^(?:\$ITEM_|@)(\d+)$/i.exec(s);
+    if (m) {
+      const idx = Number(m[1]);
+      if (idx < 0 || idx >= prevOutputs.length) {
+        throw new PolicyError(`Reference "${s}" points to item ${idx}, which has not been generated yet.`);
+      }
+      return prevOutputs[idx];
+    }
+    return s;
+  };
+
+  const allLoraMap = new Map();
+  for (const item of items) {
+    const { loraArgs } = commonArgs(item || {}, defaultSize);
+    for (const entry of loraArgs) {
+      const [name] = entry.split('=');
+      if (!allLoraMap.has(name)) allLoraMap.set(name, entry);
+    }
+  }
+  const allLoraArgs = [...allLoraMap.values()];
+  const batchStamp = stamp();
+  const reporter = await createProgressReporter(toolName);
+  const prevOutputs = [];
+  const allSaved = [];
+
+  try {
+    return await withGpuExclusive(async () => {
+      const { child, port } = await startImageServer(allLoraArgs, 300000, reporter);
+      try {
+        for (let i = 0; i < items.length; i++) {
+          if (reporter.signal?.aborted) throw makeAbortError();
+          const item = items[i] || {};
+          const { body } = commonArgs(item, defaultSize);
+
+          const rawImgs = Array.isArray(item.images) ? item.images : (item.images ? [item.images] : []);
+          const resolvedEditImgs = rawImgs.map((p) => resolveRef(p, prevOutputs)).filter(Boolean);
+          let resolvedStartImg = item.image ? resolveRef(item.image, prevOutputs) : '';
+
+          if (item.use_prev_output) {
+            if (i === 0 || !prevOutputs.length) {
+              throw new PolicyError('use_prev_output cannot be used on the first item.');
+            }
+            const prev = prevOutputs[prevOutputs.length - 1];
+            if (body.strength !== undefined && body.strength < 1 && !resolvedStartImg && !resolvedEditImgs.length) {
+              resolvedStartImg = prev;
+            } else if (!resolvedEditImgs.length) {
+              resolvedEditImgs.push(prev);
+            }
+          }
+
+          const basePct = Math.round(15 + (i / items.length) * 80);
+          reporter.progress({
+            phase: 'generating',
+            progress: basePct,
+            step: i + 1,
+            total: items.length,
+            status: `Item ${i + 1}/${items.length}…`
+          });
+          reporter.log(`[image-batch] Running item ${i + 1}/${items.length}…`);
+
+          let out;
+          if (resolvedEditImgs.length) {
+            if (resolvedEditImgs.length > 10) throw new PolicyError('At most 10 reference images are supported.');
+            const bufs = resolvedEditImgs.map((p) => fs.readFileSync(resolvePath(p, { mustExist: true })));
+            out = await postMultipart(
+              port,
+              '/v1/images/edits',
+              body,
+              bufs.map((buf, idx) => [`image${idx > 0 ? '[]' : ''}`, buf]),
+              reporter.signal
+            );
+          } else {
+            if (resolvedStartImg) {
+              const startAbs = resolvePath(resolvedStartImg, { mustExist: true });
+              const ext = path.extname(startAbs).toLowerCase();
+              const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+              body.image = `data:${mime};base64,${fs.readFileSync(startAbs).toString('base64')}`;
+            }
+            out = await postJson(port, '/v1/images/generations', { ...body, response_format: 'b64_json' }, reporter.signal);
+          }
+
+          const baseName = str(item.path).trim() || `ai_images/batch-image-${batchStamp}-${i + 1}.png`;
+          const rel = baseName.endsWith('.png') ? baseName : `${baseName}.png`;
+          const saved = saveImages(rel, out.data || []);
+          if (!saved.length) throw new Error(`Batch item ${i + 1} returned no image data.`);
+          prevOutputs.push(saved[0].rel);
+          allSaved.push(...saved);
+          reporter.log(`[image-batch] Item ${i + 1}/${items.length} saved -> ${saved.map((s) => s.rel).join(', ')}`);
+        }
+
+        reporter.progress({ phase: 'done', progress: 100, step: items.length, total: items.length, status: 'Completed' });
+        const lines = allSaved.map((s, idx) => `${idx + 1}. ${s.rel} (${Math.round(s.bytes / 1024)} KB)`);
+        const summary = `Generated ${allSaved.length} image(s) across ${items.length} batch item(s) in one gufo session:\n` +
+          lines.join('\n') +
+          '\nThe image server was stopped and the LLM server was restarted.';
+        return { saved: allSaved, prevOutputs, summary };
+      } finally {
+        await killChild(child);
+      }
+    }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+  } finally {
+    reporter.flush();
+  }
+}
 
 /** Kill a lingering image server on shutdown. */
 export function stopImageServer() {

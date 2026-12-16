@@ -152,9 +152,11 @@ function describeProducedFile(qualifiedName, args) {
   }
 }
 
-/** Extract audio files produced by qwen3_tts tools so the UI renders an inline player. */
+/** Extract audio files produced by qwen3_tts / video_agent tools so the UI renders an inline player. */
 function extractToolAudioFiles(name, resultText) {
-  if (!name || !name.startsWith('qwen3_tts__') || name === 'qwen3_tts__list_voices') return [];
+  const isTts = name && name.startsWith('qwen3_tts__') && name !== 'qwen3_tts__list_voices';
+  const isVideoAgentAudio = name === 'video_agent__create_audio_asset';
+  if (!isTts && !isVideoAgentAudio) return [];
   if (typeof resultText !== 'string') return [];
   const paths = [];
   try {
@@ -203,6 +205,15 @@ function extractToolImage(name, args, resultText) {
     try {
       const parsed = JSON.parse(resultText);
       if (parsed?.path && fs.existsSync(parsed.path)) imgPath = parsed.path;
+    } catch {}
+  }
+  if (name && name.startsWith('video_agent__') && typeof resultText === 'string') {
+    try {
+      const parsed = JSON.parse(resultText);
+      if (typeof parsed?.preview_image === 'string' && parsed.preview_image) {
+        const p = resolvePath(parsed.preview_image, { mustExist: false });
+        if (fs.existsSync(p)) imgPath = p;
+      }
     } catch {}
   }
   if (name && name.endsWith('__screenshot')) {
@@ -469,6 +480,72 @@ function parseStoredToolCalls(raw) {
   return clean.length ? clean : null;
 }
 
+const IMAGE_EXT_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp'
+};
+
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/**
+ * Extract local image file paths mentioned in a user message and load them as
+ * base64 data URLs, respecting the active conversation's file-access policy.
+ */
+export function resolveMessageImagePaths(text) {
+  if (!text || typeof text !== 'string') return [];
+  const candidates = [];
+  const seenRaw = new Set();
+  const addCandidate = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s || /^(https?:|data:)/i.test(s) || seenRaw.has(s)) return;
+    seenRaw.add(s);
+    candidates.push(s);
+  };
+
+  // 1. Quoted or backticked paths (may contain spaces)
+  const quotedRe = /(["'`])([^"'`\r\n]+?\.(?:png|jpe?g|webp|gif|bmp))\1/gi;
+  let match;
+  while ((match = quotedRe.exec(text)) !== null) {
+    addCandidate(match[2]);
+  }
+
+  // 2. Unquoted Windows drive paths (e.g. C:\foo\bar.png or D:/a/b.jpg)
+  const winRe = /\b([A-Za-z]:[\\/][^\s"'`<>|*?]+?\.(?:png|jpe?g|webp|gif|bmp))(?=$|[\s),.\];!?])/gi;
+  while ((match = winRe.exec(text)) !== null) {
+    addCandidate(match[1]);
+  }
+
+  // 3. Unquoted relative/unix paths or bare filenames (e.g. ./a.png, dir/b.jpg, c.webp)
+  const relRe = /(?:^|[\s(\[,])((?:\.{1,2}[\\/]|\/)?[^\s"'`<>|*?:]+?\.(?:png|jpe?g|webp|gif|bmp))(?=$|[\s),.\];!?])/gi;
+  while ((match = relRe.exec(text)) !== null) {
+    addCandidate(match[1]);
+  }
+
+  const dataUrls = [];
+  const seenAbs = new Set();
+  for (const raw of candidates) {
+    try {
+      const abs = resolvePath(raw, { mustExist: true });
+      if (seenAbs.has(abs)) continue;
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_INLINE_IMAGE_BYTES) continue;
+      const ext = path.extname(abs).toLowerCase();
+      const mime = IMAGE_EXT_MIME[ext];
+      if (!mime) continue;
+      seenAbs.add(abs);
+      const buf = fs.readFileSync(abs);
+      dataUrls.push(`data:${mime};base64,${buf.toString('base64')}`);
+    } catch {
+      // Ignore non-existent paths or paths outside the chat's allowed file scope.
+    }
+  }
+  return dataUrls;
+}
+
 /** Rebuild the OpenAI message list for a conversation, including tool traffic. */
 export function buildMessages(conversationId, { systemPrompt, extraSystem, summary, summarizedUpto } = {}) {
   const msgs = [];
@@ -507,15 +584,28 @@ export function buildMessages(conversationId, { systemPrompt, extraSystem, summa
       continue;
     }
     const m = { role: r.role, content: r.content || '' };
+    const parts = [];
     if (r.image_url) {
       // OpenAI-compatible vision wants `content` as an array of typed parts, NOT
       // a top-level image_url field (which most servers silently ignore — the
       // model then "sees" no image and reaches for file tools to read it).
-      const parts = [];
       if (r.content) parts.push({ type: 'text', text: r.content });
       parts.push({ type: 'image_url', image_url: { url: r.image_url } });
-      m.content = parts;
     }
+    if (r.role === 'user' && r.content) {
+      const pathImages = resolveMessageImagePaths(r.content);
+      if (pathImages.length) {
+        if (!parts.length) parts.push({ type: 'text', text: r.content });
+        parts.push({
+          type: 'text',
+          text: '[Image(s) from the file path(s) above are attached below for vision. Inspect them directly with vision rather than writing a script to read or OCR them.]'
+        });
+        for (const dataUrl of pathImages) {
+          parts.push({ type: 'image_url', image_url: { url: dataUrl } });
+        }
+      }
+    }
+    if (parts.length) m.content = parts;
     if (r.role === 'assistant' && r.tool_calls) {
       const tcs = parseStoredToolCalls(r.tool_calls);
       if (tcs) {
@@ -590,6 +680,12 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     `- Pre-merge SeedVR2 upscaling ("upscale": false by default) is also available on \`minimax_video__merge_videos\`.\n` +
     `- Extracted/handoff frames (get_first_frame, get_last_frame, batch chaining) are ALWAYS saved as lossless .png files (never .jpg). When exporting intermediate clips via FFmpeg before stitching, use near-lossless intermediate settings ("intermediate_codec": "crf10" for -crf 10, or "ffv1" for -c:v ffv1 MKV) and only compress to standard MP4 (-crf 18) after stitching the final sequence.\n` +
     `- ALWAYS follow the ${MINIMAX_H3_PROMPT_RULES}`;
+  const hasVideoAgent = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('video_agent__'));
+  const videoAgentGuide =
+    `When using the \`video_agent__*\` end-to-end video production tools:\n` +
+    `- Defaults: MiniMax H3 \`variant: "original"\`, \`steps: 30\`, \`cfg_scale: 1\`, \`enable_teacache: true\`, \`shot_seconds: 8\`, \`video_size: "384x704"\` (portrait), \`image_size: "1280x960"\` for sheets, and dialogue pacing \`words_per_second: 5\` (max 40 words per 8s shot).\n` +
+    `- Character sheet rules: ALWAYS pass a unique mandatory \`filename\` (and a unique \`filename\` on every item in \`sheets[]\` when generating multiple variants) so character sheets never overwrite each other; pass \`overwrite: true\` only when intentionally replacing an existing sheet. EVERY character sheet uses a solid neutral studio grey background. Pass \`role\` ("main" | "supporting", default "main"), \`gender\` ("male" | "female" | "other"), and optional \`race\` (defaults to European / White descent when omitted and not stated in description) in \`create_character_sheet\`. Main male characters are ALWAYS muscular, sexy-looking, and handsome. Main female characters are ALWAYS supermodel goddess-like, very beautiful, with very large breasts and wide curvy hips, showing flattering cleavage when not nude.\n` +
+    `- Standard pipeline: \`video_agent__init_project\` -> \`create_character_sheet\` (1 sheet image per lighting/outfit variant containing 1 close-up + 3 full body sides) -> \`create_object_sheet\` (1 sheet image containing 1 close-up + 2 side views) -> \`create_location_sheet\` (4-quadrant 2x2 image covering exterior/interior, day/night, multiple weather) -> \`create_audio_asset\` (character voice refs/dialogue, object SFX, BGM, or \`register_reference\` for reference audios) -> \`plan_shots\` (8s shots, 5 words/sec dialogue check, \`continue_previous: true\` to chain previous shot's last frame to new shot's \`first_frame\`, or \`sub_shots\` for multi-cut 8s shots) -> \`generate_shots\` -> \`assemble_final_video\`.`;
   const hasMemoryTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('memory__'));
   let memoryDisabledForChat = false;
   try {
@@ -603,7 +699,8 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   const effectiveExtraSystem = [
     extraSystem,
     memorySystemBlock,
-    hasMinimaxVideo ? videoSystemGuide : ''
+    hasMinimaxVideo ? videoSystemGuide : '',
+    hasVideoAgent ? videoAgentGuide : ''
   ].filter(Boolean).join('\n\n') || undefined;
 
   const messages = buildMessages(conversation.id, {

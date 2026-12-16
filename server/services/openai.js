@@ -3,6 +3,8 @@
  * Works with any server exposing /chat/completions: OpenAI, LM Studio,
  * Ollama (openai endpoint), llama.cpp server, vLLM, LocalAI, KoboldCpp, etc.
  */
+import http from 'node:http';
+import https from 'node:https';
 import { getSetting } from '../db.js';
 
 export function runtimeConfig(overrides = {}) {
@@ -55,6 +57,9 @@ function intEnv(name, fallback) {
 
 const MAX_REQ_IMAGE_BYTES = intEnv('RISRIGPT_MAX_REQUEST_IMAGE_BYTES', 8 * 1024 * 1024);
 const MAX_REQ_IMAGES = intEnv('RISRIGPT_MAX_REQUEST_IMAGES', 4);
+// Inactivity timeout for upstream LLM requests (reset on headers and every streamed chunk).
+// Using node:http/https avoids undici's fixed 300s headers/body timeouts and never kills an active slow stream.
+const UPSTREAM_IDLE_TIMEOUT_MS = intEnv('RISRIGPT_UPSTREAM_IDLE_TIMEOUT_MS', 1800000);
 
 /**
  * Keep at most `maxImages` and `maxBytes` of image_url parts (newest first)
@@ -208,16 +213,142 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+/**
+ * POST JSON via node:http/https (exempt from undici's 300s headers/body timeouts)
+ * with an inactivity watchdog that resets on headers and on every streamed byte.
+ */
+function postChatRequest(targetUrl, reqHeaders, bodyText, signal) {
+  if (signal?.aborted) return Promise.reject(abortError());
+  const url = new URL(targetUrl);
+  const mod = url.protocol === 'https:' ? https : http;
+  const bodyBuf = Buffer.from(bodyText, 'utf8');
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let idleTimer = null;
+    let activeRes = null;
+    let streamCtrl = null;
+
+    const cleanup = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      signal?.removeEventListener('abort', onUserAbort);
+    };
+
+    const timeoutErr = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+
+    const fail = (err) => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        reject(err);
+      } else if (streamCtrl) {
+        try { streamCtrl.error(err); } catch {}
+      }
+      try { activeRes?.destroy(); } catch {}
+      try { req.destroy(); } catch {}
+    };
+
+    const bumpIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => fail(timeoutErr()), UPSTREAM_IDLE_TIMEOUT_MS);
+      idleTimer.unref?.();
+    };
+
+    function onUserAbort() {
+      fail(abortError());
+    }
+    signal?.addEventListener('abort', onUserAbort, { once: true });
+
+    const req = mod.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers: {
+          ...reqHeaders,
+          'Content-Length': bodyBuf.length
+        }
+      },
+      (res) => {
+        activeRes = res;
+        bumpIdle();
+        const status = res.statusCode || 0;
+        const statusText = res.statusMessage || '';
+        const ok = status >= 200 && status < 300;
+        let consumed = false;
+
+        const bodyStream = new ReadableStream({
+          start(controller) {
+            streamCtrl = controller;
+            res.on('data', (chunk) => {
+              bumpIdle();
+              try {
+                controller.enqueue(new Uint8Array(chunk));
+              } catch { /* stream cancelled */ }
+            });
+            res.on('end', () => {
+              cleanup();
+              try { controller.close(); } catch {}
+            });
+            res.on('error', (err) => {
+              cleanup();
+              try { controller.error(err); } catch {}
+            });
+          },
+          cancel() {
+            cleanup();
+            try { res.destroy(); } catch {}
+            try { req.destroy(); } catch {}
+          }
+        });
+
+        const readAllText = async () => {
+          if (consumed) return '';
+          consumed = true;
+          const reader = bodyStream.getReader();
+          const dec = new TextDecoder();
+          let out = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            out += dec.decode(value, { stream: true });
+          }
+          out += dec.decode();
+          return out;
+        };
+
+        settled = true;
+        resolve({
+          ok,
+          status,
+          statusText,
+          headers: res.headers,
+          body: bodyStream,
+          text: readAllText,
+          json: async () => JSON.parse(await readAllText())
+        });
+      }
+    );
+
+    req.on('error', (err) => {
+      if (settled && err?.code === 'ECONNRESET' && signal?.aborted) return;
+      fail(err);
+    });
+    bumpIdle();
+    req.end(bodyBuf);
+  });
+}
+
 /** One upstream request, including the two 400-compatibility reformulations. */
 async function requestOnce(cfg, payload, stream, signal) {
-  const doFetch = () => fetch(chatUrl(cfg.baseUrl), {
-    method: 'POST',
-    headers: { ...headers(cfg.apiKey), Accept: stream ? 'text/event-stream' : 'application/json' },
-    body: JSON.stringify(payload),
-    // The caller's signal (Stop) must not disable the upstream timeout: combine
-    // both so a hung model server eventually fails instead of hanging forever.
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(600000)]) : AbortSignal.timeout(600000)
-  });
+  const doFetch = () => postChatRequest(
+    chatUrl(cfg.baseUrl),
+    { ...headers(cfg.apiKey), Accept: stream ? 'text/event-stream' : 'application/json' },
+    JSON.stringify(payload),
+    signal
+  );
   const finish = (res) => {
     if (stream) return res;
     return res.json();
