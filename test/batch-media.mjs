@@ -281,11 +281,21 @@ try {
   check('all 5 two-step video batch tools registered (add, insert, view, remove, process)',
     !!addBatchTool && !!insertBatchTool && !!viewBatchTool && !!removeBatchTool && !!processBatchTool && viewBatchTool.readOnly === true);
 
+  const genVideoTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'generate_video');
+  const editVideoTool = BUILTIN_SERVERS.minimax_video.tools.find((t) => t.name === 'edit_video');
   const itemProps = addBatchTool.inputSchema.properties;
-  check('add_to_video_batch declares single-item params including pose_continuation_image & no standalone Ref2VA section fields',
+  check('add_to_video_batch declares single-item params including separate first_frame_from_last_video & last_frame_from_last_video (and omits use_prev_last_frame)',
     addBatchTool.inputSchema.required.includes('prompt')
     && !('items' in itemProps)
-    && ['id', 'prompt', 'reference_images', 'first_frame', 'last_frame', 'pose_continuation_image', 'path', 'seconds', 'size', 'steps', 'cfg'].every((k) => k in itemProps)
+    && ['id', 'prompt', 'reference_images', 'first_frame', 'first_frame_from_last_video', 'last_frame', 'last_frame_from_last_video', 'pose_continuation_image', 'path', 'seconds', 'size', 'steps', 'cfg'].every((k) => k in itemProps)
+    && !('use_prev_last_frame' in itemProps)
+    && ['first_frame', 'first_frame_from_last_video', 'last_frame', 'last_frame_from_last_video'].every((k) =>
+      k in insertBatchTool.inputSchema.properties
+      && k in genVideoTool.inputSchema.properties
+      && k in editVideoTool.inputSchema.properties)
+    && !('use_prev_last_frame' in insertBatchTool.inputSchema.properties)
+    && !('use_prev_last_frame' in genVideoTool.inputSchema.properties)
+    && !('use_prev_last_frame' in editVideoTool.inputSchema.properties)
     && !('subject_definitions' in itemProps)
     && !('summary' in itemProps)
     && !('retention_analysis' in itemProps)
@@ -327,12 +337,14 @@ try {
   });
 
   const dImg = describeCall('qwen_image__generate_images_batch', { items: [{ prompt: 'one' }, { prompt: 'two' }] });
-  const dAdd = describeCall('minimax_video__add_to_video_batch', { prompt: 'a', pose_continuation_image: 'pose-ref.png' });
+  const dAdd = describeCall('minimax_video__add_to_video_batch', { prompt: 'a', pose_continuation_image: 'pose-ref.png', first_frame_from_last_video: true });
+  const dGenLast = describeCall('minimax_video__generate_video', { prompt: 'a', last_frame_from_last_video: true });
   const dIns = describeCall('minimax_video__insert_to_video_batch', { index: 2, prompt: 'b' });
   const dProc = describeCall('minimax_video__process_video_batch', { merge: true });
-  check('describeCall formats image batch & new video batch queue tools',
+  check('describeCall formats image batch, separate frame flags, & new video batch queue tools',
     dImg.title.includes('2 images')
-    && dAdd.title.includes('Add 1 clip') && dAdd.extra.includes('pose_continuation')
+    && dAdd.title.includes('Add 1 clip') && dAdd.extra.includes('pose_continuation') && dAdd.extra.includes('first_frame_from_last_video')
+    && dGenLast.extra.includes('last_frame_from_last_video') && !dGenLast.extra.includes('first_frame')
     && dIns.title.includes('#2')
     && dProc.title.includes('Process video batch') && dProc.extra.includes('merged MP4'));
 
@@ -876,6 +888,95 @@ print(json.dumps({
       && stNow.items[1].status === 'pending'
       && !fs.existsSync(path.join(workDir, 'ai_videos', 'pn1.mp4')),
       JSON.stringify({ pauseNowRes, cancelsNow, stNow, outPauseNow }));
+  });
+
+  console.log('\n== 9. Separate first_frame_from_last_video vs last_frame_from_last_video (standalone & batch) ==');
+  const standaloneDir = path.join(tmpDir, 'standalone-chain');
+  fs.mkdirSync(standaloneDir, { recursive: true });
+  fs.writeFileSync(path.join(standaloneDir, 'end-target.png'), Buffer.from(samplePngB64, 'base64'));
+  const standalonePolicy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: standaloneDir };
+  await runWithPolicy(standalonePolicy, async () => {
+    fs.writeFileSync(vidReqsLog, '');
+    await genVideoTool.handler({
+      prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Base clip.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Base action.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      path: 'ai_videos/base.mp4'
+    });
+    await genVideoTool.handler({
+      prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Continue forward.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\ndetailed_description:\nStyle.\n[Shot 1] The shot begins from <Picture 1> and continues forward.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      first_frame_from_last_video: true,
+      path: 'ai_videos/cont-first.mp4'
+    });
+    await genVideoTool.handler({
+      prompt: 'subject_definitions:\n<Picture 1> is the last frame of [Shot 1].\nsummary:\n[keyframe completion] Arrive at ending frame.\nretention_analysis:\n<Picture 1> ([Shot 1] last frame): fully_preserved - end.\ndetailed_description:\nStyle.\n[Shot 1] Moves toward <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      last_frame_from_last_video: true,
+      path: 'ai_videos/cont-last.mp4'
+    });
+    await genVideoTool.handler({
+      prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\n<Picture 2> is the last frame of [Shot 1].\nsummary:\n[keyframe completion] Bridge start and end.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\n<Picture 2> ([Shot 1] last frame): fully_preserved - end.\ndetailed_description:\nStyle.\n[Shot 1] Moves from <Picture 1> to <Picture 2>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      first_frame_from_last_video: true,
+      last_frame: 'end-target.png',
+      path: 'ai_videos/cont-both.mp4'
+    });
+    await editVideoTool.handler({
+      video: 'ai_videos/base.mp4',
+      prompt: 'subject_definitions:\n<Video 1> is the source video.\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[video editing + keyframe completion] Edit from first frame.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\ndetailed_description:\nStyle.\n[Shot 1] Begins from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      first_frame_from_last_video: true,
+      path: 'ai_videos/edit-first.mp4'
+    });
+    const standaloneReqs = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    check('standalone generate_video / edit_video keep first_frame_from_last_video and last_frame_from_last_video strictly separated',
+      standaloneReqs.length === 5
+      && standaloneReqs[0].hasFirstFrame === false && standaloneReqs[0].hasLastFrame === false
+      && standaloneReqs[1].hasFirstFrame === true && standaloneReqs[1].hasLastFrame === false
+      && standaloneReqs[2].hasFirstFrame === false && standaloneReqs[2].hasLastFrame === true
+      && standaloneReqs[3].hasFirstFrame === true && standaloneReqs[3].hasLastFrame === true
+      && standaloneReqs[4].hasFirstFrame === true && standaloneReqs[4].hasLastFrame === false,
+      JSON.stringify(standaloneReqs));
+  });
+
+  const batchChainDir = path.join(tmpDir, 'batch-chain');
+  fs.mkdirSync(path.join(batchChainDir, 'ai_videos'), { recursive: true });
+  fs.copyFileSync(realClipPath, path.join(batchChainDir, 'ai_videos', 'prior.mp4'));
+  const batchChainPolicy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: batchChainDir };
+  await runWithPolicy(batchChainPolicy, async () => {
+    fs.writeFileSync(vidReqsLog, '');
+    await addBatchTool.handler({
+      id: 'b1_from_prior',
+      prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 1 from prior video.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\ndetailed_description:\nStyle.\n[Shot 1] Continues from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      first_frame_from_last_video: true,
+      path: 'ai_videos/bc1.mp4'
+    });
+    await addBatchTool.handler({
+      id: 'b2_first_only',
+      prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 2 from clip 1.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\ndetailed_description:\nStyle.\n[Shot 1] Continues from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      first_frame_from_last_video: true,
+      path: 'ai_videos/bc2.mp4'
+    });
+    await insertBatchTool.handler({
+      index: 3,
+      id: 'b3_last_only',
+      prompt: 'subject_definitions:\n<Picture 1> is the last frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 3 ends at clip 2 last frame.\nretention_analysis:\n<Picture 1> ([Shot 1] last frame): fully_preserved - end.\ndetailed_description:\nStyle.\n[Shot 1] Ends on <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      last_frame_from_last_video: true,
+      path: 'ai_videos/bc3.mp4'
+    });
+    await addBatchTool.handler({
+      id: 'b4_legacy_alias',
+      prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 4 legacy alias.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - start.\ndetailed_description:\nStyle.\n[Shot 1] Continues from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      use_prev_last_frame: true,
+      path: 'ai_videos/bc4.mp4'
+    });
+    const viewQueue = await viewBatchTool.handler({});
+    await processBatchTool.handler({ merge: false });
+    const batchReqs = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    check('video batch keeps first_frame_from_last_video (seq=1 & seq>1), last_frame_from_last_video, and legacy use_prev_last_frame strictly separated',
+      viewQueue.includes('first:last_video_last_frame')
+      && viewQueue.includes('last:last_video_last_frame')
+      && batchReqs.length === 4
+      && batchReqs[0].hasFirstFrame === true && batchReqs[0].hasLastFrame === false
+      && batchReqs[1].hasFirstFrame === true && batchReqs[1].hasLastFrame === false
+      && batchReqs[2].hasFirstFrame === false && batchReqs[2].hasLastFrame === true
+      && batchReqs[3].hasFirstFrame === true && batchReqs[3].hasLastFrame === false,
+      JSON.stringify({ viewQueue, batchReqs }));
   });
 } finally {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

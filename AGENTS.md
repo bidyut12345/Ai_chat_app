@@ -2697,3 +2697,51 @@ Status: **done**.
   - `test/context-compress.mjs`: 34 passed, 0 failed.
   - `test/e2e.mjs` (isolated scratch port & temp DB): All checks passed (exit code `0`).
 - **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-17 — Separate first-frame and last-frame parameters for MiniMax H3 video generation and batch
+> "minimax h3 mcp video gen and add batch when first fram is used from last video last frame, it treats the first frame as last frame. to fix it add a serparte parameter for the first and another parameter for last frame. first frame of current video can use the last frame from the last generated video. do not mix up. inspect the issue and plan it first."
+
+Status: **done**.
+- Root cause:
+  1. `add_to_video_batch` / `insert_to_video_batch` previously exposed a confusingly named `use_prev_last_frame` boolean, while `generate_video` / `edit_video` lacked a dedicated boolean to pull the last generated video's last frame into `first_frame` vs `last_frame`.
+  2. Prompt instructions (`MINIMAX_H3_PROMPT_RULES`) did not forbid writing `"<Picture N> is the last frame of the previous shot"` when chaining into `first_frame`, causing MiniMax H3 Ref2VA to treat the chained opening frame as the ending frame.
+- `server/services/builtin/videoServer.js`:
+  - Exposed strictly separate `first_frame`, `first_frame_from_last_video`, `last_frame`, and `last_frame_from_last_video` parameters on `generate_video`, `edit_video`, `add_to_video_batch`, and `insert_to_video_batch`, and removed `use_prev_last_frame` from advertised MCP schemas while keeping `use_prev_last_frame` internally as a backward-compatible alias in `normalizeVideoItemAliases()`, `resolveStandaloneMediaInputs()`, and `process_video_batch`.
+  - Updated `resolveStandaloneMediaInputs()` and `process_video_batch` (`seq > 1` via `$PREV_LAST_FRAME`, `seq === 1` via `extractVideoFrame({ video: undefined, which: 'last' })`) so `first_frame_from_last_video` binds exclusively to `first_frame` and `last_frame_from_last_video` binds exclusively to `last_frame`, with unique `.png` temp filenames in `extractVideoFrame()` to prevent sub-second overwrites.
+  - Updated `MINIMAX_H3_PROMPT_RULES`, `sanitizeSingleBatchItemInput()`, and `summarizeBatchItemLine()`.
+- `server/services/chatService.js` & `server/services/builtin/policy.js`: updated `videoSystemGuide` (including requiring `<Picture N> is the first frame of [Shot 1]` even when continuing from the previous video's last frame) and `videoCallExtra()` approval summaries.
+- `test/batch-media.mjs`: added schema, `describeCall`, standalone `generate_video`/`edit_video`, and batch `add_to_video_batch`/`insert_to_video_batch`/`process_video_batch` separation tests.
+- Verified:
+  - `node --check` clean on `server/services/builtin/videoServer.js`, `server/services/chatService.js`, `server/services/builtin/policy.js`, and `test/batch-media.mjs`.
+  - `test/batch-media.mjs`: 41 passed, 0 failed.
+  - `test/video-and-llm-lifecycle.mjs`: 49 passed, 0 failed.
+  - `test/video-progress-and-prompt.mjs`: 16 passed, 0 failed.
+  - `test/video-agent.mjs`: 14 passed, 0 failed.
+  - `test/builtin-tools.mjs`: 62 passed, 0 failed.
+  - `test/auth.mjs`: 46 passed, 0 failed.
+  - `test/context-compress.mjs`: 34 passed, 0 failed.
+  - `test/e2e.mjs` (isolated scratch server on port 3199 + temp DB): All checks passed (exit code `0`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-17 — Update video agent lighting, portrait 416x768, 35 steps, BGM, dialogue pacing, and close-up camera rules
+> "fix the video agent , to alway use high mordern lighting or day light, potrait mode 768×416, 35 steps, background music, use dialogues always at 3-5 words per secs rate and no dialogue when necessary. and camera to close up most to the time and on long dialogues focus to character and then cut other characters and back to main characters."
+
+Status: **done**.
+- Confirmed with user that portrait `WIDTHxHEIGHT` is `416x768` (416 wide × 768 tall, vertical).
+- `server/services/builtin/videoAgentServer.js`:
+  - Updated `VIDEO_AGENT_DEFAULTS` (`steps: 35`, `video_size: '416x768'`, `min_words_per_second: 3`, `words_per_second: 5`) and `defaultProject().style` (bright high modern lighting or crisp natural daylight, close-up intimate framing, shallow depth of field).
+  - Updated `analyzeDialoguePacing()` to track `min_words`, `actual_words_per_second`, `within_target_rate`, and `pacing_status` (`'silent'`, `'sparse'`, `'optimal'`, `'over_budget'`), allowing silent 0-word shots and validating spoken dialogue at 3–5 words/sec (max 40 words per 8s shot).
+  - Updated `buildShotRef2VaPrompt()`: guarantees high modern lighting or crisp natural daylight in visual style, defaults camera framing to tight close-up, automatically compiles a 3-cut shot/reverse-shot cutaway on long dialogues (`[Shot 1]` tight close-up on speaking character -> `[Shot 2]` close-up reaction of other character -> `[Shot 3]` back to tight close-up on main character), omits dialogue tags on silent shots, and sets a non-empty cinematic background music default for `non_diegetic_music:` (never `N/A`).
+  - Updated `init_project`, `plan_shots`, `generate_shots`, `create_audio_asset`, and `writeStoryboardMarkdown()` accordingly.
+- `server/db.js` & `server/services/chatService.js`: updated the `Video Production Agent` system persona (plus auto-upgrade conditions on existing DBs) and `videoAgentGuide` with `steps: 35`, `video_size: "416x768"`, `3-5 words/sec` (or silent when unnecessary), bright high modern lighting or natural daylight, background music, close-up framing, and long-dialogue shot/reverse-shot cutaways.
+- `test/video-agent.mjs`: updated assertions for `416x768`, `35` steps, `min_words_per_second: 3`, and persona text, and added tests for silent shots, `3-5 words/sec` pacing, lighting, non-empty BGM, close-up default, and 3-cut reaction sequences on long dialogue.
+- Verified:
+  - `node --check` clean on `server/services/builtin/videoAgentServer.js`, `server/db.js`, `server/services/chatService.js`, and `test/video-agent.mjs`.
+  - `test/video-agent.mjs`: 15 passed, 0 failed.
+  - `test/builtin-tools.mjs`: 62 passed, 0 failed.
+  - `test/auth.mjs`: 46 passed, 0 failed.
+  - `test/context-compress.mjs`: 34 passed, 0 failed.
+  - `test/e2e.mjs` (isolated scratch server on port 3199 + temp DB): All checks passed (exit code `0`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+

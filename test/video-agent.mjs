@@ -3,13 +3,13 @@
  *
  * Verifies:
  *   - Registration in BUILTIN_SERVERS, describeCall(), & Video Production Agent persona seeding
- *   - Default project config: MiniMax H3 original, 30 steps, CFG 1, TeaCache ON, 8s, 384x704 portrait, 1280x960 sheets, 5 words/sec
+ *   - Default project config: MiniMax H3 original, 35 steps, CFG 1, TeaCache ON, 8s, 416x768 portrait, 1280x960 sheets, 3-5 words/sec (or silent)
  *   - Character sheets (1 close-up + 4 full body sides per lighting & outfit variant) in 1 GPU session
  *   - Object sheets (1 close-up + 2 side views) & Location sheets (exterior/interior, day/night, multiple weather)
  *   - Audio assets: Qwen3-TTS VoiceDesign voice ref + Base reference cloning, FFmpeg SFX & BGM, external reference audio registration
- *   - Dialogue pacing validation (1s = 5 words -> 40 words max per 8s shot)
- *   - Shot planning & sequential MiniMax H3 generation with TeaCache ON, 30 steps, CFG 1, variant=original, 384x704,
- *     plus automatic last-frame -> first_frame continuation chaining & FFmpeg audio mixing
+ *   - Dialogue pacing validation (3-5 words/sec target rate, 40 words max per 8s shot, silent allowed)
+ *   - Shot planning & sequential MiniMax H3 generation with TeaCache ON, 35 steps, CFG 1, variant=original, 416x768,
+ *     high modern lighting/daylight, close-up framing + long-dialogue cutaways, BGM, plus automatic last-frame -> first_frame continuation chaining & FFmpeg audio mixing
  *   - Final video assembly with master BGM ducking
  *
  * Run: node test/video-agent.mjs
@@ -299,18 +299,24 @@ try {
   await test('Video Production Agent persona seeded in system_prompts', () => {
     const row = db.prepare("SELECT * FROM system_prompts WHERE name = 'Video Production Agent'").get();
     assert.ok(row);
-    assert.ok(row.content.includes('384x704'));
+    assert.ok(row.content.includes('416x768'));
+    assert.ok(row.content.includes('35'));
+    assert.ok(/high modern lighting/i.test(row.content));
+    assert.ok(/background music/i.test(row.content));
+    assert.ok(/close-up/i.test(row.content));
+    assert.ok(row.content.includes('3-5 words/sec'));
     assert.ok(row.content.includes('1280x960'));
   });
 
   await test('VIDEO_AGENT_DEFAULTS match exact MiniMax H3 & image specs', () => {
     assert.equal(VIDEO_AGENT_DEFAULTS.variant, 'original');
-    assert.equal(VIDEO_AGENT_DEFAULTS.steps, 30);
+    assert.equal(VIDEO_AGENT_DEFAULTS.steps, 35);
     assert.equal(VIDEO_AGENT_DEFAULTS.cfg_scale, 1);
     assert.equal(VIDEO_AGENT_DEFAULTS.enable_teacache, true);
     assert.equal(VIDEO_AGENT_DEFAULTS.shot_seconds, 8);
-    assert.equal(VIDEO_AGENT_DEFAULTS.video_size, '384x704');
+    assert.equal(VIDEO_AGENT_DEFAULTS.video_size, '416x768');
     assert.equal(VIDEO_AGENT_DEFAULTS.image_size, '1280x960');
+    assert.equal(VIDEO_AGENT_DEFAULTS.min_words_per_second, 3);
     assert.equal(VIDEO_AGENT_DEFAULTS.words_per_second, 5);
   });
 
@@ -333,11 +339,13 @@ try {
         synopsis: 'A courier delivers a glowing compass across a rainy cyber alley.'
       }));
       assert.equal(res.config.variant, 'original');
-      assert.equal(res.config.steps, 30);
+      assert.equal(res.config.steps, 35);
       assert.equal(res.config.cfg_scale, 1);
       assert.equal(res.config.enable_teacache, true);
-      assert.equal(res.config.video_size, '384x704');
+      assert.equal(res.config.video_size, '416x768');
       assert.equal(res.config.image_size, '1280x960');
+      assert.equal(res.config.min_words_per_second, 3);
+      assert.equal(res.config.words_per_second, 5);
       assert.ok(fs.existsSync(path.join(workDir, 'studio', 'project.json')));
     });
 
@@ -568,13 +576,23 @@ try {
       );
     });
 
-    console.log('\n== 4. Shot planning (5 words/sec), 8s MiniMax H3 generation & last-frame chaining ==');
-    await test('analyzeDialoguePacing enforces 1 sec = 5 words', () => {
-      const ok = analyzeDialoguePacing('One two three four five.', 1, 5);
-      assert.equal(ok.within_budget, true);
-      assert.equal(ok.word_count, 5);
-      const tooLong = analyzeDialoguePacing(Array.from({ length: 41 }, () => 'talk').join(' '), 8, 5);
+    console.log('\n== 4. Shot planning (3-5 words/sec or silent), 8s MiniMax H3 generation & last-frame chaining ==');
+    await test('analyzeDialoguePacing validates 3-5 words/sec rate and allows silent shots', () => {
+      const silent = analyzeDialoguePacing('', 8, 5, 3);
+      assert.equal(silent.within_budget, true);
+      assert.equal(silent.within_target_rate, true);
+      assert.equal(silent.pacing_status, 'silent');
+      const optimal = analyzeDialoguePacing(Array.from({ length: 28 }, () => 'word').join(' '), 8, 5, 3);
+      assert.equal(optimal.within_budget, true);
+      assert.equal(optimal.within_target_rate, true);
+      assert.equal(optimal.pacing_status, 'optimal');
+      assert.equal(optimal.actual_words_per_second, 3.5);
+      const sparse = analyzeDialoguePacing('Short line.', 8, 5, 3);
+      assert.equal(sparse.within_budget, true);
+      assert.equal(sparse.pacing_status, 'sparse');
+      const tooLong = analyzeDialoguePacing(Array.from({ length: 41 }, () => 'talk').join(' '), 8, 5, 3);
       assert.equal(tooLong.within_budget, false);
+      assert.equal(tooLong.pacing_status, 'over_budget');
       assert.equal(tooLong.max_words, 40);
     });
 
@@ -619,9 +637,9 @@ try {
       }));
       assert.equal(planRes.total_shots, 2);
       assert.equal(planRes.total_duration_sec, 16);
-      assert.equal(planRes.shots[0].size, '384x704');
+      assert.equal(planRes.shots[0].size, '416x768');
       assert.equal(planRes.shots[0].variant, 'original');
-      assert.equal(planRes.shots[0].steps, 30);
+      assert.equal(planRes.shots[0].steps, 35);
       assert.equal(planRes.shots[0].cfg_scale, 1);
       assert.equal(planRes.shots[0].enable_teacache, true);
       assert.equal(planRes.shots[1].continue_previous, true);
@@ -632,7 +650,7 @@ try {
       assert.ok(sb.includes('top-left quadrant') && sb.includes('top-right quadrant'));
     });
 
-    await test('generate_shots runs MiniMax H3 original (30 steps, CFG 1, TeaCache ON, 8s, 384x704) & chains last frame -> first_frame', async () => {
+    await test('generate_shots runs MiniMax H3 original (35 steps, CFG 1, TeaCache ON, 8s, 416x768) & chains last frame -> first_frame', async () => {
       const genRes = JSON.parse(await tool('generate_shots').handler({}));
       assert.equal(genRes.generated, 2);
       assert.ok(fs.existsSync(path.join(workDir, 'studio', 'shots', 'shot_01.mp4')));
@@ -645,9 +663,9 @@ try {
 
       const reqs = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
       assert.equal(reqs.length, 2);
-      assert.equal(reqs[0].size, '384x704');
+      assert.equal(reqs[0].size, '416x768');
       assert.equal(reqs[0].seconds, '8');
-      assert.equal(reqs[0].steps, '30');
+      assert.equal(reqs[0].steps, '35');
       assert.equal(reqs[0].cfg_scale, null); // CFG 1 omits cfg_scale > 1
       assert.equal(reqs[0].disable_teacache, false); // TeaCache ON
       assert.equal(reqs[0].hasFirstFrame, false);
@@ -670,6 +688,47 @@ try {
       assert.equal(stateRes.counts.completed_shots, 2);
       assert.equal(stateRes.missing_files.length, 0);
       assert.equal(stateRes.final_video, finalRes.final_video);
+    });
+
+    await test('plan_shots enforces high modern lighting/daylight, BGM, silent shots, close-ups, and 3-cut reaction sequences on long dialogue', async () => {
+      const longLine = 'I checked every archive across the glass atrium before noon, and every single courier log was missing. Tell me honestly why you brought that compass here today.';
+      const planExtra = JSON.parse(await tool('plan_shots').handler({
+        shots: [
+          {
+            id: 'silent_closeup',
+            title: 'Silent daylight inspection',
+            character_refs: [{ character_id: 'aria', variant_id: 'day_coat' }],
+            action_description: 'Aria lifts the brass compass toward the bright window and watches the needle settle.'
+          },
+          {
+            id: 'long_dialogue_cutaway',
+            title: 'Long dialogue shot/reverse-shot',
+            character_refs: [{ character_id: 'aria', variant_id: 'day_coat' }, { character_id: 'dante', variant_id: 'default' }],
+            action_description: 'Aria leans closer while holding Dante in her gaze.',
+            dialogue: [{ speaker_id: 'aria', speaker_name: 'Aria', text: longLine }]
+          }
+        ]
+      }));
+      assert.equal(planExtra.shots[0].size, '416x768');
+      assert.equal(planExtra.shots[0].steps, 35);
+      assert.equal(planExtra.shots[0].dialogue_pacing.pacing_status, 'silent');
+      assert.equal(planExtra.shots[1].dialogue_pacing.pacing_status, 'optimal');
+      assert.ok(planExtra.shots[1].dialogue_pacing.actual_words_per_second >= 3 && planExtra.shots[1].dialogue_pacing.actual_words_per_second <= 5);
+
+      const savedPlan = JSON.parse(fs.readFileSync(path.join(workDir, 'studio', 'shots', 'shot_plan.json'), 'utf8'));
+      const silentPrompt = savedPlan[0].compiled_prompt;
+      const longPrompt = savedPlan[1].compiled_prompt;
+
+      assert.ok(/high modern lighting|natural daylight/i.test(silentPrompt));
+      assert.ok(/close-up/i.test(silentPrompt));
+      assert.ok(!/<d>/i.test(silentPrompt), 'silent shot must omit dialogue tags');
+      assert.ok(/non_diegetic_music:\n(?!N\/A\b).+/i.test(silentPrompt), 'silent shot must include non-empty background music');
+
+      assert.ok(/high modern lighting|natural daylight/i.test(longPrompt));
+      assert.ok(longPrompt.includes('[Shot 1]') && longPrompt.includes('[Shot 2]') && longPrompt.includes('[Shot 3]'));
+      assert.ok(/cuts to a close-up reaction shot of the other character/i.test(longPrompt));
+      assert.ok(/cuts back to a tight close-up on the main character Aria/i.test(longPrompt));
+      assert.ok(/non_diegetic_music:\n(?!N\/A\b).+/i.test(longPrompt), 'long dialogue shot must include non-empty background music');
     });
   });
 } finally {

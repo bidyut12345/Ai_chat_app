@@ -93,7 +93,7 @@ export const MINIMAX_H3_PROMPT_RULES =
   'MiniMax H3 Ref2VA Official Prompt Guide (MiniMaxAI/MiniMax-H3 docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md):\n' +
   'Because the video server runs MiniMax-H3 Ref2VA, ALWAYS format EVERY video prompt (with or without images/videos) using all 6 Ref2VA sections in exact order inside the single "prompt" string (NEVER pass section names as separate JSON tool fields).\n' +
   'Put each section header on its own line (`header:\\n<body>`) and separate sections with a blank line (`\\n\\n`):\n' +
-  '1) `subject_definitions:` — Define each reusable entity, subject, prop, outfit, or environment on its own line (`<Subject 1> is the ... in <Picture 1>, ...`). In gufo, `<Picture 1>`, `<Picture 2>`, ... index attached images strictly in order: `reference_images` first, then `first_frame`, then `last_frame`. Cite `<Picture N>` inside `<Subject N>` when the image only supplies a subject/scene; add a standalone `<Picture N>` line (`<Picture N> is the first frame of [Shot 1], showing ...`) ONLY when `first_frame` or `last_frame` anchors a shot keyframe. Add `<Video 1> is the source video...` when `video` is passed. If text-only with NO images/videos attached, write `None.` and NEVER mention `<Picture 1>` or `<Subject 1>`.\n' +
+  '1) `subject_definitions:` — Define each reusable entity, subject, prop, outfit, or environment on its own line (`<Subject 1> is the ... in <Picture 1>, ...`). In gufo, `<Picture 1>`, `<Picture 2>`, ... index attached images strictly in order: `reference_images` first (plus `pose_continuation_image` if any), then `first_frame`, then `last_frame`. Cite `<Picture N>` inside `<Subject N>` when the image only supplies a subject/scene; add a standalone `<Picture N>` line ONLY when `first_frame` (or `first_frame_from_last_video: true`) or `last_frame` (or `last_frame_from_last_video: true`) anchors a shot keyframe. CRITICAL: when `first_frame` or `first_frame_from_last_video: true` supplies the opening frame (EVEN if extracted from the previous video\'s last frame), ALWAYS label it `<Picture N> is the first frame of [Shot 1], showing ...` (NEVER write "is the last frame" or "last frame of the previous shot", or MiniMax H3 will treat it as the ending frame). Only label `<Picture N> is the last frame of [Shot 1], showing ...` when `last_frame` / `last_frame_from_last_video: true` anchors the ending frame. Add `<Video 1> is the source video...` when `video` is passed. If text-only with NO images/videos attached, write `None.` and NEVER mention `<Picture 1>` or `<Subject 1>`.\n' +
   '2) `summary:` — Begin with a square-bracketed task-type prefix combined with `+` (`[reference generation]`, `[keyframe completion]`, `[reference generation + keyframe completion]`, `[video editing]`, `[video continuation + keyframe completion]`, `+ audio reuse`/`+ audio reference`, or `[text-to-video]` when no assets are attached), followed by 1 concise English summary paragraph. NEVER write Base-mode alignment headers like "For the target video, at 0.00 seconds...".\n' +
   '3) `retention_analysis:` — One line per defined label using exact fixed markers `fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference` (e.g. `<Subject 1> (appears in [Shot 1]): fully_preserved - ...`; or `None.` if text-only). Never put speaker IDs `(S1)` here.\n' +
   '4) `detailed_description:` — Open with 1-2 English visual-style sentences BEFORE `[Shot 1]` (e.g. "The target video uses a live-action, cinematic style with cool night lighting."). Then `[Shot 1]` (NO timestamp on Shot 1; omit resolution tags like "320p"), weaving in `<Subject N>` / `<Picture N>` ("the shot begins from <Picture N>"). Subsequent cuts use `[Shot 2] At 00:03.500, the camera cuts to...` (< seconds). Express camera motion in natural English as Motion Type (`Push In / Pull Out / Pan Left / Pan Right / Truck Left / Truck Right / Tilt Up / Tilt Down / Pedestal Up / Pedestal Down / Arc Shot / Tracking Shot / Static Shot / Shake Slightly / Shake Strongly / POV / Roll Clockwise / Roll Counterclockwise`) + Amplitude (`with small/large amplitude`) + Speed (`at slow/fast speed`), e.g. "The camera moves in an arc around <Subject 1> with small amplitude at slow speed". Only vocalizing speakers get `(S1)`, `(S2)`: place `<Subject N> (S1)` and voice traits OUTSIDE `<d>`, and put ONLY `[Language] Exact speech.` inside `<d>[English] Exact speech.</d>` (off-screen: `says in an off-screen voiceover: <d>...</d> while lips remain completely closed`; cross-cut speech: `<scenetrans>`). Put visible screen text in double quotes "TEXT". Describe rich, continuous physical motion and synchronized sound in playback order.\n' +
@@ -1160,7 +1160,7 @@ export async function extractVideoFrame({ video, which, path: outPath, anchor, r
   const workdir = path.resolve(resolvePath('.', { mustExist: true }));
   const srcBase = path.basename(srcAbs, path.extname(srcAbs)).replace(/[^A-Za-z0-9._-]+/g, '_') || 'video';
   // Always save extracted / handoff frames as lossless .png (never lossy .jpg/.jpeg).
-  const relOut = coerceLosslessPngPath(outPath, `.tmp/${srcBase}-${mode}-frame-${stamp()}.png`);
+  const relOut = coerceLosslessPngPath(outPath, `.tmp/${srcBase}-${mode}-frame-${stamp()}-${Math.random().toString(36).slice(2, 6)}.png`);
   const outAbs = resolvePath(relOut, { mustExist: false });
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
 
@@ -1587,17 +1587,24 @@ const SINGLE_BATCH_ITEM_PROPS = {
   },
   first_frame: {
     oneOf: [{ type: 'string' }, { type: 'number' }],
-    description: 'Optional starting keyframe: image path, video path (auto-extracts last frame .png), or earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME").'
+    description: 'Optional starting (FIRST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), or earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME"). Only anchors the first frame.'
+  },
+  first_frame_from_last_video: {
+    type: 'boolean',
+    description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video (previous queued clip for #2+, or the last generated video in the chat folder for #1). Never sets last_frame.'
   },
   last_frame: {
     oneOf: [{ type: 'string' }, { type: 'number' }],
-    description: 'Optional ending keyframe: image path, video path (auto-extracts last frame .png), or earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME").'
+    description: 'Optional ending (LAST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), or earlier batch serial index. Only anchors the ending frame; do NOT use this for continuing from the previous video\'s last frame (use first_frame or first_frame_from_last_video instead).'
+  },
+  last_frame_from_last_video: {
+    type: 'boolean',
+    description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video (previous queued clip for #2+, or the last generated video in the chat folder for #1). Separate from first_frame_from_last_video; never sets first_frame.'
   },
   pose_continuation_image: {
     oneOf: [{ type: 'string' }, { type: 'number' }],
     description: 'Optional pose continuation reference: pass an image path, a video path (auto-extracts its lossless .png last frame), or an earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME"). Attached as a reference image after reference_images.'
   },
-  use_prev_last_frame: { type: 'boolean', description: 'Auto-extract the previous queued clip\'s last frame as lossless .png and attach it as first_frame.' },
   use_prev_pose_continuation: { type: 'boolean', description: 'Auto-extract the previous queued clip\'s last frame as lossless .png and attach it as pose_continuation_image.' },
   video: { type: 'string', description: 'Optional source video path for edit mode (also supports "$PREV_VIDEO", "$ITEM_1_VIDEO", or "$<id>_VIDEO").' },
   path: { type: 'string', description: 'Optional output MP4 save path. Default: ai_videos/batch-video-<timestamp>-<index>.mp4 (or ai_videos/<id>-<timestamp>.mp4).' },
@@ -1647,24 +1654,39 @@ async function resolveImageOrVideoLastFrame(rawPath, { anchor = null, restore = 
 
 /**
  * Resolve any video-file paths inside `first_frame`, `last_frame`,
- * `pose_continuation_image`, and `reference_images` into lossless `.png` frames
- * for standalone `generate_video` / `edit_video`.
+ * `pose_continuation_image`, and `reference_images`, as well as
+ * `first_frame_from_last_video` / `last_frame_from_last_video`, into lossless
+ * `.png` frames for standalone `generate_video` / `edit_video`.
  */
 async function resolveStandaloneMediaInputs(args) {
   const out = { ...args };
   const restore = args.restore_last_frame !== false;
+  const hasExplicitFf = (out.first_frame != null && str(out.first_frame).trim() !== '') ||
+    (out.firstFrame != null && str(out.firstFrame).trim() !== '');
   if (out.first_frame != null && str(out.first_frame).trim()) {
     out.first_frame = await resolveImageOrVideoLastFrame(out.first_frame, { restore });
   }
   if (out.firstFrame != null && str(out.firstFrame).trim()) {
     out.firstFrame = await resolveImageOrVideoLastFrame(out.firstFrame, { restore });
   }
+  if (!hasExplicitFf && (out.first_frame_from_last_video === true || out.use_prev_last_frame === true)) {
+    const f = await extractVideoFrame({ video: undefined, which: 'last', restore });
+    out.first_frame = f.outAbs;
+  }
+
+  const hasExplicitLf = (out.last_frame != null && str(out.last_frame).trim() !== '') ||
+    (out.lastFrame != null && str(out.lastFrame).trim() !== '');
   if (out.last_frame != null && str(out.last_frame).trim()) {
     out.last_frame = await resolveImageOrVideoLastFrame(out.last_frame, { restore });
   }
   if (out.lastFrame != null && str(out.lastFrame).trim()) {
     out.lastFrame = await resolveImageOrVideoLastFrame(out.lastFrame, { restore });
   }
+  if (!hasExplicitLf && out.last_frame_from_last_video === true) {
+    const f = await extractVideoFrame({ video: undefined, which: 'last', restore });
+    out.last_frame = f.outAbs;
+  }
+
   const rawPose = out.pose_continuation_image ?? out.pose_image ?? out.pose_continuation;
   if (rawPose != null && str(rawPose).trim()) {
     out.pose_continuation_image = await resolveImageOrVideoLastFrame(rawPose, { restore });
@@ -1698,6 +1720,9 @@ function normalizeVideoItemAliases(obj) {
   if (out.reference_images == null && out.ref_images != null) out.reference_images = out.ref_images;
   if (out.first_frame == null && out.firstFrame != null) out.first_frame = out.firstFrame;
   if (out.last_frame == null && out.lastFrame != null) out.last_frame = out.lastFrame;
+  if (out.first_frame_from_last_video == null && out.use_prev_last_frame != null) {
+    out.first_frame_from_last_video = out.use_prev_last_frame;
+  }
   if (out.pose_continuation_image == null && out.pose_image != null) out.pose_continuation_image = out.pose_image;
   if (out.pose_continuation_image == null && out.pose_continuation != null) out.pose_continuation_image = out.pose_continuation;
   if (out.upscale == null && out.upscale_before_merge != null) out.upscale = out.upscale_before_merge;
@@ -1707,6 +1732,7 @@ function normalizeVideoItemAliases(obj) {
   delete out.ref_images;
   delete out.firstFrame;
   delete out.lastFrame;
+  delete out.use_prev_last_frame;
   delete out.pose_image;
   delete out.pose_continuation;
   delete out.upscale_before_merge;
@@ -1844,10 +1870,14 @@ function sanitizeSingleBatchItemInput(rawArgs) {
   const hasPose = clean.pose_continuation_image !== undefined && clean.pose_continuation_image !== null && str(clean.pose_continuation_image).trim() !== '';
   const hasFf = clean.first_frame !== undefined && clean.first_frame !== null && str(clean.first_frame).trim() !== '';
   const hasLf = clean.last_frame !== undefined && clean.last_frame !== null && str(clean.last_frame).trim() !== '';
-  const hasAnyImg = !!(hasFf || hasLf || hasPose || refs.length || clean.use_prev_last_frame || clean.use_prev_pose_continuation);
+  const hasAnyImg = !!(
+    hasFf || hasLf || hasPose || refs.length ||
+    clean.first_frame_from_last_video || clean.last_frame_from_last_video ||
+    clean.use_prev_last_frame || clean.use_prev_pose_continuation
+  );
   if (/<picture\s*\d+>|@image\d+|Picture\s+\d+\s*\(from\s+Shot/i.test(promptCheck) && !hasAnyImg) {
     throw new PolicyError(
-      'Prompt references <Picture N> / @ImageN, but no image/index was attached in reference_images, pose_continuation_image, first_frame, last_frame, use_prev_last_frame, or use_prev_pose_continuation.'
+      'Prompt references <Picture N> / @ImageN, but no image/index was attached in reference_images, pose_continuation_image, first_frame, first_frame_from_last_video, last_frame, last_frame_from_last_video, or use_prev_pose_continuation.'
     );
   }
   resolveVideoLoras(clean.loras);
@@ -1957,11 +1987,13 @@ function summarizeBatchItemLine(row) {
   }
   if (it.first_frame != null && str(it.first_frame).trim()) {
     bits.push(`first:${it.first_frame}`);
-  } else if (it.use_prev_last_frame) {
-    bits.push('first:$PREV_LAST_FRAME');
+  } else if (it.first_frame_from_last_video || it.use_prev_last_frame) {
+    bits.push('first:last_video_last_frame');
   }
   if (it.last_frame != null && str(it.last_frame).trim()) {
     bits.push(`last:${it.last_frame}`);
+  } else if (it.last_frame_from_last_video) {
+    bits.push('last:last_video_last_frame');
   }
   if (row.output_path) bits.push(`out:${row.output_path}`);
   if (row.upscaled_path) bits.push(`upscaled:${row.upscaled_path}`);
@@ -2009,8 +2041,10 @@ export const videoTools = [
         loras: LORA_SCHEMA,
         reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8, PNG/JPEG/WebP, or a video path whose last frame is auto-extracted as lossless .png) for Ref2VA subject/character consistency.' },
         pose_continuation_image: { type: 'string', description: 'Optional pose continuation reference: pass an image path OR a video path (auto-extracts its lossless .png last frame and attaches it as a reference image after reference_images).' },
-        first_frame: { type: 'string', description: 'Path to an image (or video file whose last frame is auto-extracted as lossless .png) to anchor the first frame.' },
-        last_frame: { type: 'string', description: 'Path to an image (or video file whose last frame is auto-extracted as lossless .png) to anchor the ending frame.' },
+        first_frame: { type: 'string', description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the opening frame of the current video.' },
+        first_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Never sets last_frame.' },
+        last_frame: { type: 'string', description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
+        last_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Separate from first_frame_from_last_video; never sets first_frame.' },
         variant: { type: 'string', enum: ['s3', 'original'], description: 'Ref2VA manifest variant: "s3" (Sulphur-3 INT8, default) or "original" (FP8/INT8).' },
         ...GUFO_VIDEO_EXTRA_PROPS,
         path: { type: 'string', description: 'Where to save the MP4, relative to the chat folder. Default: ai_videos/generated-video-<timestamp>.mp4.' }
@@ -2043,8 +2077,10 @@ export const videoTools = [
         negative_prompt: { type: 'string', description: 'What to avoid (active when cfg_scale > 1.0).' },
         reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8; or video path to extract last frame .png) for character swap or style reference.' },
         pose_continuation_image: { type: 'string', description: 'Optional pose continuation reference: image path OR video path (auto-extracts its lossless .png last frame).' },
-        first_frame: { type: 'string', description: 'Optional path to a starting keyframe image (or video path to extract last frame .png).' },
-        last_frame: { type: 'string', description: 'Optional path to an ending keyframe image (or video path to extract last frame .png).' },
+        first_frame: { type: 'string', description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the opening frame of the current video.' },
+        first_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Never sets last_frame.' },
+        last_frame: { type: 'string', description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
+        last_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Separate from first_frame_from_last_video; never sets first_frame.' },
         loras: LORA_SCHEMA,
         cfg: { type: 'number', description: 'CFG scale (1.0-20.0; default 1.0; character swap LoRA works best at 1.0).' },
         cfg_scale: { type: 'number', description: 'Alias for cfg (1.0-20.0; default 1.0).' },
@@ -2173,6 +2209,7 @@ export const videoTools = [
     description:
       'Add ONE video clip item to the end of this chat\'s isolated video batch queue with the next 1-based serial index (#1, #2, ...). ' +
       'Call once per clip (do NOT pass an "items" array), then call `process_video_batch` to generate, optionally upscale, and optionally merge all queued items. ' +
+      'Separate first/last frame controls: use `first_frame` or `first_frame_from_last_video: true` to set the CURRENT video\'s opening frame (auto-extracting the last generated video\'s last frame as lossless .png), and use `last_frame` or `last_frame_from_last_video: true` ONLY to set the CURRENT video\'s ending frame — never mix them up. ' +
       'Supports `pose_continuation_image` (image path, video path whose last frame is auto-extracted as lossless .png, or an earlier batch index like 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME"). ' +
       'Earlier batch items\' last frames can also be attached by 1-based serial index in `reference_images`, `first_frame`, `last_frame`, and `pose_continuation_image`. ' +
       MINIMAX_H3_PROMPT_RULES,
@@ -2207,6 +2244,7 @@ export const videoTools = [
     name: 'insert_to_video_batch',
     description:
       'Insert ONE video clip item at a specific 1-based serial index (`index`, e.g. 1..N+1) in this chat\'s isolated video batch queue, shifting subsequent items down and updating their serial numbers. ' +
+      'Separate first/last frame controls: use `first_frame` or `first_frame_from_last_video: true` for the CURRENT video\'s opening frame, and `last_frame` or `last_frame_from_last_video: true` ONLY for the CURRENT video\'s ending frame — never mix them up. ' +
       'Supports `pose_continuation_image` (image path, video path whose last frame is extracted as lossless .png, or earlier batch serial index) and index references in `reference_images`, `first_frame`, `last_frame`, and `pose_continuation_image`. ' +
       MINIMAX_H3_PROMPT_RULES,
     inputSchema: {
@@ -2594,8 +2632,23 @@ export const videoTools = [
 
                 updateRowStatus.run('running', null, null, null, row.id);
                 try {
-                  if (item.use_prev_last_frame && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
-                    item.first_frame = '$PREV_LAST_FRAME';
+                  if ((item.first_frame_from_last_video || item.use_prev_last_frame) && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
+                    if (seq > 1) {
+                      item.first_frame = '$PREV_LAST_FRAME';
+                    } else {
+                      const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                      reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
+                      item.first_frame = f.outAbs;
+                    }
+                  }
+                  if (item.last_frame_from_last_video && (item.last_frame === undefined || item.last_frame === null || str(item.last_frame).trim() === '')) {
+                    if (seq > 1) {
+                      item.last_frame = '$PREV_LAST_FRAME';
+                    } else {
+                      const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                      reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
+                      item.last_frame = f.outAbs;
+                    }
                   }
                   if (item.use_prev_pose_continuation && (item.pose_continuation_image === undefined || item.pose_continuation_image === null || str(item.pose_continuation_image).trim() === '')) {
                     item.pose_continuation_image = '$PREV_LAST_FRAME';

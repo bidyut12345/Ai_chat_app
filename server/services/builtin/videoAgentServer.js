@@ -10,10 +10,11 @@
  *      day/night, and multiple weather conditions at 1280x960
  *   5. `create_audio_asset`: Character voice references & dialogue (Qwen3-TTS + ref cloning),
  *      object sounds/SFX, background music (BGM), and user reference audio registration
- *   6. `plan_shots`: 8-second shot breakdown with 1 sec = 5 words dialogue validation,
+ *   6. `plan_shots`: 8-second shot breakdown with 3-5 words/sec dialogue validation (or silent when dialogue is unnecessary),
+ *      high modern lighting/daylight, close-up framing with long-dialogue reaction cutaways, background music,
  *      multi-cut or previous-shot last-frame continuation, and MiniMax H3 Ref2VA 6-section prompts
  *   7. `generate_shots`: Sequential MiniMax H3 generation (defaults: variant="original",
- *      steps=30, cfg=1, teacache=on, 8s, 384x704 portrait), automatic last-frame -> first_frame
+ *      steps=35, cfg=1, teacache=on, 8s, 416x768 portrait), automatic last-frame -> first_frame
  *      chaining, and FFmpeg audio mixing
  *   8. `assemble_final_video`: Merges all shots (with optional SeedVR2 upscale + master BGM ducking)
  */
@@ -49,12 +50,13 @@ const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 export const VIDEO_AGENT_DEFAULTS = {
   video_model: 'minimax-h3',
   variant: 'original',
-  steps: 30,
+  steps: 35,
   cfg_scale: 1,
   enable_teacache: true,
   shot_seconds: 8,
-  video_size: '384x704',
+  video_size: '416x768',
   image_size: '1280x960',
+  min_words_per_second: 3,
   words_per_second: 5,
   decode_audio: true
 };
@@ -106,7 +108,7 @@ function defaultProject(overrides = {}) {
     version: 1,
     title: str(overrides.title).trim() || 'Untitled Video Project',
     synopsis: str(overrides.synopsis).trim(),
-    style: str(overrides.style).trim() || 'Live-action cinematic film, natural lens depth, coherent lighting and color grading',
+    style: str(overrides.style).trim() || 'Live-action cinematic film with bright high modern lighting or crisp natural daylight, close-up intimate framing, shallow depth of field, and clean modern color grading',
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
     config: { ...VIDEO_AGENT_DEFAULTS },
@@ -199,11 +201,13 @@ function normalizeDialogueEntries(rawDialogue) {
   return [];
 }
 
-export function analyzeDialoguePacing(rawDialogue, seconds = 8, wordsPerSecond = 5) {
+export function analyzeDialoguePacing(rawDialogue, seconds = 8, wordsPerSecond = 5, minWordsPerSecond = 3) {
   const entries = normalizeDialogueEntries(rawDialogue);
   const wps = Math.max(1, Number(wordsPerSecond) || 5);
+  const minWps = Math.max(1, Math.min(wps, Number(minWordsPerSecond) || 3));
   const dur = Math.max(1, Number(seconds) || 8);
   const maxWords = Math.floor(dur * wps);
+  const minWords = Math.floor(dur * minWps);
   let totalWords = 0;
   const breakdown = entries.map((e, idx) => {
     const words = countDialogueWords(e.text);
@@ -217,14 +221,23 @@ export function analyzeDialoguePacing(rawDialogue, seconds = 8, wordsPerSecond =
     };
   });
   const estimatedSec = Number((totalWords / wps).toFixed(2));
+  const actualWps = totalWords > 0 ? Number((totalWords / dur).toFixed(2)) : 0;
+  const pacingStatus = totalWords === 0
+    ? 'silent'
+    : (totalWords > maxWords ? 'over_budget' : (totalWords < minWords ? 'sparse' : 'optimal'));
   return {
     entries,
     word_count: totalWords,
+    min_words: minWords,
     max_words: maxWords,
+    min_words_per_second: minWps,
     words_per_second: wps,
+    actual_words_per_second: actualWps,
     shot_seconds: dur,
     estimated_dialogue_sec: estimatedSec,
     within_budget: totalWords <= maxWords,
+    within_target_rate: totalWords === 0 || (totalWords >= minWords && totalWords <= maxWords),
+    pacing_status: pacingStatus,
     breakdown
   };
 }
@@ -586,6 +599,20 @@ function resolveShotImageAttachments(project, shot) {
   return { refImages, refDescriptions };
 }
 
+function splitLongDialogueText(text) {
+  const words = str(text).trim().split(/\s+/).filter(Boolean);
+  if (words.length < 4) return [words.join(' '), ''];
+  const mid = Math.ceil(words.length * 0.52);
+  let splitAt = -1;
+  for (let i = Math.max(2, Math.floor(words.length * 0.35)); i <= Math.min(words.length - 2, Math.ceil(words.length * 0.7)); i++) {
+    if (/[.,!?;:]$/.test(words[i - 1])) {
+      if (splitAt < 0 || Math.abs(i - mid) < Math.abs(splitAt - mid)) splitAt = i;
+    }
+  }
+  if (splitAt < 0) splitAt = mid;
+  return [words.slice(0, splitAt).join(' '), words.slice(splitAt).join(' ')];
+}
+
 /** Compile a structured MiniMax H3 Ref2VA 6-section prompt from a shot plan entry. */
 export function buildShotRef2VaPrompt(shot, refDescriptions = [], { hasFirstFrame = false, hasLastFrame = false, hasPose = false, visualStyle = '' } = {}) {
   if (str(shot.prompt).trim()) {
@@ -667,19 +694,24 @@ export function buildShotRef2VaPrompt(shot, refDescriptions = [], { hasFirstFram
         : '[text-to-video]';
 
   const summaryAction = str(shot.summary || shot.action_description || shot.title || 'Continuous dramatic action in the scene.').trim();
-  const styleLine = str(shot.visual_style || visualStyle || 'The target video uses a live-action, cinematic style with natural motion and coherent lighting.').trim();
+  let styleLine = str(shot.visual_style || visualStyle || 'The target video uses a live-action, cinematic style with bright high modern lighting and crisp natural daylight, close-up framing, and shallow depth of field.').trim();
+  if (!/\b(light|lighting|daylight|sunlight|illuminat\w*)\b/i.test(styleLine)) {
+    styleLine = `${styleLine.replace(/[.!?]+$/, '')}. Illuminated with bright high modern lighting and crisp natural daylight.`;
+  }
 
   // Build detailed_description with optional multi-cut sub_shots and <d> dialogue tags
   const dialogueList = normalizeDialogueEntries(shot.dialogue);
-  const dialogueStrings = dialogueList.map((d, i) => {
-    const speakerLabel = d.speaker_name || `Character ${i + 1}`;
+  const formatDialogueLine = (d, idx) => {
+    const speakerLabel = d.speaker_name || `Character ${idx + 1}`;
     const traits = d.voice_traits ? ` (${d.voice_traits})` : '';
     const lang = d.language || 'English';
     if (d.off_screen) {
-      return `${speakerLabel} (S${i + 1})${traits} says in an off-screen voiceover: <d>[${lang}] ${d.text}</d> while lips remain completely closed.`;
+      return `${speakerLabel} (S${idx + 1})${traits} says in an off-screen voiceover: <d>[${lang}] ${d.text}</d> while lips remain completely closed.`;
     }
-    return `${speakerLabel} (S${i + 1})${traits} speaks clearly: <d>[${lang}] ${d.text}</d>.`;
-  });
+    return `${speakerLabel} (S${idx + 1})${traits} speaks clearly: <d>[${lang}] ${d.text}</d>.`;
+  };
+  const dialogueStrings = dialogueList.map(formatDialogueLine);
+  const totalDialogueWords = dialogueList.reduce((acc, d) => acc + countDialogueWords(d.text), 0);
 
   const shotBlocks = [];
   if (Array.isArray(shot.sub_shots) && shot.sub_shots.length) {
@@ -698,11 +730,39 @@ export function buildShotRef2VaPrompt(shot, refDescriptions = [], { hasFirstFram
   } else {
     const ffLead = ffPicTag ? `The shot begins from ${ffPicTag}. ` : '';
     const lfTail = lfPicTag ? ` The shot resolves smoothly into ${lfPicTag}.` : '';
-    const cam = str(shot.camera_motion).trim() || 'The camera moves in a subtle push in with small amplitude at slow speed.';
+    const cam = str(shot.camera_motion).trim() || 'Tight close-up framing focusing on the character\'s face and expression; the camera moves in a subtle push in with small amplitude at slow speed.';
     const act = str(shot.action_description || shot.summary || shot.title).trim();
-    shotBlocks.push(
-      `[Shot 1] ${ffLead}${act} ${cam}${dialogueStrings.length ? ' ' + dialogueStrings.join(' ') : ''}${lfTail}`
-    );
+
+    if (dialogueList.length >= 2 || totalDialogueWords >= 16) {
+      const mainSpeaker = dialogueList[0]?.speaker_name || 'the speaking character';
+      if (dialogueList.length === 1) {
+        const d0 = dialogueList[0];
+        const [part1, part2] = splitLongDialogueText(d0.text);
+        const lang = d0.language || 'English';
+        const traits = d0.voice_traits ? ` (${d0.voice_traits})` : '';
+        const firstLine = d0.off_screen
+          ? `${mainSpeaker} (S1)${traits} says in an off-screen voiceover: <d>[${lang}] ${part1}</d> while lips remain completely closed.`
+          : `${mainSpeaker} (S1)${traits} speaks clearly: <d>[${lang}] ${part1}</d>.`;
+        const secondLine = part2
+          ? (d0.off_screen
+              ? `${mainSpeaker} (S1) continues in an off-screen voiceover: <d>[${lang}] ${part2}</d> while lips remain completely closed.`
+              : `${mainSpeaker} (S1) finishes speaking: <d>[${lang}] ${part2}</d>.`)
+          : '';
+        shotBlocks.push(`[Shot 1] ${ffLead}Tight close-up on ${mainSpeaker}: ${act} ${cam} ${firstLine}`);
+        shotBlocks.push(`[Shot 2] At 00:03.000, the camera cuts to a close-up reaction shot of the other character listening closely with subtle facial micro-expressions.`);
+        shotBlocks.push(`[Shot 3] At 00:05.500, the camera cuts back to a tight close-up on the main character ${mainSpeaker} holding steady eye contact${secondLine ? ` as ${secondLine}` : '.'}${lfTail}`);
+      } else {
+        const otherSpeaker = dialogueList[1]?.speaker_name || 'the other character';
+        const trailingLines = dialogueStrings.length > 2 ? ` ${dialogueStrings.slice(2).join(' ')}` : '';
+        shotBlocks.push(`[Shot 1] ${ffLead}Tight close-up on ${mainSpeaker}: ${act} ${cam} ${dialogueStrings[0]}`);
+        shotBlocks.push(`[Shot 2] At 00:03.000, the camera cuts to a close-up shot of ${otherSpeaker} reacting and responding: ${dialogueStrings[1]}`);
+        shotBlocks.push(`[Shot 3] At 00:05.500, the camera cuts back to a tight close-up on the main character ${mainSpeaker} holding steady eye contact.${trailingLines}${lfTail}`);
+      }
+    } else {
+      shotBlocks.push(
+        `[Shot 1] ${ffLead}${act} ${cam}${dialogueStrings.length ? ' ' + dialogueStrings.join(' ') : ''}${lfTail}`
+      );
+    }
   }
 
   return formatMiniMaxH3Prompt({
@@ -711,7 +771,7 @@ export function buildShotRef2VaPrompt(shot, refDescriptions = [], { hasFirstFram
     retention_analysis: hasAnyMedia ? retentionLines.join('\n') : 'None.',
     detailed_description: `${styleLine}\n${shotBlocks.join('\n')}`,
     overall_soundscape: str(shot.soundscape || shot.overall_soundscape).trim() || 'Natural environmental ambience, subtle cloth rustle, and crisp physical Foley aligned with on-screen motion.',
-    non_diegetic_music: str(shot.music_prompt || shot.non_diegetic_music).trim() || 'N/A'
+    non_diegetic_music: str(shot.music_prompt || shot.non_diegetic_music).trim() || 'Warm modern cinematic background music with soft atmospheric synth pads, gentle piano notes, and subtle low strings at a steady moderate tempo and balanced underscore volume.'
   });
 }
 
@@ -723,7 +783,7 @@ function writeStoryboardMarkdown(project) {
     '',
     '## Pipeline Configuration',
     `- **Video Model**: MiniMax H3 (\`variant: ${project.config.variant}\`, \`${project.config.steps} steps\`, \`cfg: ${project.config.cfg_scale}\`, \`teacache: ${project.config.enable_teacache ? 'ON' : 'OFF'}\`)`,
-    `- **Default Shot Length**: ${project.config.shot_seconds}s | **Video Resolution**: \`${project.config.video_size}\` | **Dialogue Rate**: ${project.config.words_per_second} words/sec (max ${Math.floor(project.config.shot_seconds * project.config.words_per_second)} words per shot)`,
+    `- **Default Shot Length**: ${project.config.shot_seconds}s | **Video Resolution**: \`${project.config.video_size}\` | **Dialogue Rate**: ${project.config.min_words_per_second || 3}-${project.config.words_per_second} words/sec (0 words when silent; max ${Math.floor(project.config.shot_seconds * project.config.words_per_second)} words per shot)`,
     `- **Sheet Image Size**: \`${project.config.image_size}\``,
     '',
     '## Assets',
@@ -772,23 +832,25 @@ export const videoAgentTools = [
     destructive: true,
     description:
       'Initialize or update the Video Generation Agent project in `studio/project.json`. ' +
-      'Sets defaults for MiniMax H3 (`variant: "original"`, `steps: 30`, `cfg_scale: 1`, `enable_teacache: true`, ' +
-      '`shot_seconds: 8`, `video_size: "384x704"` portrait, `image_size: "1280x960"`, `words_per_second: 5`).',
+      'Sets defaults for MiniMax H3 (`variant: "original"`, `steps: 35`, `cfg_scale: 1`, `enable_teacache: true`, ' +
+      '`shot_seconds: 8`, `video_size: "416x768"` portrait, `image_size: "1280x960"`, dialogue rate `3-5 words/sec` or silent when unnecessary, ' +
+      'bright high modern lighting or crisp natural daylight, close-up framing most of the time, and background music).',
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Project title.' },
         synopsis: { type: 'string', description: 'Short story / concept synopsis.' },
-        style: { type: 'string', description: 'Global visual & cinematography style applied across all sheets and shots.' },
+        style: { type: 'string', description: 'Global visual & cinematography style applied across all sheets and shots (defaults to bright high modern lighting / crisp natural daylight and close-up framing).' },
         variant: { type: 'string', enum: ['original', 's3'], description: 'MiniMax H3 variant (default: "original").' },
-        steps: { type: 'number', description: 'MiniMax H3 denoising steps (default: 30).' },
+        steps: { type: 'number', description: 'MiniMax H3 denoising steps (default: 35).' },
         cfg_scale: { type: 'number', description: 'MiniMax H3 CFG scale (default: 1).' },
         cfg: { type: 'number', description: 'Alias for cfg_scale.' },
         enable_teacache: { type: 'boolean', description: 'Enable TeaCache on MiniMax H3 (default: true).' },
         shot_seconds: { type: 'number', description: 'Default shot duration in seconds (default: 8).' },
-        video_size: { type: 'string', description: 'Default video WIDTHxHEIGHT resolution (default: "384x704" portrait).' },
+        video_size: { type: 'string', description: 'Default video WIDTHxHEIGHT resolution (default: "416x768" portrait).' },
         image_size: { type: 'string', description: 'Default sheet image WIDTHxHEIGHT resolution (default: "1280x960").' },
-        words_per_second: { type: 'number', description: 'Dialogue pacing budget in words per second (default: 5).' },
+        min_words_per_second: { type: 'number', description: 'Target minimum spoken dialogue rate in words per second when dialogue is present (default: 3).' },
+        words_per_second: { type: 'number', description: 'Maximum dialogue pacing budget in words per second (default: 5; target 3-5 words/sec, or 0 when dialogue is unnecessary).' },
         decode_audio: { type: 'boolean', description: 'Decode MiniMax H3 native audio (default: true).' },
         reset: { type: 'boolean', description: 'Reset existing project state if true (default: false).' }
       }
@@ -811,6 +873,7 @@ export const videoAgentTools = [
       if (args.shot_seconds != null && args.shot_seconds !== '') cfg.shot_seconds = Number(args.shot_seconds);
       if (args.video_size) cfg.video_size = str(args.video_size).trim();
       if (args.image_size) cfg.image_size = str(args.image_size).trim();
+      if (args.min_words_per_second != null && args.min_words_per_second !== '') cfg.min_words_per_second = Math.max(1, Number(args.min_words_per_second));
       if (args.words_per_second != null && args.words_per_second !== '') cfg.words_per_second = Math.max(1, Number(args.words_per_second));
       if (typeof args.decode_audio === 'boolean') cfg.decode_audio = args.decode_audio;
 
@@ -1505,7 +1568,7 @@ export const videoAgentTools = [
         const text = str(args.text).trim();
         if (!text) throw new PolicyError(`"text" is required for kind="${kind}".`);
         const maxSec = Number(args.max_seconds) || project.config.shot_seconds || 8;
-        pacingInfo = analyzeDialoguePacing(text, maxSec, project.config.words_per_second);
+        pacingInfo = analyzeDialoguePacing(text, maxSec, project.config.words_per_second, project.config.min_words_per_second || 3);
         if (kind === 'character_dialogue' && !pacingInfo.within_budget) {
           throw new PolicyError(
             `Dialogue exceeds ${project.config.words_per_second} words/sec budget for ${maxSec}s shot: ` +
@@ -1628,8 +1691,10 @@ export const videoAgentTools = [
     name: 'plan_shots',
     destructive: true,
     description:
-      'Plan the video shot list (default 8s per shot, MiniMax H3 original, 30 steps, CFG 1, TeaCache ON, 384x704 portrait). ' +
-      'Validates dialogue against 1 sec = 5 words (max 40 words per 8s shot), wires character/object/location sheets and reference audios, ' +
+      'Plan the video shot list (default 8s per shot, MiniMax H3 original, 35 steps, CFG 1, TeaCache ON, 416x768 portrait). ' +
+      'Always use bright high modern lighting or crisp natural daylight, include background music (`music_prompt` / BGM), keep camera in close-up framing most of the time, ' +
+      'and on long dialogues focus close-up on the speaking character, cut to other character(s), and cut back to the main character. ' +
+      'Validates spoken dialogue at 3-5 words/sec (max 40 words per 8s shot; omit dialogue whenever unnecessary), wires character/object/location sheets and reference audios, ' +
       'supports multi-cut single 8s videos OR `continue_previous: true` (last frame of previous shot -> first frame of new shot), ' +
       'and compiles MiniMax H3 Ref2VA 6-section prompts into `studio/shots/shot_plan.json` and `studio/storyboard.md`.',
     inputSchema: {
@@ -1659,7 +1724,7 @@ export const videoAgentTools = [
                 }
               },
               dialogue: {
-                description: 'Dialogue string or array of { speaker_id?, speaker_name, language?, voice_traits?, text, off_screen? }. Validated at 5 words/sec.',
+                description: 'Dialogue string or array of { speaker_id?, speaker_name, language?, voice_traits?, text, off_screen? }. Spoken dialogue targets 3-5 words/sec (max 40 words per 8s shot); omit when dialogue is unnecessary.',
                 oneOf: [{ type: 'string' }, { type: 'array' }]
               },
               allow_over_budget: { type: 'boolean', description: 'Allow exceeding 5 words/sec only if explicitly desired (default: false).' },
@@ -1692,7 +1757,7 @@ export const videoAgentTools = [
               soundscape: { type: 'string' },
               music_prompt: { type: 'string' },
               prompt: { type: 'string', description: 'Optional full custom MiniMax H3 6-section Ref2VA prompt.' },
-              size: { type: 'string', description: 'Override resolution (default: project video_size = "384x704").' },
+              size: { type: 'string', description: 'Override resolution (default: project video_size = "416x768").' },
               steps: { type: 'number' },
               cfg: { type: 'number' },
               cfg_scale: { type: 'number' },
@@ -1718,6 +1783,7 @@ export const videoAgentTools = [
 
       const baseList = args.append === true ? [...(project.shots || [])] : [];
       const wps = project.config.words_per_second || 5;
+      const minWps = project.config.min_words_per_second || 3;
       const defaultSec = project.config.shot_seconds || 8;
       const violations = [];
       const planned = [];
@@ -1727,7 +1793,7 @@ export const videoAgentTools = [
         const seq = baseList.length + i + 1;
         const id = slugify(raw.id || `shot_${String(seq).padStart(2, '0')}`, `shot_${seq}`);
         const seconds = Number(raw.seconds) || defaultSec;
-        const pacing = analyzeDialoguePacing(raw.dialogue, seconds, wps);
+        const pacing = analyzeDialoguePacing(raw.dialogue, seconds, wps, minWps);
 
         if (!pacing.within_budget && raw.allow_over_budget !== true) {
           violations.push(
@@ -1780,9 +1846,13 @@ export const videoAgentTools = [
           dialogue: raw.dialogue || null,
           dialogue_pacing: {
             word_count: pacing.word_count,
+            min_words: pacing.min_words,
             max_words: pacing.max_words,
+            actual_words_per_second: pacing.actual_words_per_second,
             estimated_dialogue_sec: pacing.estimated_dialogue_sec,
-            within_budget: pacing.within_budget
+            within_budget: pacing.within_budget,
+            within_target_rate: pacing.within_target_rate,
+            pacing_status: pacing.pacing_status
           },
           character_refs: raw.character_refs || [],
           object_refs: raw.object_refs || [],
@@ -1794,7 +1864,7 @@ export const videoAgentTools = [
           pose_continuation_image: str(raw.pose_continuation_image).trim() || null,
           reference_audios: refAudios,
           audio_mix_mode: str(raw.audio_mix_mode).trim() || (refAudios.length ? 'mix_with_native' : 'native_only'),
-          size: str(raw.size).trim() || project.config.video_size || '384x704',
+          size: str(raw.size).trim() || project.config.video_size || '416x768',
           steps: raw.steps != null ? Number(raw.steps) : project.config.steps,
           cfg_scale: (raw.cfg_scale ?? raw.cfg) != null ? Number(raw.cfg_scale ?? raw.cfg) : project.config.cfg_scale,
           variant: str(raw.variant).trim() || project.config.variant || 'original',
@@ -1857,7 +1927,7 @@ export const videoAgentTools = [
     name: 'generate_shots',
     destructive: true,
     description:
-      'Generate all planned shots sequentially using MiniMax H3 (defaults: variant="original", steps=30, cfg=1, teacache=true, 8s, 384x704 portrait). ' +
+      'Generate all planned shots sequentially using MiniMax H3 (defaults: variant="original", steps=35, cfg=1, teacache=true, 8s, 416x768 portrait). ' +
       'For any shot with `continue_previous: true`, automatically extracts the previous shot\'s last frame as lossless PNG and passes it as `first_frame`. ' +
       'After video generation finishes, mixes any attached `reference_audios` (dialogue, SFX, BGM) via FFmpeg.',
     inputSchema: {
@@ -1992,9 +2062,9 @@ export const videoAgentTools = [
               const reqSpec = buildVideoRequest({
                 prompt: compiledPrompt,
                 negative_prompt: shot.negative_prompt || undefined,
-                size: shot.size || project.config.video_size || '384x704',
+                size: shot.size || project.config.video_size || '416x768',
                 seconds: shot.seconds || project.config.shot_seconds || 8,
-                steps: shot.steps ?? project.config.steps ?? 30,
+                steps: shot.steps ?? project.config.steps ?? 35,
                 cfg_scale: shot.cfg_scale ?? project.config.cfg_scale ?? 1,
                 enable_teacache: typeof shot.enable_teacache === 'boolean' ? shot.enable_teacache : project.config.enable_teacache,
                 decode_audio: typeof shot.decode_audio === 'boolean' ? shot.decode_audio : project.config.decode_audio,

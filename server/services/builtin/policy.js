@@ -262,7 +262,9 @@ function videoCallExtra(a) {
   if (cfg !== undefined && cfg !== null) parts.push(`CFG ${cfg}`);
   if (a.preset) parts.push(`preset ${a.preset}`);
   if (a.first_frame) parts.push('first_frame');
+  else if (a.first_frame_from_last_video || a.use_prev_last_frame) parts.push('first_frame_from_last_video');
   if (a.last_frame) parts.push('last_frame');
+  else if (a.last_frame_from_last_video) parts.push('last_frame_from_last_video');
   if (a.pose_continuation_image || a.pose_image || a.pose_continuation) parts.push('pose_continuation');
   if (Array.isArray(a.reference_images) && a.reference_images.length) {
     parts.push(`${a.reference_images.length} ref image(s)`);
