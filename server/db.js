@@ -34,15 +34,14 @@ export function aitempRoot() {
 
 const IS_WIN_FS = process.platform === 'win32';
 
-/** Sanitize a chat title into a safe folder-name suffix. */
+/** Sanitize a chat title into a safe folder-name suffix using underscores for special characters. */
 export function sanitizeFolderTitle(title) {
   let s = String(title || '')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^[.\s]+|[.\s]+$/g, '');
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
   if (s.length > 80) {
-    s = s.slice(0, 80).trim().replace(/[.\s]+$/g, '');
+    s = Array.from(s).slice(0, 80).join('').replace(/_+$/g, '');
   }
   return s;
 }
@@ -219,7 +218,10 @@ export const POLICY_DEFAULTS = {
   shell_access: 'restricted',
   files_enabled: 1,
   shell_enabled: 1,
-  mcp_disabled: null
+  python_enabled: 1,
+  python_env_mode: 'venv',
+  mcp_disabled: null,
+  mcp_enabled: null
 };
 
 const SCHEMA = `
@@ -446,8 +448,12 @@ export function initDb() {
   addConvCol("shell_access TEXT NOT NULL DEFAULT 'restricted'");
   addConvCol('files_enabled INTEGER NOT NULL DEFAULT 1');
   addConvCol('shell_enabled INTEGER NOT NULL DEFAULT 1');
+  addConvCol('python_enabled INTEGER NOT NULL DEFAULT 1');
+  addConvCol("python_env_mode TEXT NOT NULL DEFAULT 'venv'");
   // JSON array of custom MCP server names this chat has switched off.
   addConvCol('mcp_disabled TEXT');
+  // JSON array of MCP server names explicitly enabled for this chat only even when off in Settings.
+  addConvCol('mcp_enabled TEXT');
   addConvCol("reasoning_effort TEXT NOT NULL DEFAULT 'auto'");
   // Rolling context summary (auto-compress): text + id of last summarized msg.
   addConvCol('summary TEXT');
@@ -480,6 +486,8 @@ export function initDb() {
   // The approval / access switches live on each conversation, so the only
   // global built-in setting left is the shell command timeout.
   setDefault.run('builtin_shell_timeout', '120');
+  // Optional path/command for the global Python interpreter (blank = auto-detect).
+  setDefault.run('builtin_python_executable', '');
   // Parent folder for auto-created per-chat working folders ({home}/aitemp/{id}).
   setDefault.run('aitemp_root', DEFAULT_AITEMP_ROOT);
   // Thinking/reasoning effort for reasoning-capable models (auto = don't send it).

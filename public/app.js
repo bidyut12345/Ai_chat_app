@@ -107,7 +107,10 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     // A 401 flagged as `auth` means the session expired / isn't signed in.
     if (res.status === 401 && data?.auth && !opts.__noAuthGate) showLogin();
-    throw new Error(data?.error || `${res.status} ${res.statusText}`);
+    const err = new Error(data?.error || `${res.status} ${res.statusText}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -228,11 +231,17 @@ async function loadSettings() {
   $('#key-hint').textContent = s.api_key_masked ? `Saved key: ${s.api_key_masked} (type to replace)` : 'No key saved';
   $('#set-builtin_shell_timeout').value = s.builtin_shell_timeout ?? '';
   $('#set-aitemp_root').value = s.aitemp_root ?? '';
+  const pyExeEl = $('#set-builtin_python_executable');
+  if (pyExeEl) pyExeEl.value = s.builtin_python_executable ?? '';
   $('#set-llm_model_script').value = s.llm_model_script ?? '';
   $('#set-image_model_script').value = s.image_model_script ?? '';
   $('#set-video_model_script').value = s.video_model_script ?? '';
   const ttsScriptEl = $('#set-tts_model_script');
   if (ttsScriptEl) ttsScriptEl.value = s.tts_model_script ?? '';
+  const maya2ScriptEl = $('#set-maya2_tts_model_script');
+  if (maya2ScriptEl) maya2ScriptEl.value = s.maya2_tts_model_script ?? '';
+  const aceMusicScriptEl = $('#set-acemusic_model_script');
+  if (aceMusicScriptEl) aceMusicScriptEl.value = s.acemusic_model_script ?? '';
   const asrScriptEl = $('#set-asr_model_script');
   if (asrScriptEl) asrScriptEl.value = s.asr_model_script ?? '';
   const reg = $('#set-allow_registration');
@@ -241,6 +250,7 @@ async function loadSettings() {
   applyAdminUi();
   if (state.currentUser?.is_admin) renderAllUsersLists();
   refreshHealth();
+  refreshAppServerInfo();
 }
 
 function fillModelOptions(models) {
@@ -278,7 +288,10 @@ async function loadMcp() {
   }
   renderMcpList();
   renderPlusMcp();
+  syncBuiltinChatOptionSwitches(current());
+  syncOptionGroups();
   updateToolsHint();
+  updateChatSub();
   // The list above is rebuilt from scratch, so re-apply the read-only state for
   // non-admins after every load (the buttons are new DOM nodes).
   applyAdminUi();
@@ -794,7 +807,7 @@ async function newConversation(parentId = null) {
   const pid = parentId ? Number(parentId) : null;
   const body = pid
     ? { parent_id: pid }
-    : { prompt_id: state.prompts.find((p) => p.is_default)?.id ?? null, model: state.settings.model || null };
+    : { prompt_id: state.prompts.find((p) => p.is_default)?.id ?? null };
   const conv = await api('/conversations', {
     method: 'POST',
     body
@@ -973,11 +986,9 @@ function updateChatSub() {
   } else {
     parts.push('no conversation selected');
   }
-  const off = chatOffServers(c);
   const toolCount = state.mcp.reduce((n, s) => {
-    if (!s.enabled || s.status !== 'connected') return n;
-    if (off.has(s.name) || (!!s.builtin_key && off.has(s.builtin_key))) return n;
-    return n + s.tools.length;
+    if (!serverEffectiveOn(s, c) || !serverIsConnected(s)) return n;
+    return n + (s.tools?.length || 0);
   }, 0);
   if (toolCount) parts.push(`${toolCount} tool${toolCount === 1 ? '' : 's'} ready`);
   $('#chat-sub').textContent = parts.join('  ·  ');
@@ -1180,8 +1191,8 @@ function renderChatOptions() {
   setSeg('#co-approval', c.approval_mode || 'ask');
   setSeg('#co-files-access', c.file_access || 'restricted');
   setSeg('#co-shell-access', c.shell_access || 'restricted');
-  $('#co-files-on').checked = Number(c.files_enabled ?? 1) !== 0;
-  $('#co-shell-on').checked = Number(c.shell_enabled ?? 1) !== 0;
+  setSeg('#co-python-mode', c.python_env_mode === 'global' ? 'global' : 'venv');
+  syncBuiltinChatOptionSwitches(c);
   const eff = $('#sel-effort');
   if (eff) eff.value = c.reasoning_effort || state.settings.reasoning_effort || 'auto';
   syncOptionGroups();
@@ -1204,8 +1215,12 @@ function setSeg(sel, value) {
 
 function syncOptionGroups() {
   // Each tool set lives on one row: switch off, the rest of the row dims.
-  $('#co-files-on').closest('.pm-row').classList.toggle('off', !$('#co-files-on').checked);
-  $('#co-shell-on').closest('.pm-row').classList.toggle('off', !$('#co-shell-on').checked);
+  const filesChk = $('#co-files-on');
+  const shellChk = $('#co-shell-on');
+  const pyChk = $('#co-python-on');
+  if (filesChk) filesChk.closest('.pm-row')?.classList.toggle('off', !filesChk.checked);
+  if (shellChk) shellChk.closest('.pm-row')?.classList.toggle('off', !shellChk.checked);
+  if (pyChk) pyChk.closest('.pm-row')?.classList.toggle('off', !pyChk.checked);
 }
 
 async function setChatOption(patch) {
@@ -1214,8 +1229,8 @@ async function setChatOption(patch) {
   try {
     const updated = await api(`/conversations/${c.id}`, { method: 'PATCH', body: patch });
     Object.assign(c, updated);
-    $('#co-files-on').checked = Number(c.files_enabled ?? 1) !== 0;
-    $('#co-shell-on').checked = Number(c.shell_enabled ?? 1) !== 0;
+    syncBuiltinChatOptionSwitches(c);
+    setSeg('#co-python-mode', c.python_env_mode === 'global' ? 'global' : 'venv');
     syncOptionGroups();
     updateToolsHint();
     updateChatSub();
@@ -1936,7 +1951,7 @@ function tokenBreakdown(m) {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|ico)$/i;
 const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv)$/i;
-const AUDIO_EXT_RE = /\.(wav|mp3|ogg|flac|m4a|aac|opus)$/i;
+const AUDIO_EXT_RE = /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|weba)$/i;
 const isImageFile = (f) => !!f && !f.dir && IMAGE_EXT_RE.test(f.name || '');
 const isVideoFile = (f) => !!f && !f.dir && VIDEO_EXT_RE.test(f.name || '');
 const isAudioFile = (f) => !!f && !f.dir && AUDIO_EXT_RE.test(f.name || '');
@@ -1981,9 +1996,25 @@ function videoChip(f) {
       el('button', { type: 'button', class: 'file-chip-open', title: 'Open video in dialog window' }, '⛶ Open'),
       el('a', { class: 'file-chip-dl', href: dlUrl, download: f.name, title: 'Download' }, '⬇ save'),
       upscaleBtn(f, '3b'),
-      upscaleBtn(f, '7b')
+      upscaleBtn(f, '7b'),
+      youtubeUploadBtn(f)
     )
   );
+}
+
+/** Button to open the YouTube upload dialog (asks the user to pick a Chrome profile). */
+function youtubeUploadBtn(f) {
+  const admin = !!state.currentUser?.is_admin;
+  return el('button', {
+    type: 'button',
+    class: `img-upscale-btn yt-upload-btn${admin ? '' : ' hidden'}`,
+    title: 'Upload this video to YouTube using a Chrome profile',
+    onclick: (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openYoutubeUploadDialog(f);
+    }
+  }, '▲ YouTube');
 }
 
 /** A produced image file: thumbnail that opens in the fullscreen lightbox. */
@@ -2272,8 +2303,9 @@ function readVideoChipItem(chipEl) {
   const sizeText = chipEl.dataset.videoSize
     ? fmtSize(Number(chipEl.dataset.videoSize))
     : (sizeEl?.textContent?.trim() || '');
+  const filePath = chipEl.dataset.videoPath || '';
   if (!src) return null;
-  return { src, dlHref, name, sizeText };
+  return { src, dlHref, name, sizeText, path: filePath, size: chipEl.dataset.videoSize ? Number(chipEl.dataset.videoSize) : null };
 }
 
 function showVideoDialogIndex(index, startTime = 0) {
@@ -2305,6 +2337,15 @@ function showVideoDialogIndex(index, startTime = 0) {
   if (dlEl) {
     dlEl.href = item.dlHref || item.src;
     dlEl.download = item.name || 'video.mp4';
+  }
+  const ytEl = $('#vp-dlg-yt');
+  if (ytEl) {
+    ytEl.classList.toggle('hidden', !state.currentUser?.is_admin || !item.path);
+    ytEl.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openYoutubeUploadDialog({ path: item.path, name: item.name, size: item.size });
+    };
   }
   if (prevBtn) prevBtn.classList.toggle('hidden', n < 2);
   if (nextBtn) nextBtn.classList.toggle('hidden', n < 2);
@@ -3116,6 +3157,8 @@ let activeVideoModalId = null;
 function isVideoProgressTool(name) {
   const s = String(name || '');
   const base = s.includes('__') ? s.split('__').pop() : s;
+  if (s.startsWith('maya2_tts__')) return base !== 'list_voices';
+  if (s.startsWith('acemusic__')) return base !== 'get_status';
   return VIDEO_PROGRESS_TOOLS.has(base);
 }
 
@@ -3125,9 +3168,24 @@ function isBatchVideoTool(name) {
   return base === 'process_video_batch';
 }
 
+function isPausableVideoTool(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  return base === 'process_video_batch' || base === 'generate_video' || base === 'edit_video';
+}
+
 function formatVideoToolTitle(name) {
   const s = String(name || '');
   const base = s.includes('__') ? s.split('__').pop() : s;
+  if (s.startsWith('maya2_tts__')) {
+    if (base === 'clone_voice') return 'Maya2-Native Voice Clone';
+    if (base === 'speak_batch') return 'Maya2-Native Speech Batch';
+    return 'Maya2-Native TTS';
+  }
+  if (s.startsWith('acemusic__')) {
+    if (base === 'generate_music_batch') return 'ACE-Music V1 Batch';
+    return 'ACE-Music V1';
+  }
   if (base === 'llm_server_terminal') return 'LLM Server Terminal';
   if (base === 'edit_video') return 'Edit Video';
   if (base === 'upscale_video') return 'Upscale Video (SeedVR2)';
@@ -3150,6 +3208,8 @@ function formatVideoToolTitle(name) {
 function formatVideoToolIcon(name) {
   const s = String(name || '');
   const base = s.includes('__') ? s.split('__').pop() : s;
+  if (s.startsWith('maya2_tts__')) return '🗣️';
+  if (s.startsWith('acemusic__')) return '🎵';
   if (base === 'llm_server_terminal') return '🖥';
   if (base === 'upscale_image' || base === 'upscale_video') return '⬆';
   if (base === 'create_audio_asset') return '🔊';
@@ -3181,6 +3241,7 @@ function ensureVideoJob(callId, toolName) {
       error: false,
       paused: false,
       pauseMode: null,
+      pauseState: 'running',
       userHidden: false
     };
     videoJobs.set(callId, job);
@@ -3235,6 +3296,8 @@ function updateToolChipVideoBtn(callId, chipEl) {
     btn.textContent = '📺 Cancelled';
   } else if (job.denied) {
     btn.textContent = '📺 Denied';
+  } else if (job.pauseState === 'resuming') {
+    btn.textContent = '📺 Resuming…';
   } else if (job.paused) {
     btn.textContent = '📺 Paused';
   } else if (job.error) {
@@ -3247,52 +3310,88 @@ function updateToolChipVideoBtn(callId, chipEl) {
     btn.textContent = '📺 Terminal';
   }
 
-  // Inline Pause controls on the tool chip while process_video_batch is actively running
-  const showBatchPause = isBatchVideoTool(toolName || job?.tool)
-    && (!job || (!job.done && !job.cancelled && !job.denied && !job.paused))
-    && chip.classList.contains('is-running');
+  // Inline Pause / Resume controls on the tool chip while MiniMax H3 video generation is active
+  const toolToCheck = toolName || job?.tool;
+  const isActiveRun = (!job || (!job.done && !job.cancelled && !job.denied)) && chip.classList.contains('is-running');
+  const showPausableControls = isPausableVideoTool(toolToCheck) && isActiveRun;
+  let resumeBtn = summary.querySelector('.tool-resume-btn');
   let pauseNowBtn = summary.querySelector('.tool-pause-btn.is-now');
   let pauseAfterBtn = summary.querySelector('.tool-pause-btn.is-after');
-  if (showBatchPause) {
+  if (showPausableControls) {
     const cancelBtn = summary.querySelector('.tool-cancel');
-    if (!pauseAfterBtn) {
-      pauseAfterBtn = el('button', {
-        class: 'tool-pause-btn is-after',
-        type: 'button',
-        title: 'Finish current video in gufo, then pause batch and start LLM',
-        onclick: (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          const curJob = videoJobs.get(callId);
-          const nextMode = curJob?.pauseMode === 'after_current' ? 'resume' : 'after_current';
-          pauseVideoBatch(callId, nextMode);
+    const isPausedOrResuming = !!(job?.paused || job?.pauseState === 'resuming');
+    const isRestartingLlm = job?.pauseState === 'restarting_llm';
+    if (isPausedOrResuming) {
+      if (pauseAfterBtn) pauseAfterBtn.remove();
+      if (pauseNowBtn) pauseNowBtn.remove();
+      if (!resumeBtn) {
+        resumeBtn = el('button', {
+          class: 'tool-resume-btn',
+          type: 'button',
+          title: 'Resume paused video generation',
+          onclick: (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            pauseVideoBatch(callId, 'resume');
+          }
+        }, '▶ Resume');
+        if (cancelBtn) summary.insertBefore(resumeBtn, cancelBtn);
+        else summary.append(resumeBtn);
+      }
+      const isResuming = job?.pauseState === 'resuming';
+      resumeBtn.textContent = isResuming ? 'Resuming…' : '▶ Resume';
+      resumeBtn.disabled = isResuming;
+    } else {
+      if (resumeBtn) resumeBtn.remove();
+      if (isBatchVideoTool(toolToCheck) && !isRestartingLlm) {
+        if (!pauseAfterBtn) {
+          pauseAfterBtn = el('button', {
+            class: 'tool-pause-btn is-after',
+            type: 'button',
+            title: 'Finish current video in gufo, pause before next video and start LLM while waiting for Resume',
+            onclick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const curJob = videoJobs.get(callId);
+              const nextMode = curJob?.pauseMode === 'after_current' ? 'resume' : 'after_current';
+              pauseVideoBatch(callId, nextMode);
+            }
+          }, '⏭ Pause after');
+          if (cancelBtn) summary.insertBefore(pauseAfterBtn, cancelBtn);
+          else summary.append(pauseAfterBtn);
         }
-      }, '⏭ Pause after');
-      if (cancelBtn) summary.insertBefore(pauseAfterBtn, cancelBtn);
-      else summary.append(pauseAfterBtn);
-    }
-    if (!pauseNowBtn) {
-      pauseNowBtn = el('button', {
-        class: 'tool-pause-btn is-now',
-        type: 'button',
-        title: 'Pause current video immediately, keep remaining queue, and start LLM',
-        onclick: (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          pauseVideoBatch(callId, 'now');
+        const isAfterQueued = job?.pauseMode === 'after_current';
+        const isPausingNow = job?.pauseState === 'pausing_now' || job?.pauseMode === 'now';
+        pauseAfterBtn.textContent = isAfterQueued ? '✕ Cancel pause' : '⏭ Pause after';
+        pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
+        pauseAfterBtn.disabled = isPausingNow;
+      } else if (pauseAfterBtn) {
+        pauseAfterBtn.remove();
+      }
+      if (!isRestartingLlm) {
+        if (!pauseNowBtn) {
+          pauseNowBtn = el('button', {
+            class: 'tool-pause-btn is-now',
+            type: 'button',
+            title: 'Pause current video immediately inside gufo engine at checkpoint',
+            onclick: (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              pauseVideoBatch(callId, 'now');
+            }
+          }, '⏸ Pause current');
+          if (cancelBtn) summary.insertBefore(pauseNowBtn, cancelBtn);
+          else summary.append(pauseNowBtn);
         }
-      }, '⏸ Pause now');
-      if (cancelBtn) summary.insertBefore(pauseNowBtn, cancelBtn);
-      else summary.append(pauseNowBtn);
+        const isPausingNow = job?.pauseState === 'pausing_now' || job?.pauseMode === 'now';
+        pauseNowBtn.textContent = isPausingNow ? 'Pausing…' : '⏸ Pause current';
+        pauseNowBtn.disabled = isPausingNow;
+      } else if (pauseNowBtn) {
+        pauseNowBtn.remove();
+      }
     }
-    const isAfterQueued = job?.pauseMode === 'after_current';
-    const isPausingNow = job?.pauseMode === 'now';
-    pauseAfterBtn.textContent = isAfterQueued ? '▶ Resume queue' : '⏭ Pause after';
-    pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
-    pauseAfterBtn.disabled = isPausingNow;
-    pauseNowBtn.textContent = isPausingNow ? 'Pausing…' : '⏸ Pause now';
-    pauseNowBtn.disabled = isPausingNow;
   } else {
+    if (resumeBtn) resumeBtn.remove();
     if (pauseAfterBtn) pauseAfterBtn.remove();
     if (pauseNowBtn) pauseNowBtn.remove();
   }
@@ -3308,16 +3407,22 @@ async function pauseVideoBatch(callId, mode) {
     });
     if (job && res?.applied) {
       job.pauseMode = res.pause_mode || null;
-      if (mode === 'after_current') toast('Will pause batch after current clip finishes & restart LLM');
-      else if (mode === 'now') toast('Pausing current video & restarting LLM…');
-      else if (mode === 'resume') toast('Pause cancelled; continuing full video batch');
+      if (res.pause_state) job.pauseState = res.pause_state;
+      if (mode === 'resume') {
+        if (job.pauseState === 'running') job.paused = false;
+        toast(job.paused ? 'Resuming video generation…' : 'Pause cancelled; continuing full video batch');
+      } else if (mode === 'after_current') {
+        toast('Will pause after current video finishes & start LLM while waiting for Resume');
+      } else if (mode === 'now') {
+        toast('Pausing current video in gufo engine…');
+      }
       updateToolChipVideoBtn(callId);
       if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     } else {
-      toast('No active video batch to pause', true);
+      toast(res?.error || 'No active video run to pause', true);
     }
   } catch (err) {
-    toast(`Failed to pause batch: ${err.message}`, true);
+    toast(`Failed to pause/resume video: ${err.message}`, true);
   }
 }
 
@@ -3358,19 +3463,25 @@ function renderVideoProgressModal() {
   } else if (job.denied) {
     badge.textContent = 'Denied';
     badge.classList.add('is-error');
-  } else if (job.paused) {
-    badge.textContent = 'Paused';
-    badge.classList.add('is-paused');
   } else if (job.error) {
     badge.textContent = 'Failed';
     badge.classList.add('is-error');
   } else if (job.done) {
     badge.textContent = 'Completed';
     badge.classList.add('is-done');
+  } else if (job.pauseState === 'resuming') {
+    badge.textContent = 'Resuming…';
+    badge.classList.add('is-paused');
+  } else if (job.paused) {
+    badge.textContent = job.pauseState === 'paused_between_clips' ? 'Paused (LLM ready)' : 'Paused (Gufo)';
+    badge.classList.add('is-paused');
+  } else if (job.pauseState === 'restarting_llm') {
+    badge.textContent = 'Starting LLM…';
+    badge.classList.add('is-paused');
   } else if (job.pauseMode === 'after_current') {
     badge.textContent = 'Pausing after current…';
     badge.classList.add('is-paused');
-  } else if (job.pauseMode === 'now') {
+  } else if (job.pauseMode === 'now' || job.pauseState === 'pausing_now') {
     badge.textContent = 'Pausing…';
     badge.classList.add('is-paused');
   } else {
@@ -3406,21 +3517,38 @@ function renderVideoProgressModal() {
   }
 
   const cancelBtn = $('#btn-vp-cancel');
+  const resumeBtn = $('#btn-vp-resume');
   const pauseNowBtn = $('#btn-vp-pause-now');
   const pauseAfterBtn = $('#btn-vp-pause-after');
   const hideBtn = $('#btn-vp-hide');
-  const isRunningBatch = !job.isLlmTerminal && isBatchVideoTool(job.tool) && !job.done && !job.cancelled && !job.denied && !job.paused;
+  const isActiveVideo = !job.isLlmTerminal && !job.done && !job.cancelled && !job.denied;
+  const isPausable = isActiveVideo && isPausableVideoTool(job.tool);
+  const isPausedOrResuming = isPausable && (job.paused || job.pauseState === 'resuming');
+  const isRestartingLlm = isPausable && job.pauseState === 'restarting_llm';
+
+  if (resumeBtn) {
+    resumeBtn.classList.toggle('hidden', !isPausedOrResuming);
+    if (isPausedOrResuming) {
+      const isResuming = job.pauseState === 'resuming';
+      resumeBtn.disabled = isResuming;
+      resumeBtn.textContent = isResuming ? 'Resuming…' : '▶ Resume';
+    }
+  }
   if (pauseNowBtn && pauseAfterBtn) {
-    pauseNowBtn.classList.toggle('hidden', !isRunningBatch);
-    pauseAfterBtn.classList.toggle('hidden', !isRunningBatch);
-    if (isRunningBatch) {
+    const showPauseNow = isPausable && !isPausedOrResuming && !isRestartingLlm;
+    const showPauseAfter = showPauseNow && isBatchVideoTool(job.tool);
+    pauseNowBtn.classList.toggle('hidden', !showPauseNow);
+    pauseAfterBtn.classList.toggle('hidden', !showPauseAfter);
+    if (showPauseNow) {
       const isAfterQueued = job.pauseMode === 'after_current';
-      const isPausingNow = job.pauseMode === 'now';
+      const isPausingNow = job.pauseState === 'pausing_now' || job.pauseMode === 'now';
       pauseNowBtn.disabled = isPausingNow;
       pauseNowBtn.textContent = isPausingNow ? 'Pausing…' : '⏸ Pause current';
-      pauseAfterBtn.disabled = isPausingNow;
-      pauseAfterBtn.textContent = isAfterQueued ? '▶ Resume queue' : '⏭ Pause after current';
-      pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
+      if (showPauseAfter) {
+        pauseAfterBtn.disabled = isPausingNow;
+        pauseAfterBtn.textContent = isAfterQueued ? '✕ Cancel pause' : '⏭ Pause after current';
+        pauseAfterBtn.classList.toggle('is-active', isAfterQueued);
+      }
     }
   }
   if (job.isLlmTerminal) {
@@ -3429,7 +3557,7 @@ function renderVideoProgressModal() {
     cancelBtn.textContent = 'Stop LLM';
     cancelBtn.classList.toggle('hidden', !active);
     hideBtn.textContent = 'Close';
-  } else if (job.done || job.cancelled || job.denied || job.paused) {
+  } else if (job.done || job.cancelled || job.denied) {
     cancelBtn.disabled = true;
     cancelBtn.classList.add('hidden');
     hideBtn.textContent = 'Close';
@@ -3912,7 +4040,8 @@ function renderServerFileList() {
     const checked = serverFilePicker.selected.has(e.path);
     const isImg = PREVIEW_IMAGE.test(e.name || '');
     const isVid = PREVIEW_VIDEO.test(e.name || '');
-    const ico = isImg ? '🖼️' : isVid ? '🎬' : '📄';
+    const isAud = PREVIEW_AUDIO.test(e.name || '');
+    const ico = isImg ? '🖼️' : isVid ? '🎬' : isAud ? '🎵' : '📄';
     const sizeText = e.size != null ? fmtSize(e.size) : '';
 
     if (isTiles) {
@@ -4262,6 +4391,7 @@ const fileBrowser = {
 
 const PREVIEW_IMAGE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
 const PREVIEW_VIDEO = /\.(mp4|m4v|webm|mov|mkv)$/i;
+const PREVIEW_AUDIO = /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|weba)$/i;
 const PREVIEW_MD = /\.(md|markdown)$/i;
 const PREVIEW_HTML = /\.(html?|xhtml)$/i;
 const PREVIEW_CODE = /\.(js|mjs|cjs|ts|tsx|jsx|py|json|css|scss|less|html?|xhtml|md|markdown|txt|log|sql|sh|bash|ps1|cmd|bat|yml|yaml|toml|ini|cfg|env|xml|csv|c|cc|cpp|h|hpp|cs|java|go|rs|rb|php|swift|kt)$/i;
@@ -4274,6 +4404,7 @@ function fileTypeMeta(e) {
   const ext = dot > 0 ? name.slice(dot + 1).toUpperCase().slice(0, 5) : 'FILE';
   if (PREVIEW_IMAGE.test(name)) return { kind: 'images', badge: ext, tone: 'is-img', ico: '🖼' };
   if (PREVIEW_VIDEO.test(name)) return { kind: 'videos', badge: ext, tone: 'is-vid', ico: '🎬' };
+  if (PREVIEW_AUDIO.test(name)) return { kind: 'audio', badge: ext, tone: 'is-aud', ico: '🎵' };
   if (PREVIEW_MD.test(name)) return { kind: 'code', badge: ext, tone: 'is-md', ico: '📝' };
   if (/\.json$/i.test(name)) return { kind: 'code', badge: 'JSON', tone: 'is-json', ico: '{}' };
   if (PREVIEW_ARCHIVE.test(name)) return { kind: 'other', badge: ext, tone: 'is-zip', ico: '🗜' };
@@ -4562,13 +4693,16 @@ function renderFilesEntries() {
       } else if (meta.kind === 'videos') {
         mediaCls += ' is-video';
         media = el('span', { class: 'file-grid-ico' }, '🎬');
+      } else if (meta.kind === 'audio') {
+        mediaCls += ' is-audio';
+        media = el('span', { class: 'file-grid-ico' }, '🎵');
       } else {
         media = el('span', { class: `fb-ext-badge ${meta.tone}` }, meta.badge);
       }
 
       const card = el('div', { class: 'file-grid-card', onclick: openItem });
       const mediaBox = el('div', { class: mediaCls, title: e.path }, media);
-      if (!e.dir && (meta.kind === 'images' || meta.kind === 'videos')) {
+      if (!e.dir && (meta.kind === 'images' || meta.kind === 'videos' || meta.kind === 'audio')) {
         mediaBox.append(el('span', { class: 'file-grid-badge' }, meta.badge));
       }
       card.append(
@@ -4787,7 +4921,43 @@ async function previewFile(e) {
           el('video', { src: fileUrl(e.path, false), controls: true, preload: 'metadata' })),
         el('div', { class: 'file-preview-upscale' },
           upscaleBtn(e, '3b'),
-          upscaleBtn(e, '7b'))
+          upscaleBtn(e, '7b'),
+          youtubeUploadBtn(e))
+      )
+    );
+    return;
+  }
+
+  if (PREVIEW_AUDIO.test(e.path)) {
+    const auds = filteredSortedFileEntries().filter((x) => !x.dir && PREVIEW_AUDIO.test(x.path));
+    const idx = auds.findIndex((x) => x.path === e.path);
+    const navExtras = [];
+    if (auds.length > 1 && idx >= 0) {
+      const stepAud = (delta) => previewFile(auds[(idx + delta + auds.length) % auds.length]);
+      fileBrowser.previewNav = { step: stepAud };
+      navExtras.push(
+        el('div', { class: 'file-preview-nav' },
+          el('button', { type: 'button', class: 'btn sm', title: 'Previous audio (←)', onclick: () => stepAud(-1) }, '‹ Prev'),
+          el('span', { class: 'file-preview-counter' }, `${idx + 1} / ${auds.length}`),
+          el('button', { type: 'button', class: 'btn sm', title: 'Next audio (→)', onclick: () => stepAud(1) }, 'Next ›')
+        )
+      );
+    }
+    list.append(
+      el('div', { class: 'file-preview' }, head(navExtras),
+        el('div', { class: 'file-preview-audio' },
+          el('div', { class: 'file-preview-audio-card' },
+            el('div', { class: 'file-preview-audio-ico', 'aria-hidden': 'true' }, '🎵'),
+            el('div', { class: 'file-preview-audio-name', title: e.path }, e.name),
+            el('div', { class: 'file-preview-audio-sub' }, `${meta.badge} · ${fmtSize(e.size)}`),
+            el('audio', {
+              class: 'file-preview-audio-player',
+              src: fileUrl(e.path, false),
+              controls: true,
+              preload: 'metadata'
+            })
+          )
+        )
       )
     );
     return;
@@ -5454,6 +5624,7 @@ async function sendMessage(regenerate = false) {
 
   if (!state.currentId) await newConversation();
 
+  let attachedFiles = [];
   if (!regenerate) {
     if (files.length) {
       if (!state.currentId) await newConversation();
@@ -5468,6 +5639,14 @@ async function sendMessage(regenerate = false) {
       if (saved.length) {
         const lines = saved.map((f) => `${f.path}${f.attachmentKind === 'image' ? ' (image — passable to edit_image)' : ''}`);
         content = [content, `I attached ${saved.length} file(s), saved here:\n${lines.join('\n')}`].filter(Boolean).join('\n\n');
+        let skippedFirstImage = false;
+        attachedFiles = saved.filter((f) => {
+          if (image && !skippedFirstImage && f.attachmentKind === 'image') {
+            skippedFirstImage = true;
+            return false;
+          }
+          return true;
+        });
       } else if (!content && !image) {
         toast('Could not save the attachments', true);
         return;
@@ -5485,6 +5664,7 @@ async function sendMessage(regenerate = false) {
         conversation_id: convId,
         content,
         image_url: image || undefined,
+        files: attachedFiles.length ? attachedFiles : undefined,
         regenerate,
         use_tools: $('#chk-tools').checked,
         reasoning_effort: $('#sel-effort')?.value || undefined
@@ -5886,6 +6066,7 @@ function handleRunEvent(r, event, d) {
       job.error = false;
       job.paused = false;
       job.pauseMode = null;
+      job.pauseState = 'running';
       if (Number(d.started_at)) job.startedAt = Number(d.started_at);
       else if (!job.startedAt) job.startedAt = Date.now();
       updateToolChipVideoBtn(d.id, chip);
@@ -5895,10 +6076,15 @@ function handleRunEvent(r, event, d) {
   } else if (event === 'tool_progress') {
     const job = ensureVideoJob(d.id, d.tool);
     if (job) {
-      if (d.tool) job.tool = d.tool;
+      if (d.tool && (!job.tool || !job.tool.includes('__') || d.tool.includes('__'))) job.tool = d.tool;
       if (d.phase) job.phase = d.phase;
       if (d.phase === 'paused') job.paused = true;
+      else if (d.phase && d.phase !== 'pausing') job.paused = false;
       if ('pause_mode' in d) job.pauseMode = d.pause_mode || null;
+      if ('pause_state' in d) job.pauseState = d.pause_state || 'running';
+      if (d.pause_state === 'paused_between_clips' || d.phase === 'resuming') {
+        refreshHealth();
+      }
       if (Number(d.started_at)) job.startedAt = Number(d.started_at);
       if (typeof d.progress === 'number' && !Number.isNaN(d.progress)) job.progress = d.progress;
       if (d.status) job.stage = d.status;
@@ -5977,11 +6163,12 @@ function handleRunEvent(r, event, d) {
       if (!wasCancelled) {
         const resultStr = typeof d.result === 'string' ? d.result : JSON.stringify(d.result ?? '');
         const failed = /^"?Error\b/i.test(resultStr.trim());
-        const wasPaused = job.paused || /^"?Video batch paused\b/i.test(resultStr.trim());
-        job.paused = wasPaused;
+        job.paused = false;
+        job.pauseMode = null;
+        job.pauseState = 'done';
         job.error = failed;
-        if (!failed && !wasPaused) job.progress = 100;
-        job.stage = failed ? 'Failed' : (wasPaused ? (job.stage || 'Paused') : 'Completed');
+        if (!failed) job.progress = 100;
+        job.stage = failed ? 'Failed' : 'Completed';
       }
       updateToolChipVideoBtn(d.id, chip);
       if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
@@ -6453,11 +6640,12 @@ function renderAttachments() {
     const thumbSrc = a.previewUrl || a.url || (a.data ? `data:${a.mime};base64,${a.data}` : '');
     const isImg = a.kind === 'image' && !!thumbSrc;
     const isVid = PREVIEW_VIDEO.test(a.name || '');
+    const isAud = PREVIEW_AUDIO.test(a.name || '');
     box.append(
       el('div', { class: `att${a.uploading ? ' uploading' : ''}`, title: a.serverEntry?.path || a.name },
         isImg
           ? el('img', { src: thumbSrc, alt: a.name })
-          : el('span', { class: 'att-ico' }, isVid ? '🎬' : '📄'),
+          : el('span', { class: 'att-ico' }, isVid ? '🎬' : isAud ? '🎵' : '📄'),
         el('div', { class: 'att-meta' },
           el('span', { class: 'att-name' }, a.name),
           el('span', { class: 'att-sub' },
@@ -6681,23 +6869,23 @@ function commitImageUrl() {
 
 function updateToolsHint() {
   const c = current();
-  const off = chatOffServers(c);
-  const isOff = (s) => off.has(s.name) || (!!s.builtin_key && off.has(s.builtin_key));
-  const connected = state.mcp.filter((s) => s.enabled && s.status === 'connected');
-  const visible = connected.filter((s) => !isOff(s));
-  const n = visible.reduce((a, s) => a + s.tools.length, 0);
-  const offNames = connected.filter(isOff).map((s) => s.name);
+  const visible = state.mcp.filter((s) => serverEffectiveOn(s, c) && serverIsConnected(s));
+  const n = visible.reduce((a, s) => a + (s.tools?.length || 0), 0);
+  const offNames = state.mcp.filter((s) => s.enabled && s.status === 'connected' && !serverEffectiveOn(s, c)).map((s) => s.name);
+  const chatOnlyNames = state.mcp.filter((s) => !s.enabled && serverEffectiveOn(s, c)).map((s) => s.name);
   const fullBits = [
     n
       ? `${n} tool${n === 1 ? '' : 's'} from ${visible.length} MCP server${visible.length === 1 ? '' : 's'}`
       : 'no MCP tools connected'
   ];
+  if (chatOnlyNames.length) fullBits.push(`${chatOnlyNames.join(' + ')} on for this chat only`);
   if (offNames.length) fullBits.push(`${offNames.join(' + ')} off for this chat`);
-  else if (c) fullBits.push(c.approval_mode === 'auto' ? 'auto-approve' : 'ask before changes');
+  if (!offNames.length && !chatOnlyNames.length && c) fullBits.push(c.approval_mode === 'auto' ? 'auto-approve' : 'ask before changes');
 
   const shortBits = [n ? `${n} tool${n === 1 ? '' : 's'}` : 'no tools'];
+  if (chatOnlyNames.length) shortBits.push(`${chatOnlyNames.length} chat-only`);
   if (offNames.length) shortBits.push(`${offNames.length} off`);
-  else if (c) shortBits.push(c.approval_mode === 'auto' ? 'auto' : 'ask');
+  else if (!chatOnlyNames.length && c) shortBits.push(c.approval_mode === 'auto' ? 'auto' : 'ask');
 
   const elHint = $('#hint-tools');
   if (elHint) {
@@ -6750,7 +6938,7 @@ async function restartAiServer() {
     toast(`Failed to restart AI server: ${e.message}`, true);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '🔄 Restart';
+      btn.textContent = '🔄 Restart AI';
     }
     refreshHealth();
     return;
@@ -6770,7 +6958,7 @@ async function restartAiServer() {
         refreshHealth();
         if (btn) {
           btn.disabled = false;
-          btn.textContent = '🔄 Restart';
+          btn.textContent = '🔄 Restart AI';
         }
         return;
       }
@@ -6784,10 +6972,143 @@ async function restartAiServer() {
       refreshHealth();
       if (btn) {
         btn.disabled = false;
-        btn.textContent = '🔄 Restart';
+        btn.textContent = '🔄 Restart AI';
       }
     }
   }, 2000);
+}
+
+let appRestarting = false;
+
+function formatUptimeShort(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+async function fetchAppHealth() {
+  const r = await fetch('/api/health', { cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+async function refreshAppServerInfo() {
+  const infoEl = $('#app-server-info');
+  if (!infoEl) return;
+  try {
+    const h = await fetchAppHealth();
+    const parts = [];
+    if (h?.pid) parts.push(`PID ${h.pid}`);
+    if (typeof h?.uptime === 'number') parts.push(`up ${formatUptimeShort(h.uptime)}`);
+    if (h?.restarted_from) parts.push(`restarted from ${h.restarted_from}`);
+    const prefix = parts.length ? `${parts.join(' · ')} — ` : '';
+    infoEl.textContent = `${prefix}Apply server updates (stops active work).`;
+  } catch {
+    infoEl.textContent = 'Apply server updates (stops active work).';
+  }
+}
+
+function setRestartAppButtons(busy) {
+  const sideBtn = $('#btn-restart-app');
+  if (sideBtn) {
+    sideBtn.disabled = busy;
+    sideBtn.textContent = busy ? '⏳ Restarting…' : '🔁 Restart App';
+  }
+  const setBtn = $('#btn-settings-restart-app');
+  if (setBtn) {
+    setBtn.disabled = busy || !state.currentUser?.is_admin;
+    setBtn.textContent = busy ? '⏳ Restarting…' : '🔁 Restart RiSriGPT';
+  }
+}
+
+async function restartSelfApp() {
+  if (appRestarting) return;
+  if (state.currentUser && !state.currentUser.is_admin) {
+    toast('Admin only: cannot restart RiSriGPT.', true);
+    return;
+  }
+
+  let prevBootId = null;
+  let prevPid = null;
+  try {
+    const h = await fetchAppHealth();
+    prevBootId = h?.boot_id || null;
+    prevPid = h?.pid || null;
+  } catch {
+    /* proceed anyway */
+  }
+
+  appRestarting = true;
+  setRestartAppButtons(true);
+  const tabOp = beginTabOp('Restarting app');
+  toast('Restarting RiSriGPT…');
+
+  try {
+    let res;
+    try {
+      res = await api('/settings/restart-self', { method: 'POST', body: { force: false } });
+    } catch (e) {
+      if (e.status === 409 && e.data?.needs_confirm) {
+        const parts = [];
+        if (e.data.active_runs > 0) parts.push(`${e.data.active_runs} active chat run${e.data.active_runs === 1 ? '' : 's'}`);
+        if (e.data.active_tasks > 0) parts.push(`${e.data.active_tasks} background task${e.data.active_tasks === 1 ? '' : 's'}`);
+        const ok = window.confirm(`${parts.join(' and ') || 'Work'} currently running. Restarting RiSriGPT will stop it. Restart anyway?`);
+        if (!ok) {
+          appRestarting = false;
+          endTabOp(tabOp);
+          setRestartAppButtons(false);
+          return;
+        }
+        res = await api('/settings/restart-self', { method: 'POST', body: { force: true } });
+      } else {
+        throw e;
+      }
+    }
+    if (res?.boot_id) prevBootId = res.boot_id;
+    if (res?.pid) prevPid = res.pid;
+  } catch (e) {
+    appRestarting = false;
+    endTabOp(tabOp);
+    setRestartAppButtons(false);
+    toast(`Failed to restart RiSriGPT: ${e.message}`, true);
+    return;
+  }
+
+  // Wait briefly for the old process to begin shutting down, then poll /api/health
+  // until a new boot_id (or PID) responds cleanly.
+  let attempts = 0;
+  const maxAttempts = 60;
+  const poll = async () => {
+    attempts++;
+    try {
+      const h = await fetchAppHealth();
+      const isNewInstance = prevBootId
+        ? (!!h?.boot_id && h.boot_id !== prevBootId)
+        : (prevPid ? (!!h?.pid && h.pid !== prevPid) : !!h?.ok);
+      if (h?.ok && !h?.restarting && isNewInstance) {
+        endTabOp(tabOp);
+        toast('RiSriGPT restarted — reloading…');
+        setTimeout(() => window.location.reload(), 250);
+        return;
+      }
+    } catch {
+      /* expected while the server restarts */
+    }
+    if (attempts >= maxAttempts) {
+      appRestarting = false;
+      endTabOp(tabOp);
+      setRestartAppButtons(false);
+      toast('RiSriGPT restart timed out — check server logs and reload.', true);
+      return;
+    }
+    setTimeout(poll, 600);
+  };
+  setTimeout(poll, 450);
 }
 
 /* ───────────────────────── Modal & Browser Back handling ─────────────────────────
@@ -6880,6 +7201,9 @@ function paletteEntries() {
     { group: 'Actions', icon: '⤓', title: 'Compact context now', run: () => compactNow() },
     { group: 'Actions', icon: '⚙', title: 'Open settings', run: () => $('#btn-open-settings').click() },
     { group: 'Actions', icon: '🔄', title: 'Restart AI server', run: () => restartAiServer() },
+    ...(state.currentUser?.is_admin
+      ? [{ group: 'Actions', icon: '🔁', title: 'Restart RiSriGPT app', run: () => restartSelfApp() }]
+      : []),
     { group: 'Actions', icon: '🎭', title: 'Open personas', run: () => { renderPromptList(); openModal('#dlg-prompts'); } },
     { group: 'Actions', icon: '🔌', title: 'Open MCP servers', run: () => { loadSettings(); loadMcp(); openModal('#dlg-settings'); scrollToSection('#mcp-section'); } },
     { group: 'Actions', icon: '⎋', title: 'Sign out', run: () => doLogout() }
@@ -7034,10 +7358,13 @@ async function saveSettings(e) {
     context_keep: $('#set-context_keep').value.trim(),
     builtin_shell_timeout: $('#set-builtin_shell_timeout').value.trim() || '120',
     aitemp_root: $('#set-aitemp_root').value.trim(),
+    builtin_python_executable: $('#set-builtin_python_executable')?.value.trim() || '',
     llm_model_script: $('#set-llm_model_script').value.trim(),
     image_model_script: $('#set-image_model_script').value.trim(),
     video_model_script: $('#set-video_model_script').value.trim(),
     tts_model_script: $('#set-tts_model_script')?.value.trim() || '',
+    maya2_tts_model_script: $('#set-maya2_tts_model_script')?.value.trim() || '',
+    acemusic_model_script: $('#set-acemusic_model_script')?.value.trim() || '',
     asr_model_script: $('#set-asr_model_script')?.value.trim() || '',
     allow_registration: $('#set-allow_registration')?.checked ? '1' : '0'
   };
@@ -7045,6 +7372,7 @@ async function saveSettings(e) {
   if (key) body.api_key = key;
   try {
     await api('/settings', { method: 'PUT', body });
+    for (const c of state.conversations) c.model = null;
     await loadSettings();
     toast('Settings saved');
     $('#dlg-settings').close();
@@ -7182,6 +7510,7 @@ function chatOffServers(c) {
   if (!c) return off;
   if (!Number(c.files_enabled ?? 1)) off.add('files');
   if (!Number(c.shell_enabled ?? 1)) off.add('shell');
+  if (!Number(c.python_enabled ?? 1)) off.add('python');
   let names = [];
   try {
     names = JSON.parse(c.mcp_disabled || '[]');
@@ -7192,20 +7521,139 @@ function chatOffServers(c) {
   return off;
 }
 
+/** Names of MCP servers the current chat explicitly turned on despite Settings having them off. */
+function chatOnServers(c) {
+  const on = new Set();
+  if (!c) return on;
+  let names = [];
+  try {
+    names = JSON.parse(c.mcp_enabled || '[]');
+  } catch {
+    names = [];
+  }
+  if (Array.isArray(names)) for (const n of names) on.add(String(n));
+  return on;
+}
+
 /** Whether this chat has this server switched off. */
 function serverOffForChat(s, c) {
   const off = chatOffServers(c);
   return off.has(s.name) || (!!s.builtin_key && off.has(s.builtin_key));
 }
 
+/** Whether this chat explicitly overrides a Settings-off server to ON. */
+function serverOnForChat(s, c) {
+  const on = chatOnServers(c);
+  return on.has(s.name) || (!!s.builtin_key && on.has(s.builtin_key));
+}
+
+/** Whether this MCP server is effectively active for `c`. */
+function serverEffectiveOn(s, c) {
+  if (!s || !c) return false;
+  if (s.enabled) return !serverOffForChat(s, c);
+  const builtinOn = s.builtin_key === 'files'
+    ? Number(c.files_enabled ?? 1) !== 0
+    : s.builtin_key === 'shell'
+      ? Number(c.shell_enabled ?? 1) !== 0
+      : s.builtin_key === 'python'
+        ? Number(c.python_enabled ?? 1) !== 0
+        : true;
+  return builtinOn && serverOnForChat(s, c);
+}
+
+/** True when a server is currently connected (even if globally disabled in Settings). */
+function serverIsConnected(s) {
+  return !!s && (s.status === 'connected' || s.live_status === 'connected');
+}
+
+function builtinServerFor(key) {
+  return state.mcp.find((s) => s.builtin_key === key) || null;
+}
+
+/** Keep #co-files-on / #co-shell-on / #co-python-on in sync with Settings + per-chat overrides. */
+function syncBuiltinChatOptionSwitches(c) {
+  const admin = !!state.currentUser?.is_admin;
+  for (const [key, sel, label] of [
+    ['files', '#co-files-on', 'File tools'],
+    ['shell', '#co-shell-on', 'Shell tools'],
+    ['python', '#co-python-on', 'Python tools']
+  ]) {
+    const chk = $(sel);
+    if (!chk) continue;
+    const srv = builtinServerFor(key);
+    if (srv && !srv.enabled) {
+      chk.checked = !!c && serverEffectiveOn(srv, c);
+      chk.disabled = !admin;
+      chk.title = admin
+        ? (chk.checked
+            ? `${srv.name} enabled for this chat only (off in Settings)`
+            : `${srv.name} is off in Settings — switch on for this chat only`)
+        : `${srv.name} is switched off in Settings (admin only)`;
+    } else {
+      chk.checked = c ? Number(c[`${key}_enabled`] ?? 1) !== 0 : true;
+      chk.disabled = false;
+      chk.title = `${label} on/off`;
+    }
+  }
+}
+
+function clearChatOverrideLocally(serverName) {
+  for (const conv of state.conversations) {
+    const set = chatOnServers(conv);
+    if (set.delete(serverName)) {
+      conv.mcp_enabled = set.size ? JSON.stringify([...set]) : null;
+    }
+  }
+}
+
 /**
  * Switch one MCP server on/off for the current chat.
- * Built-in sets live in their own columns; custom servers are a JSON list.
+ * If the server is off in Settings, admins can turn it on for this chat only
+ * via `mcp_enabled`. Built-in sets otherwise live in their own columns.
  */
 async function setServerEnabled(server, on) {
   const c = current();
   if (!c) return;
-  const key = server.builtin_key === 'files' || server.builtin_key === 'shell' ? `${server.builtin_key}_enabled` : null;
+  if (!server.enabled) {
+    if (!state.currentUser?.is_admin) {
+      toast(`${server.name} is switched off in Settings (admin only).`, true);
+      renderPlusMcp();
+      syncBuiltinChatOptionSwitches(c);
+      syncOptionGroups();
+      return;
+    }
+    const set = chatOnServers(c);
+    if (on) {
+      set.add(server.name);
+    } else {
+      set.delete(server.name);
+      if (server.builtin_key) set.delete(server.builtin_key);
+    }
+    const patch = { mcp_enabled: [...set] };
+    if (server.builtin_key === 'files' || server.builtin_key === 'shell' || server.builtin_key === 'python') {
+      patch[`${server.builtin_key}_enabled`] = on ? 1 : 0;
+    }
+    try {
+      const updated = await api(`/conversations/${c.id}`, { method: 'PATCH', body: patch });
+      Object.assign(c, updated);
+      await loadMcp();
+      const refreshed = state.mcp.find((s) => s.name === server.name);
+      if (on && refreshed?.live_status === 'error') {
+        toast(refreshed.error || `${server.name} failed to connect`, true);
+      } else {
+        toast(on ? `${server.name} enabled for this chat only` : `${server.name} turned off for this chat`);
+      }
+    } catch (e) {
+      toast(e.message, true);
+      renderPlusMcp();
+      syncBuiltinChatOptionSwitches(c);
+      syncOptionGroups();
+    }
+    return;
+  }
+  const key = server.builtin_key === 'files' || server.builtin_key === 'shell' || server.builtin_key === 'python'
+    ? `${server.builtin_key}_enabled`
+    : null;
   if (key) {
     await setChatOption({ [key]: on ? 1 : 0 });
     return;
@@ -7233,43 +7681,59 @@ async function setServerEnabled(server, on) {
 
 /**
  * Compact MCP server status lists shown inside the "+" menu, right below the
- * MCP tools toggle: built-in servers (files / shell) first, then servers the
- * user added in Settings. Each row shows a status dot, the name, how many
- * tools it contributes to this chat, and a switch that turns that one server
- * on or off for this chat only.
+ * MCP tools toggle: built-in servers first, then servers added in Settings.
+ * Each row shows a status dot, the name, tool count / override state, and a
+ * switch that turns that one server on or off for this chat only.
  */
 function renderPlusMcp() {
   const c = current();
-  const off = chatOffServers(c);
+  const admin = !!state.currentUser?.is_admin;
   const row = (s) => {
-    const chatOff = off.has(s.name) || (!!s.builtin_key && off.has(s.builtin_key));
-    const disabled = !s.enabled || chatOff;
-    const dot = disabled
+    const effectiveOn = c ? serverEffectiveOn(s, c) : (!!s.enabled);
+    const chatOnly = !s.enabled && effectiveOn;
+    const canToggle = s.enabled || admin;
+    const liveStatus = s.enabled ? s.status : (s.live_status || s.status);
+    const dot = !effectiveOn
       ? 'dot-grey'
-      : s.status === 'connected'
+      : liveStatus === 'connected'
         ? 'dot-green'
-        : s.status === 'error'
+        : liveStatus === 'error'
           ? 'dot-red'
           : 'dot-grey';
-    const count = s.status === 'connected' && !disabled ? `${s.tools?.length || 0} tools` : '';
+    const count = !s.enabled
+      ? (effectiveOn
+          ? (liveStatus === 'connected' ? `${s.tools?.length || 0} tools` : liveStatus === 'error' ? 'error' : '')
+          : 'Settings off')
+      : (s.status === 'connected' && effectiveOn ? `${s.tools?.length || 0} tools` : '');
+    const title = s.error && effectiveOn
+      ? s.error
+      : s.enabled
+        ? `Use ${s.name} in this chat`
+        : chatOnly
+          ? `${s.name} is enabled for this chat only (off in Settings)`
+          : canToggle
+            ? `${s.name} is off in Settings — switch on for this chat only`
+            : `${s.name} is switched off in Settings (admin only)`;
     const toggle = el('input', {
       type: 'checkbox',
       class: 'switch',
-      title: s.enabled ? `Use ${s.name} in this chat` : `${s.name} is switched off in Settings`,
+      title,
       'aria-label': `${s.name} in this chat`,
-      disabled: s.enabled ? null : 'disabled'
+      disabled: canToggle ? null : 'disabled'
     });
-    toggle.checked = !!s.enabled && !chatOff;
+    toggle.checked = effectiveOn;
     toggle.onchange = () => setServerEnabled(s, toggle.checked);
-    return el('label', {
-      class: `pm-mcp-item${chatOff ? ' off' : ''}`,
-      title: s.error || (s.enabled ? `Use ${s.name} in this chat` : `${s.name} is switched off in Settings`)
-    },
+    const kids = [
       el('span', { class: `dot ${dot}` }),
-      el('span', { class: 'pm-mcp-name' }, s.name),
-      el('span', { class: 'pm-mcp-count' }, count),
-      toggle
-    );
+      el('span', { class: 'pm-mcp-name' }, s.name)
+    ];
+    if (chatOnly) kids.push(el('span', { class: 'pm-mcp-tag' }, 'this chat'));
+    kids.push(el('span', { class: 'pm-mcp-count' }, count));
+    kids.push(toggle);
+    return el('label', {
+      class: `pm-mcp-item${!effectiveOn ? ' off' : ''}${chatOnly ? ' chat-only' : ''}`,
+      title
+    }, ...kids);
   };
   const builtin = state.mcp.filter((s) => s.builtin);
   const custom = state.mcp.filter((s) => !s.builtin);
@@ -7298,9 +7762,15 @@ function renderMcpList() {
         : s.status === 'error'
           ? el('span', { class: 'badge err' }, 'error')
           : el('span', { class: 'badge' }, s.status);
+    const chatBadge = !s.enabled && s.active_chat_count > 0
+      ? el('span', { class: 'badge on', title: 'Enabled in specific chat(s) while switched off in Settings' },
+          `on in ${s.active_chat_count} chat${s.active_chat_count === 1 ? '' : 's'}${s.live_status === 'error' ? ' · error' : ''}`)
+      : null;
+    const titleKids = [s.name, badge];
+    if (chatBadge) titleKids.push(chatBadge);
+    titleKids.push(s.builtin ? el('span', { class: 'badge builtin' }, 'built-in') : el('span', { class: 'badge' }, s.transport));
     const main = el('div', { class: 'lc-main' },
-      el('div', { class: 'lc-title' }, s.name, badge,
-        s.builtin ? el('span', { class: 'badge builtin' }, 'built-in') : el('span', { class: 'badge' }, s.transport)),
+      el('div', { class: 'lc-title' }, ...titleKids),
       el('div', { class: 'lc-sub' }, s.error || (s.transport === 'stdio' ? `${s.command || ''} ${(s.args || []).join(' ')}` : s.url || ''))
     );
     if (s.tools?.length) {
@@ -7405,6 +7875,7 @@ async function saveMcp() {
   }
   try {
     const r = editingMcpId ? await api(`/mcp/${editingMcpId}`, { method: 'PUT', body }) : await api('/mcp', { method: 'POST', body });
+    if (body.enabled && body.name) clearChatOverrideLocally(body.name);
     out.textContent = `✅ saved — ${r.connect?.status}${r.connect?.error ? ': ' + r.connect.error : ''}`;
     resetMcpForm();
     await loadMcp();
@@ -7426,8 +7897,10 @@ async function connectMcp(id) {
 
 async function toggleMcp(id, enabled) {
   if (adminOnly()) return;
+  const target = state.mcp.find((s) => s.id === id);
   try {
     await api(`/mcp/${id}`, { method: 'PUT', body: { enabled } });
+    if (enabled && target) clearChatOverrideLocally(target.name);
     toast(enabled ? 'Server switched on' : 'Server switched off');
   } catch (e) {
     toast(e.message, true);
@@ -7948,6 +8421,288 @@ function adminOnly() {
  * command on this machine), so ordinary users only get a read-only view.
  * "Forget remembered approvals" stays available: grants are per user now.
  */
+/* ───────────────────────── YouTube upload dialog ───────────────────────── */
+let ytUploadState = {
+  file: null,
+  selectedProfile: '',
+  abort: null,
+  uploading: false,
+  wired: false
+};
+
+function updateYtTitleCount() {
+  const inp = $('#yt-title');
+  const cnt = $('#yt-title-count');
+  if (inp && cnt) cnt.textContent = `${inp.value.length} / 100`;
+}
+
+function updateYtSubmitState() {
+  const submit = $('#yt-submit-btn');
+  const openDbg = $('#yt-open-debug');
+  const hasProfile = !!ytUploadState.selectedProfile;
+  if (openDbg) openDbg.disabled = !hasProfile || ytUploadState.uploading;
+  if (submit) {
+    submit.disabled = !hasProfile || !ytUploadState.file?.path || ytUploadState.uploading;
+    submit.textContent = ytUploadState.uploading ? 'Uploading…' : ($('#yt-draft')?.checked ? 'Prepare draft' : 'Upload to YouTube');
+  }
+}
+
+function renderYtResult(kind, htmlContent) {
+  const box = $('#yt-result');
+  if (!box) return;
+  box.className = `yt-result is-${kind}`;
+  box.innerHTML = htmlContent;
+  box.classList.remove('hidden');
+}
+
+async function loadYoutubeProfiles() {
+  const convId = state.currentId;
+  const list = $('#yt-profile-list');
+  const dbgBar = $('#yt-debug-status');
+  if (!list || !dbgBar || !convId) return;
+  list.innerHTML = '';
+  dbgBar.className = 'yt-debug-bar muted';
+  dbgBar.textContent = 'Checking Chrome profiles…';
+  try {
+    const data = await api(`/conversations/${convId}/youtube/profiles`);
+    if (data.chromeEnabled === false) {
+      dbgBar.className = 'yt-debug-bar is-warn';
+      dbgBar.textContent = 'Chrome automation is switched off for this chat. Enable "chrome" in chat setup or Settings → MCP Servers.';
+    } else if (data.attached || data.remoteDebugging) {
+      dbgBar.className = 'yt-debug-bar is-ok';
+      dbgBar.textContent = data.attached
+        ? `Attached to running Chrome session (port ${data.attachedPort}). Select the profile below.`
+        : `Chrome remote debugging is active (port ${data.remoteDebuggingPort}). Select a profile below — click Allow if Chrome prompts.`;
+    } else if (data.remoteDebuggingStale) {
+      dbgBar.className = 'yt-debug-bar is-warn';
+      dbgBar.textContent = `Stale DevToolsActivePort (${data.remoteDebuggingPort}): nothing is listening. Close and reopen Chrome normally, enable chrome://inspect/#remote-debugging, then refresh.`;
+    } else {
+      dbgBar.className = 'yt-debug-bar is-warn';
+      dbgBar.textContent = 'Remote debugging is off. Pick a profile below, click "Open debug page", enable chrome://inspect/#remote-debugging, then Refresh.';
+    }
+
+    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+    if (!profiles.length) {
+      list.append(el('div', { class: 'muted yt-empty' }, 'No Chrome profiles found on this machine.'));
+      ytUploadState.selectedProfile = '';
+      updateYtSubmitState();
+      return;
+    }
+
+    // Keep previous selection only if it still exists; never auto-pick so the user explicitly chooses.
+    if (ytUploadState.selectedProfile && !profiles.some((p) => p.dir === ytUploadState.selectedProfile)) {
+      ytUploadState.selectedProfile = '';
+    }
+
+    for (const p of profiles) {
+      const checked = ytUploadState.selectedProfile === p.dir;
+      const radio = el('input', { type: 'radio', name: 'yt_profile', value: p.dir });
+      radio.checked = checked;
+      radio.onchange = () => {
+        ytUploadState.selectedProfile = p.dir;
+        for (const card of list.querySelectorAll('.yt-profile-card')) {
+          card.classList.toggle('is-selected', card.dataset.dir === p.dir);
+        }
+        updateYtSubmitState();
+      };
+      const meta = [p.dir, p.signedIn ? 'Signed in' : 'Not signed in', p.lastUsed ? 'last used' : '']
+        .filter(Boolean)
+        .join(' · ');
+      const card = el('label', { class: `yt-profile-card${checked ? ' is-selected' : ''}`, 'data-dir': p.dir },
+        radio,
+        el('div', { class: 'yt-profile-info' },
+          el('div', { class: 'yt-profile-name' }, p.name),
+          el('div', { class: 'yt-profile-meta' }, meta)
+        )
+      );
+      list.append(card);
+    }
+  } catch (e) {
+    dbgBar.className = 'yt-debug-bar is-err';
+    dbgBar.textContent = e.message || 'Could not load Chrome profiles.';
+    ytUploadState.selectedProfile = '';
+  }
+  updateYtSubmitState();
+}
+
+function wireYoutubeUploadDialog() {
+  if (ytUploadState.wired) return;
+  ytUploadState.wired = true;
+  const dlg = $('#dlg-youtube-upload');
+  if (!dlg) return;
+
+  const closeOrCancel = () => {
+    if (ytUploadState.uploading && ytUploadState.abort) {
+      ytUploadState.abort.abort();
+      return;
+    }
+    dlg.close();
+  };
+  $('#yt-close-x')?.addEventListener('click', closeOrCancel);
+  $('#yt-cancel-btn')?.addEventListener('click', closeOrCancel);
+  $('#yt-refresh-profiles')?.addEventListener('click', () => loadYoutubeProfiles());
+  $('#yt-title')?.addEventListener('input', updateYtTitleCount);
+  $('#yt-draft')?.addEventListener('change', updateYtSubmitState);
+  $('#yt-open-debug')?.addEventListener('click', async () => {
+    const convId = state.currentId;
+    if (!convId || !ytUploadState.selectedProfile) return;
+    try {
+      await api(`/conversations/${convId}/youtube/open-profile`, {
+        method: 'POST',
+        body: { profile: ytUploadState.selectedProfile, target: 'debug' }
+      });
+      toast('Opened chrome://inspect/#remote-debugging in selected Chrome profile.');
+    } catch (e) {
+      toast(e.message, true);
+    }
+  });
+  dlg.addEventListener('cancel', (ev) => {
+    if (ytUploadState.uploading) {
+      ev.preventDefault();
+      ytUploadState.abort?.abort();
+    }
+  });
+
+  $('#yt-upload-form')?.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (ytUploadState.uploading) return;
+    const convId = state.currentId;
+    if (!convId || !ytUploadState.file?.path || !ytUploadState.selectedProfile) {
+      toast('Select a Chrome profile first.', true);
+      return;
+    }
+
+    const body = {
+      path: ytUploadState.file.path,
+      profile: ytUploadState.selectedProfile,
+      title: $('#yt-title')?.value?.trim() || '',
+      description: $('#yt-desc')?.value?.trim() || '',
+      tags: $('#yt-tags')?.value?.trim() || '',
+      thumbnail_path: $('#yt-thumbnail')?.value?.trim() || '',
+      visibility: $('#yt-visibility')?.value || 'private',
+      made_for_kids: $('#yt-kids')?.value === 'true',
+      save_as_draft: !!$('#yt-draft')?.checked
+    };
+
+    const ac = new AbortController();
+    ytUploadState.abort = ac;
+    ytUploadState.uploading = true;
+    $('#yt-cancel-btn').textContent = 'Stop';
+    $('#yt-progress-wrap')?.classList.remove('hidden');
+    $('#yt-result')?.classList.add('hidden');
+    $('#yt-progress-bar').style.width = '5%';
+    $('#yt-progress-status').textContent = 'Starting YouTube upload…';
+    updateYtSubmitState();
+
+    try {
+      const res = await fetch(`/api/conversations/${convId}/youtube/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ac.signal
+      });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const err = await res.json(); msg = err.error || msg; } catch {}
+        throw new Error(msg);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const chunks = buf.split(/\r?\n\r?\n/);
+        buf = chunks.pop() ?? '';
+        for (const chunk of chunks) {
+          let event = 'message';
+          const lines = [];
+          for (const line of chunk.split(/\r?\n/)) {
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) lines.push(line.slice(5).trim());
+          }
+          if (!lines.length) continue;
+          let payload = {};
+          try { payload = JSON.parse(lines.join('\n')); } catch { continue; }
+          if (event === 'progress') {
+            if (payload.progress != null) $('#yt-progress-bar').style.width = `${Math.max(0, Math.min(100, Number(payload.progress)))}%`;
+            if (payload.status) $('#yt-progress-status').textContent = payload.status;
+          } else if (event === 'done') {
+            $('#yt-progress-bar').style.width = '100%';
+            $('#yt-progress-status').textContent = payload.status === 'draft' ? 'Draft ready in YouTube Studio.' : `Uploaded as ${payload.visibility}.`;
+            const urlParts = [];
+            if (payload.videoUrl) {
+              const safe = escapeHtml(payload.videoUrl);
+              urlParts.push(`<a href="${safe}" target="_blank" rel="noopener">${safe}</a>`);
+            }
+            if (payload.studioUrl) {
+              const safe = escapeHtml(payload.studioUrl);
+              urlParts.push(`<a href="${safe}" target="_blank" rel="noopener">Open in YouTube Studio</a>`);
+            }
+            renderYtResult(
+              'ok',
+              `<strong>${payload.status === 'draft' ? 'Draft prepared' : 'Upload submitted'}</strong> via <em>${escapeHtml(payload.profile?.name || '')} (${escapeHtml(payload.profile?.dir || '')})</em> · Visibility: <strong>${escapeHtml(payload.visibility || 'private')}</strong>` +
+                (urlParts.length ? `<div class="yt-result-links">${urlParts.join(' · ')}</div>` : '')
+            );
+          } else if (event === 'cancelled') {
+            renderYtResult('warn', escapeHtml(payload.message || 'Upload cancelled.'));
+          } else if (event === 'error') {
+            renderYtResult('err', escapeHtml(payload.error || 'Upload failed.'));
+          }
+        }
+      }
+    } catch (e) {
+      if (e?.name === 'AbortError' || ac.signal.aborted) {
+        renderYtResult('warn', 'Upload cancelled. Your Chrome browser was left open.');
+      } else {
+        renderYtResult('err', escapeHtml(e.message || 'Upload failed.'));
+      }
+    } finally {
+      ytUploadState.uploading = false;
+      ytUploadState.abort = null;
+      if ($('#yt-cancel-btn')) $('#yt-cancel-btn').textContent = 'Close';
+      updateYtSubmitState();
+    }
+  });
+}
+
+async function openYoutubeUploadDialog(file) {
+  if (adminOnly()) return;
+  if (!state.currentId) return toast('Open a chat first.', true);
+  if (!file?.path) return toast('Video path is missing.', true);
+  wireYoutubeUploadDialog();
+  const dlg = $('#dlg-youtube-upload');
+  if (!dlg) return;
+
+  ytUploadState.file = file;
+  ytUploadState.selectedProfile = '';
+  ytUploadState.uploading = false;
+
+  const baseName = String(file.name || '').replace(/\.[^.]+$/, '');
+  $('#yt-video-name').textContent = file.name || file.path;
+  const subParts = [];
+  if (file.size != null && Number.isFinite(Number(file.size))) subParts.push(fmtSize(Number(file.size)));
+  subParts.push(file.path);
+  $('#yt-video-sub').textContent = subParts.join(' · ');
+
+  $('#yt-title').value = baseName.slice(0, 100);
+  $('#yt-desc').value = '';
+  $('#yt-tags').value = '';
+  $('#yt-thumbnail').value = '';
+  $('#yt-visibility').value = 'private';
+  $('#yt-kids').value = 'false';
+  $('#yt-draft').checked = false;
+  $('#yt-progress-wrap')?.classList.add('hidden');
+  $('#yt-result')?.classList.add('hidden');
+  $('#yt-cancel-btn').textContent = 'Cancel';
+  updateYtTitleCount();
+  updateYtSubmitState();
+
+  if (!dlg.open) dlg.showModal();
+  await loadYoutubeProfiles();
+}
+
 function applyAdminUi() {
   const admin = !!state.currentUser?.is_admin;
   for (const n of document.querySelectorAll('#settings-form input, #settings-form select, #settings-form textarea, #settings-form button')) {
@@ -7956,12 +8711,18 @@ function applyAdminUi() {
   }
   $('#settings-admin-hint')?.classList.toggle('hidden', admin);
   $('#settings-users-card')?.classList.toggle('hidden', !admin);
+  $('#btn-restart-app')?.classList.toggle('hidden', !admin);
+  for (const btn of document.querySelectorAll('.yt-upload-btn')) {
+    btn.classList.toggle('hidden', !admin);
+  }
   const pick = $('#btn-pick-workdir');
   if (pick) {
     pick.disabled = !admin;
     pick.title = admin ? 'Browse the server for a folder' : 'Only an admin can browse server folders';
   }
   renderComposerFolder();
+  syncBuiltinChatOptionSwitches(current());
+  syncOptionGroups();
 }
 
 async function doLogout() {
@@ -8326,7 +9087,7 @@ function wire() {
   };
 
   // per-chat tool policy (above the message box)
-  for (const [sel, key] of [['#co-approval', 'approval_mode'], ['#co-files-access', 'file_access'], ['#co-shell-access', 'shell_access']]) {
+  for (const [sel, key] of [['#co-approval', 'approval_mode'], ['#co-files-access', 'file_access'], ['#co-shell-access', 'shell_access'], ['#co-python-mode', 'python_env_mode']]) {
     $(sel).onclick = (e) => {
       const b = e.target.closest('button[data-value]');
       if (!b || b.classList.contains('on')) return;
@@ -8334,8 +9095,14 @@ function wire() {
       setChatOption({ [key]: b.dataset.value });
     };
   }
-  $('#co-files-on').onchange = (e) => setChatOption({ files_enabled: e.target.checked });
-  $('#co-shell-on').onchange = (e) => setChatOption({ shell_enabled: e.target.checked });
+  const toggleBuiltin = (key, on) => {
+    const srv = builtinServerFor(key);
+    if (srv && !srv.enabled) return setServerEnabled(srv, on);
+    return setChatOption({ [`${key}_enabled`]: on ? 1 : 0 });
+  };
+  $('#co-files-on').onchange = (e) => toggleBuiltin('files', e.target.checked);
+  $('#co-shell-on').onchange = (e) => toggleBuiltin('shell', e.target.checked);
+  if ($('#co-python-on')) $('#co-python-on').onchange = (e) => toggleBuiltin('python', e.target.checked);
 
   // Per-chat thinking effort (reasoning_effort).
   const effortSel = $('#sel-effort');
@@ -8467,6 +9234,11 @@ function wire() {
       exitFilePreviewOrBrowse(fileBrowser.path);
     }
   });
+  $('#dlg-files')?.addEventListener('close', () => {
+    for (const m of document.querySelectorAll('#dlg-files audio, #dlg-files video')) {
+      try { m.pause(); } catch {}
+    }
+  });
   // Drag-and-drop file upload onto the file browser stage
   const filesDlg = $('#dlg-files');
   const filesDropzone = $('#files-dropzone');
@@ -8516,8 +9288,10 @@ function wire() {
     e.target.value = '';
   };
 
-  // restart AI server & integrated LLM terminal button in sidebar
+  // restart AI server, restart RiSriGPT self & integrated LLM terminal button in sidebar
   $('#btn-restart-server')?.addEventListener('click', restartAiServer);
+  $('#btn-restart-app')?.addEventListener('click', restartSelfApp);
+  $('#btn-settings-restart-app')?.addEventListener('click', restartSelfApp);
   $('#btn-llm-terminal')?.addEventListener('click', openLlmTerminalModal);
 
   // prompts
@@ -8602,8 +9376,8 @@ function wire() {
   if (videoDlg && videoDlgEl) {
     document.addEventListener('click', (e) => {
       if (e.target.closest?.('#dlg-video-player')) return;
-      // Do not hijack download or upscale/terminal controls inside the chip.
-      if (e.target.closest?.('a.file-chip-dl, button.img-upscale-btn, button.upscale-term-btn, .upscale-live-visual')) return;
+      // Do not hijack download or upscale/terminal/youtube controls inside the chip.
+      if (e.target.closest?.('a.file-chip-dl, button.img-upscale-btn, button.upscale-term-btn, button.yt-upload-btn, .upscale-live-visual')) return;
       const chip = e.target.closest?.('.file-chips .file-chip-video');
       if (!chip) return;
       const inlineVid = chip.querySelector('video');
@@ -8712,6 +9486,10 @@ function wire() {
     const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
     const text = job?.logs?.length ? job.logs.join('\n') : ($('#vp-terminal')?.textContent || '');
     toast((await copyText(text)) ? 'Terminal logs copied' : 'Copy failed');
+  });
+  $('#btn-vp-resume').addEventListener('click', () => {
+    if (!activeVideoModalId) return;
+    pauseVideoBatch(activeVideoModalId, 'resume');
   });
   $('#btn-vp-pause-now').addEventListener('click', () => {
     if (!activeVideoModalId) return;

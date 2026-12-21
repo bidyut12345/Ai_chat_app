@@ -95,7 +95,8 @@
         </div>
         <div class="foot-buttons">
           <button id="btn-open-settings" class="side-link" title="Open settings">⚙ Settings</button>
-          <button id="btn-restart-server" class="side-link" title="Restart AI server (C:\AI\gufo-build-start.cmd)">🔄 Restart</button>
+          <button id="btn-restart-server" class="side-link" title="Restart AI server (C:\AI\gufo-build-start.cmd)">🔄 Restart AI</button>
+          <button id="btn-restart-app" class="side-link side-link-span" title="Restart RiSriGPT server (applies server updates)">🔁 Restart App</button>
         </div>
       </div>
     </aside>
@@ -211,6 +212,14 @@
                 <button type="button" data-value="full">Full</button>
               </div>
               <input type="checkbox" id="co-shell-on" class="switch" title="Shell tools on/off" />
+            </div>
+            <div class="pm-row" title="Offer the built-in Python tools in this chat (Env = isolated per-chat .venv, Global = system Python)">
+              <span class="pm-ico">🐍</span><label class="pm-label" for="co-python-on">Python</label>
+              <div class="seg" id="co-python-mode" role="group" aria-label="Python environment mode" title="Env runs Python inside this chat's .venv; Global uses the system Python">
+                <button type="button" data-value="venv">Env</button>
+                <button type="button" data-value="global">Global</button>
+              </div>
+              <input type="checkbox" id="co-python-on" class="switch" title="Python tools on/off" />
             </div>
             <div class="pm-row">
               <span class="pm-ico">🎭</span><span class="pm-label">Persona</span>
@@ -422,9 +431,19 @@
                 <small>MiniMax H3 Ref2VA launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
               </label>
               <label class="field">
-                <span>TTS model script / folder</span>
+                <span>TTS model script / folder (Qwen3-TTS)</span>
                 <input id="set-tts_model_script" type="text" placeholder="C:\AI\gufo\run-qwen3-tts.cmd" spellcheck="false" />
                 <small>Qwen3-TTS launcher (<code>.cmd</code>/<code>.ps1</code>) or models root directory.</small>
+              </label>
+              <label class="field">
+                <span>Maya2-Native TTS script / folder</span>
+                <input id="set-maya2_tts_model_script" type="text" placeholder="C:\AI\gufo\run_maya2_native.cmd" spellcheck="false" />
+                <small>Maya2-Native launcher (<code>.cmd</code>/<code>.py</code>) or model directory. Stops LLM during generation.</small>
+              </label>
+              <label class="field">
+                <span>ACE-Music V1 script / folder</span>
+                <input id="set-acemusic_model_script" type="text" placeholder="C:\AI\gufo\start_music_ui.ps1" spellcheck="false" />
+                <small>ACE-Music V1 launcher (<code>.ps1</code>/<code>.cmd</code>) or model directory. Stops LLM during generation.</small>
               </label>
               <label class="field">
                 <span>ASR model script / folder</span>
@@ -449,6 +468,11 @@
                 </label>
               </div>
               <small class="muted">New chats create <code>{parent}\{id}</code>; blank uses <code>{home}\aitemp</code>.</small>
+              <label class="field" style="margin-top:10px">
+                <span>Python executable (optional)</span>
+                <input id="set-builtin_python_executable" type="text" placeholder="Auto-detect (py -3 / python / python3)" spellcheck="false" />
+                <small>Global Python interpreter used to create per-chat <code>.venv</code> environments and for Global mode.</small>
+              </label>
             </div>
 
             <div class="settings-card">
@@ -458,6 +482,14 @@
                 <button type="button" class="btn" id="btn-clear-grants">Forget remembered approvals</button>
               </div>
               <pre id="policy-result" class="test-result hidden"></pre>
+            </div>
+
+            <div class="settings-card" id="settings-app-server-card">
+              <div class="settings-card-title">App Server</div>
+              <div class="row settings-inline-action">
+                <span class="muted" id="app-server-info">Apply server updates (stops active work).</span>
+                <button type="button" class="btn" id="btn-settings-restart-app">🔁 Restart RiSriGPT</button>
+              </div>
             </div>
           </section>
 
@@ -805,6 +837,7 @@
             <button type="button" class="fb-kind-pill active" data-kind="all">All</button>
             <button type="button" class="fb-kind-pill" data-kind="images">Images</button>
             <button type="button" class="fb-kind-pill" data-kind="videos">Videos</button>
+            <button type="button" class="fb-kind-pill" data-kind="audio">Audio</button>
             <button type="button" class="fb-kind-pill" data-kind="code">Code &amp; Docs</button>
             <button type="button" class="fb-kind-pill" data-kind="folders">Folders</button>
           </div>
@@ -965,8 +998,9 @@
         <span class="vp-hint">Hiding keeps the job running. Reopen from the 📺 Terminal button.</span>
         <div class="row vp-btn-group">
           <button type="button" class="btn" id="btn-vp-hide">Hide</button>
-          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-after" title="Let current video finish cleanly in gufo, then stop batch and restart LLM">⏭ Pause after current</button>
-          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-now" title="Stop current video immediately, keep remaining items queued, and restart LLM">⏸ Pause current</button>
+          <button type="button" class="btn btn-primary hidden" id="btn-vp-resume" title="Resume paused video generation">▶ Resume</button>
+          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-after" title="Finish current video in gufo, pause before next video and start LLM while waiting for Resume">⏭ Pause after current</button>
+          <button type="button" class="btn btn-warn hidden" id="btn-vp-pause-now" title="Pause current video immediately inside gufo engine at checkpoint">⏸ Pause current</button>
           <button type="button" class="btn btn-danger" id="btn-vp-cancel">Cancel</button>
         </div>
       </div>
@@ -995,6 +1029,7 @@
           <span id="vp-dlg-size" class="vp-dlg-size"></span>
         </div>
         <div class="vp-dlg-head-actions">
+          <button type="button" id="vp-dlg-yt" class="btn sm yt-upload-btn hidden" title="Upload this video to YouTube using a Chrome profile">▲ YouTube</button>
           <a id="vp-dlg-dl" class="btn sm" href="#" download title="Download video">⬇ Save</a>
           <button type="button" class="btn btn-ghost icon-btn" data-close title="Close (Esc)" aria-label="Close">✕</button>
         </div>
@@ -1005,6 +1040,91 @@
         <button type="button" id="vp-dlg-next" class="vp-dlg-nav next hidden" title="Next video (→)" aria-label="Next video">›</button>
       </div>
     </div>
+  </dialog>
+
+  <!-- ───────── YouTube upload dialog (Chrome profile) ───────── -->
+  <dialog id="dlg-youtube-upload" class="modal yt-upload-modal">
+    <form method="dialog" id="yt-upload-form">
+      <header class="modal-head">
+        <h3><span aria-hidden="true">▲</span> Upload to YouTube</h3>
+        <button type="button" class="btn btn-ghost icon-btn" id="yt-close-x" aria-label="Close" title="Close">✕</button>
+      </header>
+      <div class="modal-body yt-upload-body">
+        <div class="yt-file-card">
+          <span class="yt-file-ico" aria-hidden="true">🎬</span>
+          <div class="yt-file-meta">
+            <div id="yt-video-name" class="yt-file-name">video.mp4</div>
+            <div id="yt-video-sub" class="yt-file-sub"></div>
+          </div>
+        </div>
+
+        <section class="yt-section">
+          <div class="yt-section-head">
+            <span class="yt-label">Select Chrome profile <span class="yt-req">*</span></span>
+            <div class="yt-head-btns">
+              <button type="button" class="btn sm" id="yt-refresh-profiles" title="Refresh Chrome profiles and remote debugging status">↻ Refresh</button>
+              <button type="button" class="btn sm" id="yt-open-debug" disabled title="Open chrome://inspect/#remote-debugging in the selected Chrome profile">Open debug page</button>
+            </div>
+          </div>
+          <div id="yt-debug-status" class="yt-debug-bar muted">Checking Chrome profiles…</div>
+          <div id="yt-profile-list" class="yt-profile-list" role="radiogroup" aria-label="Chrome profiles"></div>
+        </section>
+
+        <section class="yt-section yt-fields">
+          <label class="field">
+            <span class="yt-field-row"><span>Title</span><small id="yt-title-count" class="muted">0 / 100</small></span>
+            <input id="yt-title" type="text" maxlength="100" placeholder="Video title" required />
+          </label>
+          <label class="field">
+            <span>Description</span>
+            <textarea id="yt-desc" rows="3" maxlength="5000" placeholder="Optional video description"></textarea>
+          </label>
+          <div class="yt-grid-2">
+            <label class="field">
+              <span>Visibility</span>
+              <select id="yt-visibility">
+                <option value="private" selected>Private (recommended)</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="public">Public</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Audience</span>
+              <select id="yt-kids">
+                <option value="false" selected>No, not made for kids</option>
+                <option value="true">Yes, made for kids</option>
+              </select>
+            </label>
+          </div>
+          <div class="yt-grid-2">
+            <label class="field">
+              <span>Tags (comma-separated)</span>
+              <input id="yt-tags" type="text" placeholder="e.g. music, demo, vlog" />
+            </label>
+            <label class="field">
+              <span>Thumbnail path (optional)</span>
+              <input id="yt-thumbnail" type="text" placeholder="e.g. thumb.png" />
+            </label>
+          </div>
+          <label class="yt-check">
+            <input id="yt-draft" type="checkbox" />
+            <span>Save as draft (stop at Visibility step without clicking Save/Publish)</span>
+          </label>
+        </section>
+
+        <section id="yt-progress-wrap" class="yt-progress-wrap hidden">
+          <div class="yt-progress-track"><div id="yt-progress-bar" class="yt-progress-bar" style="width:0%"></div></div>
+          <div id="yt-progress-status" class="yt-progress-status">Starting…</div>
+          <div class="yt-progress-note muted">If Chrome asks to allow remote debugging, click <strong>Allow</strong> in Chrome.</div>
+        </section>
+
+        <div id="yt-result" class="yt-result hidden"></div>
+      </div>
+      <footer class="modal-actions">
+        <button type="button" class="btn" id="yt-cancel-btn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="yt-submit-btn" disabled>Upload to YouTube</button>
+      </footer>
+    </form>
   </dialog>
 
   <!-- ───────── Command palette (Ctrl/Cmd+K) ───────── -->

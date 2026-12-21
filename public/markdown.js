@@ -54,7 +54,36 @@
     return '#';
   }
 
-  const FILE_EXT_RE = /\.(zip|tar|gz|tgz|7z|rar|txt|md|markdown|json|csv|tsv|pdf|docx?|xlsx?|pptx?|html?|css|js|ts|py|rs|go|c|cpp|h|java|png|jpe?g|gif|webp|svg)$/i;
+  const FILE_EXT_RE = /\.(zip|tar|gz|tgz|7z|rar|txt|md|markdown|json|csv|tsv|pdf|docx?|xlsx?|pptx?|html?|css|js|ts|py|rs|go|c|cpp|h|java|png|jpe?g|gif|webp|svg|wav|mp3|ogg|oga|flac|m4a|aac|opus|weba)$/i;
+  const AUDIO_EXT_RE = /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|weba)$/i;
+
+  function isLocalAudioPath(t) {
+    if (!AUDIO_EXT_RE.test(t)) return false;
+    if (/^(data:|https?:|mailto:|#|\/)/i.test(t)) return false;
+    if (/^[a-z][a-z0-9+.-]+:/i.test(t) && !/^[a-z]:[\\/]/i.test(t)) return false;
+    if (/[\\/]/.test(t)) {
+      const first = t.split(/[\\/]/)[0];
+      if (first === '' || first === '.' || first === '..') return true;
+      if (/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/.test(first)) return false;
+      return true;
+    }
+    return true;
+  }
+
+  function audioPlayUrl(u) {
+    const t = String(u || '').trim().replace(/&amp;/g, '&');
+    if (isLocalAudioPath(t)) {
+      const api = global.conversationFileUrl;
+      if (typeof api !== 'function') return '#';
+      try {
+        return api(t, false) || '#';
+      } catch {
+        return '#';
+      }
+    }
+    if (/^https?:\/\//i.test(t)) return t;
+    return '#';
+  }
 
   function isLocalFilePath(t) {
     if (!t) return false;
@@ -89,6 +118,23 @@
     return '#';
   }
 
+  function renderAudioEmbed(label, rawUrl) {
+    const cleanUrl = String(rawUrl || '').trim();
+    if (!AUDIO_EXT_RE.test(cleanUrl.split(/[?#]/)[0])) return null;
+    const playUrl = audioPlayUrl(cleanUrl);
+    if (!playUrl || playUrl === '#') return null;
+    const isLocal = isLocalAudioPath(cleanUrl);
+    const dlUrl = isLocal ? safeUrl(cleanUrl) : playUrl;
+    const fallbackName = escapeHtml(cleanUrl.split(/[\\/]/).pop().split(/[?#]/)[0] || 'audio');
+    const displayLabel = (label || '').trim() || fallbackName;
+    const dlLink = dlUrl && dlUrl !== '#'
+      ? (isLocal
+        ? `<a class="md-audio-dl" href="${escapeHtml(dlUrl)}" download title="Download">⬇</a>`
+        : `<a class="md-audio-dl" href="${escapeHtml(dlUrl)}" target="_blank" rel="noreferrer" title="Open audio">↗</a>`)
+      : '';
+    return `<span class="md-audio-embed"><span class="md-audio-head"><span class="md-audio-ico" aria-hidden="true">🔊</span><span class="md-audio-label">${displayLabel}</span>${dlLink}</span><audio class="md-audio" src="${escapeHtml(playUrl)}" controls preload="metadata"></audio></span>`;
+  }
+
   function inline(md) {
     let s = md;
     // inline code first (protect its contents)
@@ -97,13 +143,25 @@
       codes.push(`<code>${c}</code>`);
       return `\u0000${codes.length - 1}\u0000`;
     });
-    // images then links
+    const expandCodes = (str) => str.replace(/\u0000(\d+)\u0000/g, (_, idx) => codes[Number(idx)]);
+    // images (and ![alt](audio) embeds) then links
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => {
-      const u = imageUrl(url.replace(/&amp;/g, '&'));
+      const cleanUrl = url.replace(/&amp;/g, '&');
+      const audioHtml = renderAudioEmbed(expandCodes(alt), cleanUrl);
+      if (audioHtml) {
+        codes.push(audioHtml);
+        return `\u0000${codes.length - 1}\u0000`;
+      }
+      const u = imageUrl(cleanUrl);
       return u === '#' ? escapeHtml(alt) : `<img src="${u}" alt="${alt}" loading="lazy">`;
     });
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, text, url) => {
       const rawUrl = url.replace(/&amp;/g, '&');
+      const audioHtml = renderAudioEmbed(expandCodes(text), rawUrl);
+      if (audioHtml) {
+        codes.push(audioHtml);
+        return `\u0000${codes.length - 1}\u0000`;
+      }
       const isLocal = isLocalFilePath(rawUrl.trim());
       const u = safeUrl(rawUrl);
       return `<a href="${u}"${isLocal ? ' download' : ' target="_blank" rel="noreferrer"'}>${text}</a>`;

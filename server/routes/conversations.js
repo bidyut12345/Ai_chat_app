@@ -6,11 +6,13 @@ import { normalizeEffort, runtimeConfig } from '../services/openai.js';
 import { generateTitle, contextStatus } from '../services/context.js';
 import { loadConversation } from '../services/chatService.js';
 import { listConversationChanges } from '../services/fileChanges.js';
+import { ensureServerConnected, disconnectIfUnused, isServerGloballyEnabled } from '../services/mcpManager.js';
 
 const router = Router();
 
 const APPROVAL_MODES = ['ask', 'auto'];
 const ACCESS_MODES = ['restricted', 'full'];
+const PYTHON_ENV_MODES = ['venv', 'global'];
 /** The per-chat tool policy every conversation carries. */
 const POLICY_COLUMNS = [
   'workdir',
@@ -19,14 +21,50 @@ const POLICY_COLUMNS = [
   'shell_access',
   'files_enabled',
   'shell_enabled',
-  'mcp_disabled'
+  'python_enabled',
+  'python_env_mode',
+  'mcp_disabled',
+  'mcp_enabled'
 ];
+
+function parseServerNamesField(raw, fieldName) {
+  let list = [];
+  if (raw !== null && raw !== '') {
+    if (Array.isArray(raw)) {
+      list = raw;
+    } else if (typeof raw === 'string') {
+      try {
+        list = JSON.parse(raw);
+      } catch {
+        return { error: `${fieldName} must be an array of MCP server names` };
+      }
+      if (!Array.isArray(list)) return { error: `${fieldName} must be an array of MCP server names` };
+    } else {
+      return { error: `${fieldName} must be an array of MCP server names` };
+    }
+  }
+  const names = [...new Set(list.map((n) => String(n ?? '').trim()).filter(Boolean))];
+  const known = new Set(db.prepare('SELECT name FROM mcp_servers').all().map((r) => r.name));
+  const unknown = names.find((n) => !known.has(n));
+  if (unknown) return { error: `Unknown MCP server: ${unknown}` };
+  return { names };
+}
+
+function storedServerSet(raw) {
+  if (!raw) return new Set();
+  try {
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return new Set(Array.isArray(v) ? v.map((n) => String(n ?? '').trim()).filter(Boolean) : []);
+  } catch {
+    return new Set();
+  }
+}
 
 /**
  * Validate the per-chat policy fields present in `body`, layered over `base`.
- * Returns `{ values }` or `{ error }`.
+ * Returns `{ values }` or `{ error, status? }`.
  */
-function policyFromBody(body, base) {
+function policyFromBody(body, base, { isAdmin = false } = {}) {
   const out = { ...base };
   if (body.workdir !== undefined) {
     const raw = String(body.workdir || '').trim();
@@ -51,31 +89,62 @@ function policyFromBody(body, base) {
     if (!ACCESS_MODES.includes(v)) return { error: `shell_access must be ${ACCESS_MODES.join(' or ')}` };
     out.shell_access = v;
   }
-  for (const key of ['files_enabled', 'shell_enabled']) {
+  for (const key of ['files_enabled', 'shell_enabled', 'python_enabled']) {
     if (body[key] !== undefined) out[key] = body[key] ? 1 : 0;
   }
+  if (body.python_env_mode !== undefined) {
+    const v = String(body.python_env_mode);
+    if (!PYTHON_ENV_MODES.includes(v)) return { error: `python_env_mode must be ${PYTHON_ENV_MODES.join(' or ')}` };
+    out.python_env_mode = v;
+  }
   if (body.mcp_disabled !== undefined) {
-    const raw = body.mcp_disabled;
-    let list = [];
-    if (raw !== null && raw !== '') {
-      if (Array.isArray(raw)) {
-        list = raw;
-      } else if (typeof raw === 'string') {
-        try {
-          list = JSON.parse(raw);
-        } catch {
-          return { error: 'mcp_disabled must be an array of MCP server names' };
-        }
-        if (!Array.isArray(list)) return { error: 'mcp_disabled must be an array of MCP server names' };
-      } else {
-        return { error: 'mcp_disabled must be an array of MCP server names' };
+    const parsed = parseServerNamesField(body.mcp_disabled, 'mcp_disabled');
+    if (parsed.error) return { error: parsed.error };
+    out.mcp_disabled = parsed.names.length ? JSON.stringify(parsed.names) : null;
+  }
+  if (body.mcp_enabled !== undefined) {
+    const parsed = parseServerNamesField(body.mcp_enabled, 'mcp_enabled');
+    if (parsed.error) return { error: parsed.error };
+    const prevEnabled = storedServerSet(base.mcp_enabled);
+    if (!isAdmin) {
+      const forbidden = parsed.names.find((n) => !prevEnabled.has(n) && !isServerGloballyEnabled(n));
+      if (forbidden) {
+        return {
+          status: 403,
+          error: `Only an admin can enable "${forbidden}" while it is switched off in Settings.`
+        };
       }
     }
-    const names = [...new Set(list.map((n) => String(n ?? '').trim()).filter(Boolean))];
-    const known = new Set(db.prepare('SELECT name FROM mcp_servers').all().map((r) => r.name));
-    const unknown = names.find((n) => !known.has(n));
-    if (unknown) return { error: `Unknown MCP server: ${unknown}` };
-    out.mcp_disabled = names.length ? JSON.stringify(names) : null;
+    out.mcp_enabled = parsed.names.length ? JSON.stringify(parsed.names) : null;
+  }
+  // Keep mcp_disabled and mcp_enabled consistent.
+  const disabledSet = storedServerSet(out.mcp_disabled);
+  const enabledSet = storedServerSet(out.mcp_enabled);
+  if (body.mcp_disabled !== undefined && body.mcp_enabled !== undefined) {
+    const conflict = [...enabledSet].find((n) => disabledSet.has(n));
+    if (conflict) return { error: `"${conflict}" cannot be in both mcp_enabled and mcp_disabled` };
+  } else if (body.mcp_enabled !== undefined) {
+    const prevEnabled = storedServerSet(base.mcp_enabled);
+    for (const n of enabledSet) disabledSet.delete(n);
+    out.mcp_disabled = disabledSet.size ? JSON.stringify([...disabledSet]) : null;
+    for (const key of ['files', 'shell', 'python']) {
+      if (enabledSet.has(key) && !prevEnabled.has(key) && body[`${key}_enabled`] === undefined) {
+        out[`${key}_enabled`] = 1;
+      }
+    }
+  } else if (body.mcp_disabled !== undefined) {
+    for (const n of disabledSet) enabledSet.delete(n);
+    out.mcp_enabled = enabledSet.size ? JSON.stringify([...enabledSet]) : null;
+  }
+  if (body.mcp_enabled === undefined) {
+    const curEnabled = storedServerSet(out.mcp_enabled);
+    let changed = false;
+    for (const key of ['files', 'shell', 'python']) {
+      if (body[`${key}_enabled`] !== undefined && !out[`${key}_enabled`] && curEnabled.delete(key)) {
+        changed = true;
+      }
+    }
+    if (changed) out.mcp_enabled = curEnabled.size ? JSON.stringify([...curEnabled]) : null;
   }
   return { values: out };
 }
@@ -129,7 +198,7 @@ router.get('/', (req, res) => {
     .prepare(
       `SELECT c.id, c.parent_id, c.title, c.prompt_id, c.model, c.image_url, c.workdir,
               c.approval_mode, c.file_access, c.shell_access,
-              c.files_enabled, c.shell_enabled, c.mcp_disabled,
+              c.files_enabled, c.shell_enabled, c.python_enabled, c.python_env_mode, c.mcp_disabled, c.mcp_enabled,
               c.reasoning_effort, c.summarized_upto, c.pinned, c.user_id,
               c.created_at, c.updated_at,
               p.name AS prompt_name,
@@ -150,7 +219,7 @@ router.get('/', (req, res) => {
 
 // POST /api/conversations { parent_id?, title?, prompt_id?, model?, image_url?, workdir?, approval_mode?,
 //                           file_access?, shell_access?, files_enabled?, shell_enabled? }
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const { title, prompt_id, model, image_url, parent_id } = req.body || {};
   let parent = null;
   if (parent_id != null && parent_id !== '') {
@@ -169,11 +238,14 @@ router.post('/', (req, res) => {
         shell_access: parent.shell_access || POLICY_DEFAULTS.shell_access,
         files_enabled: parent.files_enabled ?? POLICY_DEFAULTS.files_enabled,
         shell_enabled: parent.shell_enabled ?? POLICY_DEFAULTS.shell_enabled,
-        mcp_disabled: parent.mcp_disabled ?? null
+        python_enabled: parent.python_enabled ?? POLICY_DEFAULTS.python_enabled,
+        python_env_mode: parent.python_env_mode || POLICY_DEFAULTS.python_env_mode,
+        mcp_disabled: parent.mcp_disabled ?? null,
+        mcp_enabled: parent.mcp_enabled ?? null
       }
     : { ...POLICY_DEFAULTS, workdir: DEFAULT_WORKDIR };
-  const { values, error } = policyFromBody(req.body || {}, basePolicy);
-  if (error) return res.status(400).json({ error });
+  const { values, error, status } = policyFromBody(req.body || {}, basePolicy, { isAdmin: !!req.user.is_admin });
+  if (error) return res.status(status || 400).json({ error });
   if (prompt_id != null && prompt_id !== '' && !promptExists(prompt_id)) {
     return res.status(400).json({ error: 'prompt_id does not exist' });
   }
@@ -190,8 +262,8 @@ router.post('/', (req, res) => {
   const info = db
     .prepare(
       `INSERT INTO conversations
-        (parent_id, title, prompt_id, model, image_url, workdir, approval_mode, file_access, shell_access, files_enabled, shell_enabled, mcp_disabled, reasoning_effort, user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (parent_id, title, prompt_id, model, image_url, workdir, approval_mode, file_access, shell_access, files_enabled, shell_enabled, python_enabled, python_env_mode, mcp_disabled, mcp_enabled, reasoning_effort, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       parent ? parent.id : null,
@@ -205,7 +277,10 @@ router.post('/', (req, res) => {
       values.shell_access,
       values.files_enabled,
       values.shell_enabled,
+      values.python_enabled,
+      values.python_env_mode,
       values.mcp_disabled ?? null,
+      values.mcp_enabled ?? null,
       resolvedEffort,
       req.user.id
     );
@@ -219,6 +294,16 @@ router.post('/', (req, res) => {
       db.prepare('UPDATE conversations SET workdir = ? WHERE id = ?').run(auto, info.lastInsertRowid);
     } catch {
       // If the folder can't be created, keep the validated default workdir.
+    }
+  }
+  const nextEnabled = storedServerSet(values.mcp_enabled);
+  const nextDisabled = storedServerSet(values.mcp_disabled);
+  for (const name of nextEnabled) {
+    if (nextDisabled.has(name) || isServerGloballyEnabled(name)) continue;
+    try {
+      await ensureServerConnected(name);
+    } catch (e) {
+      console.warn(`[mcp] failed to connect per-chat server "${name}": ${e.message}`);
     }
   }
   res.status(201).json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(info.lastInsertRowid)));
@@ -483,15 +568,15 @@ router.get('/:id/export', (req, res) => {
 
 // PATCH /api/conversations/:id { title?, prompt_id?, model?, image_url?, workdir?, approval_mode?,
 //                                file_access?, shell_access?, files_enabled?, shell_enabled? }
-router.patch('/:id', (req, res) => {
+router.patch('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const conv = ownedConv(req, id);
   if (!conv) return res.status(404).json({ error: 'conversation not found' });
   const b = req.body || {};
   const base = {};
   for (const col of POLICY_COLUMNS) base[col] = conv[col];
-  const { values, error } = policyFromBody(b, base);
-  if (error) return res.status(400).json({ error });
+  const { values, error, status } = policyFromBody(b, base, { isAdmin: !!req.user.is_admin });
+  if (error) return res.status(status || 400).json({ error });
   if (b.prompt_id !== undefined && b.prompt_id !== null && b.prompt_id !== '' && !promptExists(b.prompt_id)) {
     return res.status(400).json({ error: 'prompt_id does not exist' });
   }
@@ -526,7 +611,24 @@ router.patch('/:id', (req, res) => {
   const touched = ['title', 'prompt_id', 'model', 'image_url', 'reasoning_effort'].some((k) => b[k] !== undefined);
   if (touched) sets.push("updated_at = datetime('now')");
 
+  const prevEnabled = storedServerSet(conv.mcp_enabled);
+  const nextEnabled = storedServerSet(values.mcp_enabled);
+  const nextDisabled = storedServerSet(values.mcp_disabled);
   db.prepare(`UPDATE conversations SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+  for (const name of nextEnabled) {
+    if (!prevEnabled.has(name) && !nextDisabled.has(name) && !isServerGloballyEnabled(name)) {
+      try {
+        await ensureServerConnected(name);
+      } catch (e) {
+        console.warn(`[mcp] failed to connect per-chat server "${name}": ${e.message}`);
+      }
+    }
+  }
+  for (const name of prevEnabled) {
+    if (!nextEnabled.has(name)) {
+      await disconnectIfUnused(name).catch(() => {});
+    }
+  }
   res.json(withPrompt(db.prepare('SELECT * FROM conversations WHERE id = ?').get(id)));
 });
 
@@ -538,7 +640,6 @@ router.post('/:id/generate-title', async (req, res) => {
   if (!conv) return res.status(404).json({ error: 'conversation not found' });
   const full = loadConversation(conv.id);
   const cfg = runtimeConfig({});
-  if (full.model) cfg.model = full.model;
   if (full.reasoning_effort) cfg.reasoningEffort = full.reasoning_effort;
   if (!cfg.model) return res.status(400).json({ error: 'No model selected. Set a model in Settings first.' });
 
@@ -560,7 +661,7 @@ router.post('/:id/generate-title', async (req, res) => {
 });
 
 // DELETE /api/conversations/:id
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
   const owned = ownedConv(req, id);
   if (!owned) return res.status(404).json({ error: 'conversation not found' });
@@ -579,12 +680,22 @@ router.delete('/:id', (req, res) => {
     for (const r of descendants) allIds.push(r.cid);
   } catch { /* ignore */ }
 
+  const overrideServers = new Set();
+  const selOverrides = db.prepare('SELECT mcp_enabled FROM conversations WHERE id = ?');
+  for (const cid of allIds) {
+    const r = selOverrides.get(cid);
+    for (const name of storedServerSet(r?.mcp_enabled)) overrideServers.add(name);
+  }
+
   const info = db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(id, req.user.id);
   if (!info.changes) return res.status(404).json({ error: 'conversation not found' });
   try {
     const delBatch = db.prepare('DELETE FROM video_batch_items WHERE scope_key = ?');
     for (const cid of allIds) delBatch.run(`conv:${cid}`);
   } catch {}
+  for (const name of overrideServers) {
+    await disconnectIfUnused(name).catch(() => {});
+  }
   res.json({ ok: true });
 });
 

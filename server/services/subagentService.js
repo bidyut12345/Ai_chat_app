@@ -12,7 +12,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { db } from '../db.js';
 import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, formatRetryDelay } from './openai.js';
-import { allTools, callTool } from './mcpManager.js';
+import { allTools, callTool, ensureChatServersConnected } from './mcpManager.js';
 import { runWithPolicy, normalizePolicy, fileRoot, resolvePath, toolNeedsApproval } from './builtin/policy.js';
 import { buildMemorySystemBlock } from './memory.js';
 import { runWithFileChanges } from './fileChanges.js';
@@ -34,11 +34,18 @@ const SERVER_ALIASES = {
   cli: 'shell',
   exec: 'shell',
   sh: 'shell',
+  python: 'python',
+  py: 'python',
+  pip: 'python',
+  venv: 'python',
+  pytest: 'python',
   windows: 'windows',
   win: 'windows',
   win32: 'windows',
   chrome: 'chrome',
   browser: 'chrome',
+  youtube: 'chrome',
+  yt: 'chrome',
   edge: 'edge',
   background: 'background',
   tasks: 'background',
@@ -49,6 +56,14 @@ const SERVER_ALIASES = {
   tts: 'qwen3_tts',
   speech: 'qwen3_tts',
   qwen3_tts: 'qwen3_tts',
+  maya2: 'maya2_tts',
+  maya2_tts: 'maya2_tts',
+  maya: 'maya2_tts',
+  music: 'acemusic',
+  acemusic: 'acemusic',
+  ace_music: 'acemusic',
+  bgm: 'acemusic',
+  song: 'acemusic',
   asr: 'qwen3_asr',
   stt: 'qwen3_asr',
   transcribe: 'qwen3_asr',
@@ -64,9 +79,10 @@ const SERVER_ALIASES = {
  * while strictly banning recursive subagent tool calls.
  */
 function filterSubagentTools(conversation, allowedTools) {
-  // Use all registered tools as candidates so delegating files/shell works
-  // even if the orchestrator chat has them switched off for the main agent
-  const all = allTools();
+  // Use globally enabled tools plus any Settings-off server explicitly enabled
+  // for this conversation, so delegating files/shell works even if the main
+  // chat turned them off while Settings-off servers stay isolated per chat.
+  const all = allTools(conversation, { ignoreChatDisabled: true });
   // Ban subagent tools to avoid recursion
   const nonSubagent = all.filter((t) => {
     const qName = t.qualifiedName || t.name;
@@ -155,6 +171,7 @@ export async function executeSubagentTask({
   } catch {}
 
   // Tool filtering
+  await ensureChatServersConnected(conversation);
   const availableTools = filterSubagentTools(conversation, requestedTools);
   const toolSchemas = availableTools.length ? mcpToolsToOpenAi(availableTools) : undefined;
   const toolIndex = new Map(availableTools.map((t) => [t.qualifiedName || t.name, t]));
@@ -187,6 +204,7 @@ export async function executeSubagentTask({
     workdir: targetWorkdir,
     files_enabled: grantedServers.has('files') ? 1 : conversation.files_enabled,
     shell_enabled: grantedServers.has('shell') ? 1 : conversation.shell_enabled,
+    python_enabled: grantedServers.has('python') ? 1 : conversation.python_enabled,
     mcp_disabled: JSON.stringify([...effectiveDisabled])
   });
 

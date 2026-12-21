@@ -49,17 +49,24 @@ export function parseScriptVars(scriptPath) {
   try { text = fs.readFileSync(scriptPath, 'utf8'); } catch { return null; }
 
   const scriptDir = path.dirname(scriptPath);
-  const expand = (raw, envMap) => {
+  const unexpandedRe = /%[A-Za-z_][A-Za-z0-9_]*%|\$(?:env:)?(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/i;
+  const expand = (raw, envMap, psMap = {}) => {
     let s = String(raw || '').trim().replace(/^["']|["']$/g, '');
     s = s.replace(/%~dp0\\?/gi, `${scriptDir}${path.sep}`);
     s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => {
       const hit = envMap[k.toUpperCase()];
       return hit !== undefined ? hit : m;
     });
+    s = s.replace(/\$(env:)?(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/gi, (m, isEnv, k1, k2) => {
+      const key = (k1 || k2).toUpperCase();
+      const hit = isEnv ? envMap[key] : psMap[key];
+      return hit !== undefined ? hit : m;
+    });
     return s;
   };
 
   const envVars = {};
+  const psVars = { PSSCRIPTROOT: scriptDir };
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || /^rem\b|^::|^#/i.test(trimmed)) continue;
@@ -67,15 +74,28 @@ export function parseScriptVars(scriptPath) {
     const mPlain = !mQuoted && /^set\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$/i.exec(trimmed);
     const m = mQuoted || mPlain;
     if (m) {
-      envVars[m[1].toUpperCase()] = expand(m[2], envVars);
+      envVars[m[1].toUpperCase()] = expand(m[2], envVars, psVars);
+      continue;
+    }
+    const mJoin = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*Join-Path\s+\$PSScriptRoot\s+("([^"]*)"|'([^']*)')\s*;?\s*$/i.exec(trimmed);
+    if (mJoin) {
+      psVars[mJoin[1].toUpperCase()] = path.join(scriptDir, mJoin[3] ?? mJoin[4] ?? '');
+      continue;
+    }
+    const mPs = /^(?:\[[^\]]+\]\s*)?\$(env:)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("([^"]*)"|'([^']*)')\s*[,;]?\s*$/i.exec(trimmed);
+    if (mPs) {
+      const key = mPs[2].toUpperCase();
+      const val = expand(mPs[4] ?? mPs[5] ?? '', envVars, psVars);
+      if (mPs[1]) envVars[key] = val;
+      else psVars[key] = val;
     }
   }
 
   const pickFlag = (flagRe) => {
     const m = flagRe.exec(text);
     if (!m) return '';
-    const v = expand(m[1], envVars);
-    return /%[A-Za-z_][A-Za-z0-9_]*%/.test(v) ? '' : v;
+    const v = expand(m[1], envVars, psVars);
+    return unexpandedRe.test(v) ? '' : v;
   };
 
   const exeCandidates = [
@@ -307,6 +327,15 @@ export function classifyGufoCommand(commandLine) {
       return { kind: 'upscale', label: 'Upscaler (gufo SeedVR2)' };
     }
     return { kind: 'video', label: 'Video generation (gufo video)' };
+  }
+  if (positional.includes('tts')) {
+    if (/acemusic|ace-music|ace_music/i.test(raw)) {
+      return { kind: 'music', label: 'Music generation (gufo ACE-Music)' };
+    }
+    return { kind: 'tts', label: 'Speech synthesis (gufo TTS)' };
+  }
+  if (positional.includes('asr')) {
+    return { kind: 'asr', label: 'Speech recognition (gufo ASR)' };
   }
   if (positional.includes('llm')) {
     return { kind: 'llm', label: 'LLM server (gufo llm)' };

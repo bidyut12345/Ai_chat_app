@@ -28,6 +28,8 @@ const imgStartsLog = path.join(tmpDir, 'img-starts.log');
 const vidStartsLog = path.join(tmpDir, 'vid-starts.log');
 const vidReqsLog = path.join(tmpDir, 'vid-reqs.log');
 const vidCancelLog = path.join(tmpDir, 'vid-cancels.log');
+const vidPauseLog = path.join(tmpDir, 'vid-pauses.log');
+const vidResumeLog = path.join(tmpDir, 'vid-resumes.log');
 const vidDelayFile = path.join(tmpDir, 'vid-delay.txt');
 const vidUpscalesLog = path.join(tmpDir, 'vid-upscales.log');
 
@@ -190,9 +192,31 @@ const srv = http.createServer(async (req, res) => {
     const id = 'bvid_' + (++seq);
     let delayMs = 0;
     try { delayMs = Number(fs.readFileSync(${JSON.stringify(vidDelayFile)}, 'utf8').trim()) || 0; } catch {}
-    jobs.set(id, { id, readyAt: Date.now() + delayMs, cancelled: false });
+    jobs.set(id, { id, readyAt: Date.now() + delayMs, remainingMs: delayMs, paused: false, cancelled: false });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ id, status: delayMs > 0 ? 'in_progress' : 'completed', progress: delayMs > 0 ? 15 : 100 }));
+  }
+  const mPause = /^\\/v1\\/videos\\/([^/]+)\\/pause$/.exec(url.pathname);
+  if (isVideo && mPause && req.method === 'POST') {
+    const j = jobs.get(mPause[1]);
+    if (j && !j.paused) {
+      j.paused = true;
+      j.remainingMs = Math.max(200, j.readyAt - Date.now());
+    }
+    fs.appendFileSync(${JSON.stringify(vidPauseLog)}, mPause[1] + '\\n');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id: mPause[1], status: 'paused', progress: 45, checkpoint_stage: 'denoising', checkpoint_step: 12, checkpoint_total: 30 }));
+  }
+  const mResume = /^\\/v1\\/videos\\/([^/]+)\\/resume$/.exec(url.pathname);
+  if (isVideo && mResume && req.method === 'POST') {
+    const j = jobs.get(mResume[1]);
+    if (j) {
+      j.paused = false;
+      j.readyAt = Date.now() + Math.min(300, j.remainingMs || 200);
+    }
+    fs.appendFileSync(${JSON.stringify(vidResumeLog)}, mResume[1] + '\\n');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id: mResume[1], status: 'queued', progress: 45, checkpoint_stage: 'denoising', checkpoint_step: 12, checkpoint_total: 30 }));
   }
   const mStatus = /^\\/v1\\/videos\\/([^/]+)$/.exec(url.pathname);
   if (isVideo && mStatus && req.method === 'DELETE') {
@@ -204,6 +228,17 @@ const srv = http.createServer(async (req, res) => {
   }
   if (isVideo && mStatus && req.method === 'GET') {
     const j = jobs.get(mStatus[1]);
+    if (j && j.paused) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        id: mStatus[1],
+        status: 'paused',
+        progress: 45,
+        checkpoint_stage: 'denoising',
+        checkpoint_step: 12,
+        checkpoint_total: 30
+      }));
+    }
     const done = !j || Date.now() >= j.readyAt;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({
@@ -246,6 +281,7 @@ process.env.RISRIGPT_UPSCALER_DIR = upscalerDir;
 
 const { initDb } = await import('../server/db.js');
 initDb();
+const { runWithTurnContext } = await import('../server/services/chatService.js');
 const { BUILTIN_SERVERS } = await import('../server/services/builtin/index.js');
 const { runWithPolicy, describeCall } = await import('../server/services/builtin/policy.js');
 const {
@@ -808,86 +844,205 @@ print(json.dumps({
       JSON.stringify({ tmpFilesAfterFfv1, outFfv1Batch }));
   });
 
-  console.log('\n== 8. Batch pause modes: "Pause after current" (no gufo abort) & "Pause current" (immediate abort) + Resume ==');
+  console.log('\n== 8. MiniMax H3 Pause & Resume (in-place tool wait: Pause current via gufo /pause & Pause after current with LLM restart) ==');
   await runWithPolicy(policy, async () => {
     const scopeKey = `dir:${path.resolve(workDir).toLowerCase()}`;
-    await removeBatchTool.handler({ all: true });
-    await addBatchTool.handler({ id: 'pa_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pa1.mp4' });
-    await addBatchTool.handler({ id: 'pa_2', prompt: 'subject_definitions:\n<Picture 1> is the pose continuation.\nsummary:\n[reference generation] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', pose_continuation_image: 1, path: 'ai_videos/pa2.mp4' });
+    const lineCount = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0);
 
-    fs.writeFileSync(vidReqsLog, '');
-    fs.writeFileSync(vidCancelLog, '');
-    fs.writeFileSync(vidDelayFile, '900');
-    const runAfterPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pa-merged.mp4' });
-    // Wait until clip #1 is actively submitted to gufo, then request pause after current (must NOT abort gufo!)
-    let pauseAfterRes = { applied: false };
-    for (let t = 0; t < 40; t++) {
-      await new Promise((r) => setTimeout(r, 80));
-      const reqLines = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-      if (getVideoBatchStatus({ scopeKey }).running && reqLines.length >= 1) {
-        pauseAfterRes = requestBatchPause({ scopeKey, mode: 'after_current' });
-        break;
-      }
-    }
-    const outPauseAfter = await runAfterPromise;
-    const cancelsAfter = fs.readFileSync(vidCancelLog, 'utf8').trim();
-    const stAfter = getVideoBatchStatus({ scopeKey });
-    check('Pause after current lets gufo finish clip #1 untouched (zero DELETE calls), leaves clip #2 pending, and restarts LLM',
-      pauseAfterRes.applied === true
-      && pauseAfterRes.pause_mode === 'after_current'
-      && cancelsAfter === ''
-      && outPauseAfter.includes('paused after clip #1 finished')
-      && outPauseAfter.includes('LLM server was restarted')
-      && stAfter.items.length === 2
-      && stAfter.items[0].status === 'done'
-      && stAfter.items[1].status === 'pending'
-      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa1.mp4'))
-      && !fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4')),
-      JSON.stringify({ pauseAfterRes, cancelsAfter, stAfter, outPauseAfter }));
-
-    // Resume the paused batch: clip #1 skipped, clip #2 generated referencing #1's last frame, both merged!
-    fs.writeFileSync(vidDelayFile, '0');
-    const outResumed = await processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pa-merged.mp4' });
-    check('Resuming paused batch skips done clip #1, generates clip #2 with index ref, and merges all clips',
-      outResumed.includes('[previously done]')
-      && outResumed.includes('1 newly generated')
-      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4'))
-      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa-merged.mp4')),
-      outResumed);
-
-    // Pause current (immediate): cancels active gufo job via DELETE, reverts clip #1 to pending, restarts LLM
+    // 8a. Pause current (mode: 'now') on process_video_batch: calls gufo /pause, keeps tool call open, resumes via gufo /resume
     await removeBatchTool.handler({ all: true });
     await addBatchTool.handler({ id: 'pn_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pn1.mp4' });
-    await addBatchTool.handler({ id: 'pn_2', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pn2.mp4' });
+    await addBatchTool.handler({ id: 'pn_2', prompt: 'subject_definitions:\n<Picture 1> is the first frame of [Shot 1].\nsummary:\n[keyframe completion] Clip 2.\nretention_analysis:\n<Picture 1> ([Shot 1] first frame): fully_preserved - continuing.\ndetailed_description:\nStyle.\n[Shot 1] Two from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', first_frame_from_last_video: true, path: 'ai_videos/pn2.mp4' });
     fs.writeFileSync(vidReqsLog, '');
     fs.writeFileSync(vidCancelLog, '');
-    fs.writeFileSync(vidDelayFile, '3000');
-    const runNowPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pn-merged.mp4' });
+    fs.writeFileSync(vidPauseLog, '');
+    fs.writeFileSync(vidResumeLog, '');
+    fs.writeFileSync(vidDelayFile, '2000');
+
+    let settledNow = false;
+    const runNowPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pn-merged.mp4' })
+      .then((res) => { settledNow = true; return res; });
+
     let pauseNowRes = { applied: false };
-    for (let t = 0; t < 40; t++) {
+    for (let t = 0; t < 50; t++) {
       await new Promise((r) => setTimeout(r, 80));
-      const reqLines = fs.readFileSync(vidReqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-      if (getVideoBatchStatus({ scopeKey }).running && reqLines.length >= 1) {
-        await new Promise((r) => setTimeout(r, 150));
+      if (getVideoBatchStatus({ scopeKey }).running && lineCount(vidReqsLog) >= 1) {
         pauseNowRes = requestBatchPause({ scopeKey, mode: 'now' });
         break;
       }
     }
-    const outPauseNow = await runNowPromise;
+    let stNowPaused = getVideoBatchStatus({ scopeKey });
+    for (let t = 0; t < 50 && stNowPaused.pause_state !== 'paused_gufo'; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      stNowPaused = getVideoBatchStatus({ scopeKey });
+    }
+    await new Promise((r) => setTimeout(r, 350));
+    const pausesNow = lineCount(vidPauseLog);
+    const cancelsNowWhilePaused = lineCount(vidCancelLog);
+    const stayedOpenNow = !settledNow;
+
     fs.writeFileSync(vidDelayFile, '0');
-    const cancelsNow = fs.readFileSync(vidCancelLog, 'utf8').trim();
-    const stNow = getVideoBatchStatus({ scopeKey });
-    check('Pause current stops active clip immediately, keeps item #1 and #2 pending in queue, and restarts LLM',
+    const resumeNowRes = requestBatchPause({ scopeKey, mode: 'resume' });
+    const outNowResumed = await runNowPromise;
+    const resumesNow = lineCount(vidResumeLog);
+    const cancelsNowAfter = lineCount(vidCancelLog);
+
+    check('Pause current pauses gufo engine (/pause), keeps tool call open without aborting, and Resume (/resume) finishes batch',
       pauseNowRes.applied === true
-      && pauseNowRes.pause_mode === 'now'
-      && cancelsNow.length > 0
-      && outPauseNow.includes('paused during clip #1')
-      && outPauseNow.includes('LLM server was restarted')
-      && stNow.items.length === 2
-      && stNow.items[0].status === 'pending'
-      && stNow.items[1].status === 'pending'
-      && !fs.existsSync(path.join(workDir, 'ai_videos', 'pn1.mp4')),
-      JSON.stringify({ pauseNowRes, cancelsNow, stNow, outPauseNow }));
+      && stNowPaused.running === true
+      && stNowPaused.paused === true
+      && stNowPaused.pause_state === 'paused_gufo'
+      && stayedOpenNow === true
+      && pausesNow === 1
+      && cancelsNowWhilePaused === 0
+      && resumeNowRes.applied === true
+      && resumesNow === 1
+      && cancelsNowAfter === 0
+      && outNowResumed.includes('2 newly generated')
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pn1.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pn2.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pn-merged.mp4')),
+      JSON.stringify({ pauseNowRes, stNowPaused, stayedOpenNow, pausesNow, resumesNow, cancelsNowAfter, outNowResumed }));
+
+    // 8b. Pause after current (mode: 'after_current'): clip #1 finishes cleanly, tool waits between clips (LLM restarts), Resume restarts gufo & finishes clip #2
+    await removeBatchTool.handler({ all: true });
+    await addBatchTool.handler({ id: 'pa_1', prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Clip 1.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] One.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', path: 'ai_videos/pa1.mp4' });
+    await addBatchTool.handler({ id: 'pa_2', prompt: 'subject_definitions:\n<Picture 1> is the pose continuation.\nsummary:\n[reference generation] Clip 2.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Two from <Picture 1>.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A', pose_continuation_image: 1, path: 'ai_videos/pa2.mp4' });
+    fs.writeFileSync(vidStartsLog, '');
+    fs.writeFileSync(vidReqsLog, '');
+    fs.writeFileSync(vidCancelLog, '');
+    fs.writeFileSync(vidPauseLog, '');
+    fs.writeFileSync(vidResumeLog, '');
+    fs.writeFileSync(vidDelayFile, '700');
+
+    let settledAfter = false;
+    const runAfterPromise = processBatchTool.handler({ merge: true, merged_path: 'ai_videos/pa-merged.mp4' })
+      .then((res) => { settledAfter = true; return res; });
+
+    let pauseAfterRes = { applied: false };
+    for (let t = 0; t < 50; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      if (getVideoBatchStatus({ scopeKey }).running && lineCount(vidReqsLog) >= 1) {
+        pauseAfterRes = requestBatchPause({ scopeKey, mode: 'after_current' });
+        break;
+      }
+    }
+    let stAfterPaused = getVideoBatchStatus({ scopeKey });
+    for (let t = 0; t < 60 && stAfterPaused.pause_state !== 'paused_between_clips'; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      stAfterPaused = getVideoBatchStatus({ scopeKey });
+    }
+    await new Promise((r) => setTimeout(r, 350));
+    const stayedOpenAfter = !settledAfter;
+    const startsBeforeResume = lineCount(vidStartsLog);
+    const clip2ExistsWhilePaused = fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4'));
+
+    fs.writeFileSync(vidDelayFile, '0');
+    const resumeAfterRes = requestBatchPause({ scopeKey, mode: 'resume' });
+    const outAfterResumed = await runAfterPromise;
+    const startsAfterResume = lineCount(vidStartsLog);
+
+    check('Pause after current lets clip #1 finish, pauses between clips with tool call open, and Resume restarts gufo for clip #2 & merges',
+      pauseAfterRes.applied === true
+      && pauseAfterRes.pause_mode === 'after_current'
+      && lineCount(vidPauseLog) === 0
+      && lineCount(vidCancelLog) === 0
+      && stayedOpenAfter === true
+      && stAfterPaused.running === true
+      && stAfterPaused.paused === true
+      && stAfterPaused.pause_state === 'paused_between_clips'
+      && stAfterPaused.items[0].status === 'done'
+      && stAfterPaused.items[1].status === 'pending'
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa1.mp4'))
+      && !clip2ExistsWhilePaused
+      && resumeAfterRes.applied === true
+      && startsAfterResume === startsBeforeResume + 1
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa2.mp4'))
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'pa-merged.mp4'))
+      && outAfterResumed.includes('2 newly generated')
+      && getVideoBatchStatus({ scopeKey }).running === false,
+      JSON.stringify({ pauseAfterRes, stAfterPaused, stayedOpenAfter, startsBeforeResume, startsAfterResume, outAfterResumed }));
+
+    // 8c. Standalone generate_video Pause current + Resume
+    fs.writeFileSync(vidReqsLog, '');
+    fs.writeFileSync(vidPauseLog, '');
+    fs.writeFileSync(vidResumeLog, '');
+    fs.writeFileSync(vidDelayFile, '2000');
+    let settledStandalone = false;
+    const genPromise = genVideoTool.handler({
+      prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Standalone pause test.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Action.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      path: 'ai_videos/standalone-pause.mp4'
+    }).then((res) => { settledStandalone = true; return res; });
+
+    let soloPauseRes = { applied: false };
+    for (let t = 0; t < 50; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      if (getVideoBatchStatus({ scopeKey }).running && lineCount(vidReqsLog) >= 1) {
+        soloPauseRes = requestBatchPause({ scopeKey, mode: 'now' });
+        break;
+      }
+    }
+    let stSoloPaused = getVideoBatchStatus({ scopeKey });
+    for (let t = 0; t < 50 && stSoloPaused.pause_state !== 'paused_gufo'; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      stSoloPaused = getVideoBatchStatus({ scopeKey });
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    const soloStayedOpen = !settledStandalone;
+    fs.writeFileSync(vidDelayFile, '0');
+    const soloResumeRes = requestBatchPause({ scopeKey, mode: 'resume' });
+    const outSolo = await genPromise;
+    check('Standalone generate_video supports Pause current and Resume without ending tool call',
+      soloPauseRes.applied === true
+      && stSoloPaused.paused === true
+      && stSoloPaused.pause_state === 'paused_gufo'
+      && soloStayedOpen === true
+      && soloResumeRes.applied === true
+      && lineCount(vidPauseLog) === 1
+      && lineCount(vidResumeLog) === 1
+      && fs.existsSync(path.join(workDir, 'ai_videos', 'standalone-pause.mp4'))
+      && outSolo.includes('Generated video'),
+      JSON.stringify({ soloPauseRes, stSoloPaused, soloStayedOpen, soloResumeRes, outSolo }));
+
+    // 8d. Cancel while paused exits cleanly with AbortError & sends DELETE
+    const abortCtrl = new AbortController();
+    fs.writeFileSync(vidReqsLog, '');
+    fs.writeFileSync(vidCancelLog, '');
+    fs.writeFileSync(vidDelayFile, '2000');
+    const cancelPromise = runWithTurnContext({
+      activeToolCallId: 'call_cancel_paused',
+      activeCallSignal: abortCtrl.signal,
+      signal: abortCtrl.signal,
+      emit: () => {}
+    }, () => genVideoTool.handler({
+      prompt: 'subject_definitions:\nNone.\nsummary:\n[text-to-video] Cancel while paused.\nretention_analysis:\nNone.\ndetailed_description:\nStyle.\n[Shot 1] Action.\noverall_soundscape:\nWind.\nnon_diegetic_music:\nN/A',
+      path: 'ai_videos/never-saved.mp4'
+    }));
+
+    for (let t = 0; t < 50; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+      if (getVideoBatchStatus({ scopeKey }).running && lineCount(vidReqsLog) >= 1) {
+        requestBatchPause({ scopeKey, mode: 'now' });
+        break;
+      }
+    }
+    for (let t = 0; t < 50 && getVideoBatchStatus({ scopeKey }).pause_state !== 'paused_gufo'; t++) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    abortCtrl.abort();
+    let abortedProperly = false;
+    try {
+      await cancelPromise;
+    } catch (err) {
+      abortedProperly = err?.name === 'AbortError';
+    }
+    fs.writeFileSync(vidDelayFile, '0');
+    check('Cancelling while paused sends DELETE to gufo and aborts cleanly',
+      abortedProperly === true
+      && lineCount(vidCancelLog) >= 1
+      && !fs.existsSync(path.join(workDir, 'ai_videos', 'never-saved.mp4'))
+      && getVideoBatchStatus({ scopeKey }).running === false,
+      JSON.stringify({ abortedProperly, cancels: lineCount(vidCancelLog) }));
   });
 
   console.log('\n== 9. Separate first_frame_from_last_video vs last_frame_from_last_video (standalone & batch) ==');

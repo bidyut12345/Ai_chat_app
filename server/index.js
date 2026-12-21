@@ -3,11 +3,12 @@ import cors from 'cors';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { initDb, ensureBuiltinServers, DB_PATH } from './db.js';
+import { initDb, ensureBuiltinServers, db, DB_PATH } from './db.js';
 import settingsRouter from './routes/settings.js';
 import promptsRouter from './routes/prompts.js';
 import conversationsRouter from './routes/conversations.js';
 import { fsRouter, conversationFsRouter } from './routes/files.js';
+import youtubeRouter from './routes/youtube.js';
 import chatRouter from './routes/chat.js';
 import mcpRouter from './routes/mcp.js';
 import approvalsRouter from './routes/approvals.js';
@@ -20,6 +21,7 @@ import { connectAll, stopAll } from './services/mcpManager.js';
 import { BUILTIN_SERVERS } from './services/builtin/index.js';
 import { denyAll } from './services/approvals.js';
 import { stopSystemMetrics } from './services/systemMetrics.js';
+import { registerShutdownHandler, serverBootInfo } from './services/selfRestart.js';
 
 import os from 'node:os';
 
@@ -74,7 +76,12 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
   }
 }));
 
-app.get('/api/health', (req, res) => res.json({ ok: true, db: DB_PATH, uptime: process.uptime() }));
+app.get('/api/health', (req, res) => res.json({
+  ok: true,
+  db: DB_PATH,
+  uptime: process.uptime(),
+  ...serverBootInfo()
+}));
 // Auth: attachUser populates req.user from the cookie on every /api request;
 // authRouter (status/register/login) is public; everything after requireAuth.
 app.use('/api', attachUser);
@@ -85,6 +92,7 @@ app.use('/api/settings', settingsRouter);
 app.use('/api/prompts', promptsRouter);
 app.use('/api/conversations', conversationsRouter);
 app.use('/api/conversations/:id(\\d+)/fs', conversationFsRouter);
+app.use('/api/conversations/:id(\\d+)/youtube', requireAdmin, youtubeRouter);
 // Server-wide disk browsing/creation can reach any folder on the host, so it is
 // limited to admins. The per-chat file manager above stays available to users.
 app.use('/api/fs', requireAdmin, fsRouter);
@@ -113,19 +121,42 @@ const server = app.listen(PORT, HOST, async () => {
     for (const a of lanAddresses()) console.log(`               →  http://${a}:${PORT}  (LAN)`);
   }
   console.log(`Database       →  ${DB_PATH}`);
+  if (process.env.RISRIGPT_RESTARTED_FROM) {
+    console.log(`[restart] Resumed after self-restart (previous PID ${process.env.RISRIGPT_RESTARTED_FROM}, new PID ${process.pid})`);
+  }
   const results = await connectAll();
   for (const r of results) {
     console.log(`[mcp] ${r.name}: ${r.status}${r.error ? ` (${r.error})` : r.toolCount != null ? ` — ${r.toolCount} tools` : ''}`);
   }
 });
 
-async function shutdown(signal) {
-  console.log(`\n${signal} received, shutting down…`);
-  denyAll('The app shut down while waiting for your decision.');
+let shuttingDown = false;
+async function shutdown(signal, { exitCode = 0, reason = 'shutdown' } = {}) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n${signal} received, ${reason === 'restart' ? 'restarting' : 'shutting down'}…`);
+  denyAll(
+    reason === 'restart'
+      ? 'The app is restarting while waiting for your decision.'
+      : 'The app shut down while waiting for your decision.'
+  );
   stopSystemMetrics();
-  await stopAll().catch(() => {});
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+  await Promise.race([
+    Promise.resolve(stopAll()).catch(() => {}),
+    new Promise((r) => setTimeout(r, 2000))
+  ]);
+  let exited = false;
+  const finish = () => {
+    if (exited) return;
+    exited = true;
+    try { db.close(); } catch {}
+    process.exit(exitCode);
+  };
+  setTimeout(finish, 1500).unref();
+  server.close(finish);
+  server.closeIdleConnections?.();
+  server.closeAllConnections?.();
 }
+registerShutdownHandler(shutdown);
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

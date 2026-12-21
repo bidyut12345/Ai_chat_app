@@ -2,12 +2,14 @@ import { Router } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { getAllSettings, getSetting, setSetting } from '../db.js';
+import { db, getAllSettings, getSetting, setSetting } from '../db.js';
 import { listModels, runtimeConfig, REASONING_EFFORTS } from '../services/openai.js';
 import { policySnapshot } from '../services/builtin/policy.js';
+import { clearGlobalPythonCache } from '../services/builtin/pythonEnv.js';
 import { requireAdmin } from '../services/auth.js';
 import { launchLlmServer, stopLlmServer, getLlmLogs, subscribeLlmLogs, clearLlmLogs } from '../services/builtin/gpuMedia.js';
 import { getSystemMetrics } from '../services/systemMetrics.js';
+import { prepareSelfRestart, triggerSelfRestart } from '../services/selfRestart.js';
 
 const router = Router();
 
@@ -19,11 +21,14 @@ const EDITABLE_KEYS = [
   'max_tokens',
   'max_tool_rounds',
   'builtin_shell_timeout',
+  'builtin_python_executable',
   'aitemp_root',
   'llm_model_script',
   'image_model_script',
   'video_model_script',
   'tts_model_script',
+  'maya2_tts_model_script',
+  'acemusic_model_script',
   'asr_model_script',
   'reasoning_effort',
   'context_window',
@@ -86,6 +91,14 @@ router.put('/', requireAdmin, (req, res) => {
       }
       value = String(Math.round(n));
     }
+    if (key === 'builtin_python_executable') {
+      const raw = String(value || '').trim();
+      if (/[\x00\r\n]/.test(raw)) {
+        return res.status(400).json({ error: 'builtin_python_executable contains invalid characters' });
+      }
+      value = raw;
+      clearGlobalPythonCache();
+    }
     if (key === 'aitemp_root') {
       const raw = String(value || '').trim();
       if (raw && !path.isAbsolute(raw)) {
@@ -93,7 +106,7 @@ router.put('/', requireAdmin, (req, res) => {
       }
       value = raw;
     }
-    if (key === 'llm_model_script' || key === 'image_model_script' || key === 'video_model_script' || key === 'tts_model_script' || key === 'asr_model_script') {
+    if (key === 'llm_model_script' || key === 'image_model_script' || key === 'video_model_script' || key === 'tts_model_script' || key === 'maya2_tts_model_script' || key === 'acemusic_model_script' || key === 'asr_model_script') {
       const raw = String(value || '').trim();
       if (raw && !path.isAbsolute(raw)) {
         return res.status(400).json({ error: `${key} must be an absolute path` });
@@ -140,6 +153,10 @@ router.put('/', requireAdmin, (req, res) => {
     }
     setSetting(key, value);
     changed.push(key);
+  }
+  if (changed.includes('model')) {
+    // Clear per-chat model snapshots so existing conversations follow the updated Settings model.
+    db.prepare('UPDATE conversations SET model = NULL WHERE model IS NOT NULL').run();
   }
   res.json({ ok: true, changed, settings: maskSettings(getAllSettings()), tool_policy: policySnapshot() });
 });
@@ -227,6 +244,55 @@ router.post('/stop-ai-server', requireAdmin, async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: `Failed to stop LLM server: ${e.message}` });
   }
+});
+
+// POST /api/settings/restart-self -> gracefully restarts the RiSriGPT server itself (admin)
+router.post('/restart-self', requireAdmin, async (req, res) => {
+  const force = !!(req.body && req.body.force);
+  let plan;
+  try {
+    plan = await prepareSelfRestart({ force });
+  } catch (e) {
+    return res.status(500).json({ error: `Failed to restart RiSriGPT: ${e.message}` });
+  }
+  if (plan.already_restarting) {
+    return res.status(409).json({
+      error: 'RiSriGPT is already restarting…',
+      restarting: true,
+      boot_id: plan.boot_id,
+      pid: plan.pid
+    });
+  }
+  if (plan.conflict) {
+    const parts = [];
+    if (plan.active_runs > 0) parts.push(`${plan.active_runs} active chat run${plan.active_runs === 1 ? '' : 's'}`);
+    if (plan.active_tasks > 0) parts.push(`${plan.active_tasks} background task${plan.active_tasks === 1 ? '' : 's'}`);
+    return res.status(409).json({
+      error: `${parts.join(' and ')} currently running. Confirm to force restart.`,
+      needs_confirm: true,
+      active_runs: plan.active_runs,
+      active_tasks: plan.active_tasks
+    });
+  }
+
+  let kicked = false;
+  const kick = () => {
+    if (kicked) return;
+    kicked = true;
+    triggerSelfRestart({ exitCode: plan.exitCode ?? 0, delayMs: 120 });
+  };
+  res.once('finish', kick);
+  res.once('close', kick);
+  setTimeout(kick, 500).unref?.();
+
+  res.json({
+    ok: true,
+    message: 'Restarting RiSriGPT server…',
+    mode: plan.mode,
+    boot_id: plan.boot_id,
+    pid: plan.pid,
+    restarting: true
+  });
 });
 
 // GET /api/settings/system-metrics -> live CPU / RAM / GPU / VRAM utilization

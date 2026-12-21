@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, unavailableToolResult, formatRetryDelay } from './openai.js';
-import { allTools, callTool } from './mcpManager.js';
+import { allTools, callTool, ensureChatServersConnected } from './mcpManager.js';
 import { isPreApproved, requestApproval, denialResult } from './approvals.js';
 import { getInteractiveTools, handleQuestionTool } from './questions.js';
 import { toolNeedsApproval, runWithConversation, resolvePath, fileRoot } from './builtin/policy.js';
@@ -152,11 +152,13 @@ function describeProducedFile(qualifiedName, args) {
   }
 }
 
-/** Extract audio files produced by qwen3_tts / video_agent tools so the UI renders an inline player. */
+/** Extract audio files produced by TTS / music / video_agent tools so the UI renders an inline player. */
 function extractToolAudioFiles(name, resultText) {
   const isTts = name && name.startsWith('qwen3_tts__') && name !== 'qwen3_tts__list_voices';
+  const isMaya2 = name && name.startsWith('maya2_tts__') && name !== 'maya2_tts__list_voices';
+  const isAceMusic = name && name.startsWith('acemusic__') && name !== 'acemusic__get_status';
   const isVideoAgentAudio = name === 'video_agent__create_audio_asset';
-  if (!isTts && !isVideoAgentAudio) return [];
+  if (!isTts && !isMaya2 && !isAceMusic && !isVideoAgentAudio) return [];
   if (typeof resultText !== 'string') return [];
   const paths = [];
   try {
@@ -252,9 +254,10 @@ function extractToolImage(name, args, resultText) {
   return null;
 }
 
-// Image and video extensions the browser can preview inline.
+// Image, video, and audio extensions the browser can preview or play inline.
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i;
 const VIDEO_EXT_RE = /\.(mp4|webm|mov)$/i;
+const AUDIO_EXT_RE = /\.(wav|mp3|ogg|oga|flac|m4a|aac|opus|weba)$/i;
 // Folders that are never worth scanning for produced images.
 const SCAN_SKIP = new Set(['node_modules', '.git', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next', '.cache']);
 const SCAN_MAX_FILES = 4000;
@@ -280,7 +283,7 @@ function findNewImages(root, sinceMs, knownPaths) {
         walk(path.join(dir, ent.name), depth + 1);
         continue;
       }
-      if (!ent.isFile() || (!IMAGE_EXT_RE.test(ent.name) && !VIDEO_EXT_RE.test(ent.name))) continue;
+      if (!ent.isFile() || (!IMAGE_EXT_RE.test(ent.name) && !VIDEO_EXT_RE.test(ent.name) && !AUDIO_EXT_RE.test(ent.name))) continue;
       visited += 1;
       const abs = path.join(dir, ent.name);
       if (knownPaths.has(abs)) continue;
@@ -659,6 +662,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     /* compression is best-effort; proceed with full history on failure */
   }
 
+  if (useTools) await ensureChatServersConnected(conversation);
   const mcpToolList = useTools ? allTools(conversation) : [];
   const hasMinimaxVideo = mcpToolList.some((t) =>
     t.qualifiedName === 'minimax_video__generate_video'
@@ -689,6 +693,16 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     `- Character sheet rules: ALWAYS pass a unique mandatory \`filename\` (and a unique \`filename\` on every item in \`sheets[]\` when generating multiple variants) so character sheets never overwrite each other; pass \`overwrite: true\` only when intentionally replacing an existing sheet. EVERY character sheet uses a solid neutral studio grey background. Pass \`role\` ("main" | "supporting", default "main"), \`gender\` ("male" | "female" | "other"), and optional \`race\` (defaults to European / White descent when omitted and not stated in description) in \`create_character_sheet\`. Main male characters are ALWAYS muscular, sexy-looking, and handsome. Main female characters are ALWAYS supermodel goddess-like, very beautiful, with very large breasts and wide curvy hips, showing flattering cleavage when not nude.\n` +
     `- Standard pipeline: \`video_agent__init_project\` -> \`create_character_sheet\` (1 sheet image per lighting/outfit variant containing 1 close-up + 3 full body sides) -> \`create_object_sheet\` (1 sheet image containing 1 close-up + 2 side views) -> \`create_location_sheet\` (4-quadrant 2x2 image covering exterior/interior, day/night, multiple weather) -> \`create_audio_asset\` (character voice refs/dialogue, object SFX, BGM, or \`register_reference\` for reference audios) -> \`plan_shots\` (8s shots, 5 words/sec dialogue check, \`continue_previous: true\` to chain previous shot's last frame to new shot's \`first_frame\`, or \`sub_shots\` for multi-cut 8s shots) -> \`generate_shots\` -> \`assemble_final_video\`.`;
   const hasMemoryTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('memory__'));
+  const hasPythonTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('python__'));
+  const pythonMode = conversation.python_env_mode === 'global' ? 'global' : 'venv';
+  const pythonWorkdir = conversation.workdir && String(conversation.workdir).trim()
+    ? path.resolve(String(conversation.workdir).trim())
+    : fileRoot();
+  const pythonSystemGuide = hasPythonTools
+    ? pythonMode === 'global'
+      ? `Python environment for this chat: **Global (system Python)**. \`python__*\` and Python commands in \`shell__run_command\` execute against the global Python interpreter (not a per-chat \`.venv\`).`
+      : `Python environment for this chat: **Per-chat isolated venv** at \`${path.join(pythonWorkdir, '.venv')}\` (created automatically on first use). Prefer \`python__run_python\`, \`python__run_python_file\`, and \`python__install_packages\` (or \`python\` in \`shell__run_command\`). Do not try to bypass the venv; if global Python is truly needed, ask the user to switch Python mode to "Global" in chat settings.`
+    : '';
   let memoryDisabledForChat = false;
   try {
     const dis = conversation.mcp_disabled ? JSON.parse(conversation.mcp_disabled) : [];
@@ -701,6 +715,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   const effectiveExtraSystem = [
     extraSystem,
     memorySystemBlock,
+    pythonSystemGuide,
     hasMinimaxVideo ? videoSystemGuide : '',
     hasVideoAgent ? videoAgentGuide : ''
   ].filter(Boolean).join('\n\n') || undefined;

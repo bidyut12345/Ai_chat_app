@@ -36,15 +36,18 @@ const BASE_POLICY = {
   workdir: DEFAULT_ROOT,
   filesEnabled: true,
   shellEnabled: true,
-  disabledServers: new Set()
+  pythonEnabled: true,
+  pythonEnvMode: 'venv',
+  disabledServers: new Set(),
+  enabledServers: new Set()
 };
 
 const store = new AsyncLocalStorage();
 
 const bool = (v) => (v === undefined || v === null ? true : Number(v) !== 0);
 
-/** Parse the per-chat JSON list of switched-off MCP server names. */
-function disabledServers(raw) {
+/** Parse a per-chat JSON list of MCP server names. */
+function parseServerList(raw) {
   if (!raw) return new Set();
   try {
     const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -56,9 +59,10 @@ function disabledServers(raw) {
 
 /** Turn a conversation row (or partial override) into a normalised policy. */
 export function normalizePolicy(row) {
-  if (!row) return { ...BASE_POLICY, disabledServers: new Set() };
+  if (!row) return { ...BASE_POLICY, disabledServers: new Set(), enabledServers: new Set() };
   const workdir = String(row.workdir || '').trim();
-  const rawDisabled = row.disabledServers instanceof Set ? row.disabledServers : disabledServers(row.mcp_disabled);
+  const rawDisabled = row.disabledServers instanceof Set ? row.disabledServers : parseServerList(row.mcp_disabled);
+  const rawEnabled = row.enabledServers instanceof Set ? row.enabledServers : parseServerList(row.mcp_enabled);
   return {
     approval: (row.approval === 'auto' || row.approval_mode === 'auto') ? 'auto' : 'ask',
     fileAccess: (row.fileAccess === 'full' || row.file_access === 'full') ? 'full' : 'restricted',
@@ -66,7 +70,10 @@ export function normalizePolicy(row) {
     workdir: path.resolve(workdir || DEFAULT_ROOT),
     filesEnabled: bool(row.filesEnabled ?? row.files_enabled),
     shellEnabled: bool(row.shellEnabled ?? row.shell_enabled),
-    disabledServers: rawDisabled
+    pythonEnabled: bool(row.pythonEnabled ?? row.python_enabled),
+    pythonEnvMode: (row.pythonEnvMode === 'global' || row.python_env_mode === 'global') ? 'global' : 'venv',
+    disabledServers: rawDisabled,
+    enabledServers: rawEnabled
   };
 }
 
@@ -104,9 +111,27 @@ export function shellEnabled() {
   return ctx().shellEnabled;
 }
 
+export function pythonEnabled() {
+  return ctx().pythonEnabled;
+}
+
+export function pythonEnvMode() {
+  return ctx().pythonEnvMode;
+}
+
+/** Whether a conversation/explicit policy context is currently active. */
+export function hasPolicyContext() {
+  return store.getStore() != null;
+}
+
 /** Whether the active chat has this MCP server switched on. */
 export function serverEnabled(name) {
   return !ctx().disabledServers.has(String(name));
+}
+
+/** Whether the active chat explicitly enabled this server despite Settings having it off. */
+export function chatEnabledServer(name) {
+  return ctx().enabledServers.has(String(name));
 }
 
 /** The chat's working folder: file root and default shell directory. */
@@ -286,6 +311,59 @@ export function describeCall(qualifiedName, args) {
       return { kind: 'command', title: 'Start a background command', detail: str(a.command), extra: a.cwd ? 'in ' + a.cwd : '' };
     case 'shell__kill_process':
       return { kind: 'command', title: 'Kill a background process', detail: str(a.job_id ?? a.id) };
+    case 'python__run_python': {
+      const envTag = pythonEnvMode() === 'global' ? 'Global Python' : 'Chat .venv';
+      return {
+        kind: 'command',
+        title: `Run Python code (${envTag})`,
+        detail: str(a.code).slice(0, 4000),
+        extra: a.cwd ? `in ${a.cwd}` : ''
+      };
+    }
+    case 'python__run_python_file': {
+      const envTag = pythonEnvMode() === 'global' ? 'Global Python' : 'Chat .venv';
+      return {
+        kind: 'command',
+        title: `Run Python file (${envTag})`,
+        detail: str(a.path),
+        extra: [Array.isArray(a.args) && a.args.length ? `args: ${a.args.join(' ')}` : '', a.cwd ? `in ${a.cwd}` : ''].filter(Boolean).join(' · ')
+      };
+    }
+    case 'python__install_packages': {
+      const envTag = pythonEnvMode() === 'global' ? 'Global Python' : 'Chat .venv';
+      const detail = [
+        Array.isArray(a.packages) ? a.packages.join(', ') : '',
+        a.requirements ? `-r ${str(a.requirements)}` : ''
+      ].filter(Boolean).join(' ');
+      return {
+        kind: 'command',
+        title: `Install Python packages (${envTag})`,
+        detail,
+        extra: a.upgrade ? '--upgrade' : ''
+      };
+    }
+    case 'python__uninstall_packages': {
+      const envTag = pythonEnvMode() === 'global' ? 'Global Python' : 'Chat .venv';
+      return {
+        kind: 'command',
+        title: `Uninstall Python packages (${envTag})`,
+        detail: Array.isArray(a.packages) ? a.packages.join(', ') : ''
+      };
+    }
+    case 'python__create_venv':
+      return {
+        kind: 'command',
+        title: 'Create per-chat Python .venv',
+        detail: Array.isArray(a.packages) && a.packages.length ? `packages: ${a.packages.join(', ')}` : path.join(fileRoot(), '.venv'),
+        extra: a.system_site_packages ? '--system-site-packages' : ''
+      };
+    case 'python__reset_venv':
+      return {
+        kind: 'command',
+        title: 'Reset per-chat Python .venv',
+        detail: path.join(fileRoot(), '.venv'),
+        extra: a.system_site_packages ? '--system-site-packages' : ''
+      };
     case 'files__write_file':
       return {
         kind: 'file',
@@ -327,8 +405,19 @@ export function describeCall(qualifiedName, args) {
     case 'windows__clipboard_set':
       return { kind: 'input', title: 'Replace the clipboard', detail: str(a.text).slice(0, 400) };
     case 'chrome__open':
-    case 'edge__open':
+    case 'edge__open': {
+      const profile = str(a.profile).trim();
+      if (a.attach === true && profile) {
+        return { kind: 'browser', title: 'Open & attach signed-in browser profile', detail: str(a.url) || '(start page)', extra: `profile ${profile}` };
+      }
+      if (a.attach === true) {
+        return { kind: 'browser', title: 'Attach to running signed-in browser', detail: str(a.url) || '(current tabs)' };
+      }
+      if (profile) {
+        return { kind: 'browser', title: 'Open signed-in browser profile', detail: str(a.url) || '(start page)', extra: `profile ${profile}` };
+      }
       return { kind: 'browser', title: 'Start the browser', detail: str(a.url) || '(no page)' };
+    }
     case 'chrome__navigate':
     case 'edge__navigate':
       return { kind: 'browser', title: 'Open a page', detail: str(a.url) };
@@ -347,6 +436,22 @@ export function describeCall(qualifiedName, args) {
     case 'chrome__close_page':
     case 'edge__close_page':
       return { kind: 'browser', title: 'Close a tab', detail: str(a.page_id) || '(current tab)' };
+    case 'chrome__upload_youtube_video': {
+      const vis = str(a.visibility || 'private').toLowerCase() || 'private';
+      const prof = str(a.profile).trim();
+      const extraParts = [
+        `visibility: ${vis}`,
+        a.save_as_draft ? 'draft only' : '',
+        prof ? `profile: ${prof}` : 'will prompt to select Chrome profile'
+      ].filter(Boolean);
+      return {
+        kind: 'browser',
+        title: `Upload video to YouTube (${vis})`,
+        detail: str(a.title) || str(a.path),
+        extra: extraParts.join(' · '),
+        body: a.path ? `File: ${str(a.path)}${a.description ? `\n\n${str(a.description).slice(0, 1000)}` : ''}` : ''
+      };
+    }
     case 'qwen_image__generate_image':
       return { kind: 'file', title: 'Generate an image (Qwen-Image-2.1)', detail: str(a.prompt).slice(0, 300), extra: imageCallExtra(a) };
     case 'qwen_image__edit_image': {
@@ -523,6 +628,58 @@ export function describeCall(qualifiedName, args) {
         extra: count ? `${count} clip(s)` : ''
       };
     }
+    case 'maya2_tts__list_voices':
+      return { kind: 'file', title: 'List Maya2-Native voices and languages', detail: '' };
+    case 'maya2_tts__speak': {
+      const parts = [a.voice || a.speaker || 'Ahana', a.language || 'en'];
+      return {
+        kind: 'file',
+        title: 'Synthesize speech (Maya2-Native TTS)',
+        detail: str(a.text).slice(0, 300),
+        extra: parts.filter(Boolean).join(' · ')
+      };
+    }
+    case 'maya2_tts__clone_voice':
+      return {
+        kind: 'file',
+        title: 'Clone voice & speak (Maya2-Native TTS)',
+        detail: str(a.text).slice(0, 300),
+        extra: [str(a.reference_audio), a.language || 'en'].filter(Boolean).join(' · ')
+      };
+    case 'maya2_tts__speak_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : 0;
+      return {
+        kind: 'file',
+        title: `Synthesize batch of ${count} speech clip${count === 1 ? '' : 's'} (Maya2-Native)`,
+        detail: count ? str(a.items[0]?.text).slice(0, 220) : '',
+        extra: count ? `${count} clip(s)` : ''
+      };
+    }
+    case 'acemusic__get_status':
+      return { kind: 'file', title: 'Check ACE-Music V1 status', detail: '' };
+    case 'acemusic__generate_music': {
+      const parts = [];
+      if (a.instrumental === true || !str(a.lyrics).trim()) parts.push('instrumental');
+      else parts.push('with lyrics');
+      if (a.duration ?? a.duration_seconds) parts.push(`${a.duration ?? a.duration_seconds}s`);
+      if (a.bpm) parts.push(`${a.bpm} BPM`);
+      if (a.language && a.language !== 'auto') parts.push(a.language);
+      return {
+        kind: 'file',
+        title: 'Generate music (ACE-Music V1)',
+        detail: str(a.prompt || a.style || a.instructions || a.lyrics).slice(0, 300),
+        extra: parts.join(' · ')
+      };
+    }
+    case 'acemusic__generate_music_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : 0;
+      return {
+        kind: 'file',
+        title: `Generate batch of ${count} music track${count === 1 ? '' : 's'} (ACE-Music V1)`,
+        detail: count ? str(a.items[0]?.prompt || a.items[0]?.style || a.items[0]?.lyrics).slice(0, 220) : '',
+        extra: count ? `${count} track(s)` : ''
+      };
+    }
     case 'qwen3_asr__transcribe_audio':
       return {
         kind: 'file',
@@ -638,6 +795,8 @@ export function policySnapshot(conversation) {
     workdir: fileRoot(),
     files_enabled: filesEnabled(),
     shell_enabled: shellEnabled(),
+    python_enabled: pythonEnabled(),
+    python_env_mode: pythonEnvMode(),
     shell_timeout_seconds: Math.round(shellTimeoutMs() / 1000),
     default_workdir: aitempRoot()
   }));

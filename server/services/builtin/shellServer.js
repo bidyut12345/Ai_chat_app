@@ -10,7 +10,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveCwd, shellTimeoutMs, PolicyError } from './policy.js';
+import { resolveCwd, shellCwd, shellTimeoutMs, pythonEnvMode, PolicyError } from './policy.js';
+import { prepareShellEnvForPython, shellCommandUsesPython } from './pythonEnv.js';
 
 const OUTPUT_CAP = 120000;
 const JOB_BUFFER = 200000;
@@ -85,8 +86,20 @@ export const shellTools = [
         shellArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', tempFile];
       }
 
+      const pyEnv = await prepareShellEnvForPython(command, { mode: pythonEnvMode(), workdir: shellCwd() });
+
+      const isCmd = IS_WINDOWS && exe === 'cmd.exe';
+      const spawnArgs = shellInfo.isPowerShell
+        ? shellArgs
+        : [...shellArgs, isCmd ? `"${command}"` : command];
+
       return await new Promise((resolve) => {
-        const child = spawn(exe, [...shellArgs, ...(shellInfo.isPowerShell ? [] : [command])], { cwd, windowsHide: true, env: process.env });
+        const child = spawn(exe, spawnArgs, {
+          cwd,
+          windowsHide: true,
+          ...(isCmd ? { windowsVerbatimArguments: true } : {}),
+          env: pyEnv.env
+        });
         let stdout = '';
         let stderr = '';
         let timedOut = false;
@@ -141,6 +154,14 @@ export const shellTools = [
             `shell: ${exe}`,
             spawnError ? `error: ${spawnError.message}` : `exit: ${code}${signal ? ` (signal ${signal})` : ''}`
           ];
+          if (pyEnv.venvDir && shellCommandUsesPython(command)) {
+            parts.push(`python_env: venv (${pyEnv.venvDir})${pyEnv.created ? ' [created]' : ''}`);
+          } else if (pyEnv.mode === 'global' && shellCommandUsesPython(command)) {
+            parts.push('python_env: global');
+          }
+          if (pyEnv.warning && shellCommandUsesPython(command)) {
+            parts.push(`python_env_warning: ${pyEnv.warning}`);
+          }
           if (stdoutTruncated || stderrTruncated) parts.push('[output truncated: exceeded max_output_bytes]');
           if (stdout.trim()) parts.push(`--- stdout ---\n${tail(stdout.trimEnd(), maxBytes)}`);
           if (stderr.trim()) parts.push(`--- stderr ---\n${tail(stderr.trimEnd(), maxBytes)}`);
@@ -172,8 +193,15 @@ export const shellTools = [
       if (!command) throw new PolicyError('command is required');
       const cwd = resolveCwd(args.cwd);
       const { exe, args: shellArgs } = pickShell(args.shell);
+      const isCmd = IS_WINDOWS && exe === 'cmd.exe';
+      const pyEnv = await prepareShellEnvForPython(command, { mode: pythonEnvMode(), workdir: shellCwd() });
       const id = crypto.randomBytes(4).toString('hex');
-      const child = spawn(exe, [...shellArgs, command], { cwd, windowsHide: true, env: process.env });
+      const child = spawn(exe, [...shellArgs, isCmd ? `"${command}"` : command], {
+        cwd,
+        windowsHide: true,
+        ...(isCmd ? { windowsVerbatimArguments: true } : {}),
+        env: pyEnv.env
+      });
 
       const job = { id, command, cwd, child, output: '', startedAt: Date.now(), exited: false, exitCode: null, signal: null };
       jobs.set(id, job);
@@ -269,7 +297,7 @@ export const shellTools = [
   }
 ];
 
-function killTree(child) {
+export function killTree(child) {
   if (!child || child.pid == null) return;
   try {
     if (IS_WINDOWS) {

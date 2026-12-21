@@ -9,6 +9,7 @@
 import { createBuiltinServer } from './factory.js';
 import { fileTools } from './filesServer.js';
 import { shellTools, stopAllJobs } from './shellServer.js';
+import { pythonTools, stopAllPythonProcesses } from './pythonServer.js';
 import { windowsTools } from './windowsServer.js';
 import { browserTools } from './browserServer.js';
 import { subagentTools } from './subagentServer.js';
@@ -17,10 +18,13 @@ import { imageTools, stopImageServer } from './imageServer.js';
 import { videoTools } from './videoServer.js';
 import { videoAgentTools } from './videoAgentServer.js';
 import { ttsTools, stopTtsServer } from './ttsServer.js';
+import { maya2TtsTools, stopMaya2TtsServer } from './maya2TtsServer.js';
+import { aceMusicTools, stopAceMusicServer } from './aceMusicServer.js';
 import { asrTools, stopAsrServer } from './asrServer.js';
 import { memoryTools } from './memoryServer.js';
 import { backgroundTasks } from '../backgroundTasks.js';
 import { stopBrowsers } from './cdp.js';
+import { stopGpuChild } from './gpuMedia.js';
 
 export const BUILTIN_SERVERS = {
   files: {
@@ -35,6 +39,12 @@ export const BUILTIN_SERVERS = {
     description: 'Run shell commands in the foreground or background. Honours the working folder and shell access set for the chat.',
     tools: shellTools
   },
+  python: {
+    label: 'Built-in Python tools',
+    version: '1.0.0',
+    description: 'Run Python code, scripts, and pip packages in an isolated per-chat virtual environment (.venv) by default, or in the global Python interpreter when switched to Global.',
+    tools: pythonTools
+  },
   windows: {
     label: 'Built-in Windows automation',
     version: '1.0.0',
@@ -44,7 +54,7 @@ export const BUILTIN_SERVERS = {
   chrome: {
     label: 'Built-in Chrome automation',
     version: '1.0.0',
-    description: 'Drive Google Chrome with its own profile: open pages, read text, click, fill forms, run JS and take screenshots.',
+    description: 'Drive Google Chrome with its own automation profile, or open your signed-in Chrome profiles (and attach via chrome://inspect/#remote-debugging): list profiles, upload videos to YouTube (asks which profile to use), open pages, read text, click, fill forms, run JS and take screenshots.',
     tools: browserTools('chrome')
   },
   edge: {
@@ -89,6 +99,18 @@ export const BUILTIN_SERVERS = {
     description: 'Generate speech with Qwen3-TTS (CustomVoice speakers with style instructions, VoiceDesign from natural-language descriptions, and Base voice cloning from reference audio). Runs alongside the LLM server.',
     tools: ttsTools
   },
+  maya2_tts: {
+    label: 'Built-in Maya2-Native multilingual TTS',
+    version: '1.0.0',
+    description: 'Generate speech in 12 languages (English + 11 Indian languages) with 20 built-in voices or zero-shot voice cloning using Maya2-Native. Closes the LLM server during generation and restarts it afterwards.',
+    tools: maya2TtsTools
+  },
+  acemusic: {
+    label: 'Built-in ACE-Music V1 music generation',
+    version: '1.0.0',
+    description: 'Generate full songs (with lyrics) and instrumental music tracks using ACE-Music V1 Flash via gufo. Closes the LLM server during generation and restarts it afterwards.',
+    tools: aceMusicTools
+  },
   qwen3_asr: {
     label: 'Built-in Qwen3-ASR speech-to-text',
     version: '1.0.0',
@@ -118,9 +140,13 @@ export function createBuiltinTransport(key) {
 
 export function stopAllBuiltin() {
   stopAllJobs();
+  stopAllPythonProcesses();
   backgroundTasks.stopAllTasks();
   stopBrowsers();
+  stopGpuChild();
   stopImageServer();
   stopTtsServer();
+  stopMaya2TtsServer();
+  stopAceMusicServer();
   stopAsrServer();
 }

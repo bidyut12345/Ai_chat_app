@@ -15,9 +15,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { db } from '../db.js';
 import { createBuiltinTransport, stopAllBuiltin } from './builtin/index.js';
-import { normalizePolicy, serverEnabled } from './builtin/policy.js';
+import { normalizePolicy, serverEnabled, hasPolicyContext, chatEnabledServer } from './builtin/policy.js';
 
 const runtime = new Map(); // name -> { client, tools, status, error }
+const connecting = new Map(); // name -> in-flight Promise
 
 function parseJson(v, fallback) {
   try {
@@ -60,11 +61,11 @@ async function connectRow(row) {
   const { transport, ready } = buildTransport(row);
   client.onclose = () => {
     const entry = runtime.get(row.name);
-    if (entry) {
+    if (entry && entry.client === client) {
       entry.status = 'disconnected';
       entry.tools = [];
+      runtime.delete(row.name);
     }
-    runtime.delete(row.name);
   };
   if (ready) await ready;
   await client.connect(transport);
@@ -90,20 +91,103 @@ async function connectRow(row) {
 }
 
 export async function connectServer(row) {
-  const existing = runtime.get(row.name);
-  if (existing) await disconnectServer(row.name).catch(() => {});
-  try {
-    const tools = await connectRow(row);
-    return { name: row.name, status: 'connected', toolCount: tools.length };
-  } catch (e) {
-    runtime.set(row.name, {
-      name: row.name,
-      client: null,
-      tools: [],
-      status: 'error',
-      error: e.message
-    });
-    throw e;
+  const inflight = connecting.get(row.name);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const existing = runtime.get(row.name);
+    if (existing) await disconnectServer(row.name).catch(() => {});
+    try {
+      const tools = await connectRow(row);
+      return { name: row.name, status: 'connected', toolCount: tools.length };
+    } catch (e) {
+      runtime.set(row.name, {
+        name: row.name,
+        client: null,
+        tools: [],
+        status: 'error',
+        error: e.message
+      });
+      throw e;
+    }
+  })().finally(() => {
+    connecting.delete(row.name);
+  });
+  connecting.set(row.name, p);
+  return p;
+}
+
+/** Whether a server is globally switched on in Settings (`mcp_servers.enabled = 1`). */
+export function isServerGloballyEnabled(name) {
+  const row = db.prepare('SELECT enabled FROM mcp_servers WHERE name = ?').get(name);
+  return !!(row && row.enabled);
+}
+
+/** Count conversations that explicitly enable each server via `mcp_enabled`. */
+function chatOverrideCounts() {
+  const counts = new Map();
+  const rows = db.prepare("SELECT mcp_enabled FROM conversations WHERE mcp_enabled IS NOT NULL AND mcp_enabled != ''").all();
+  for (const r of rows) {
+    let list;
+    try { list = JSON.parse(r.mcp_enabled); } catch { continue; }
+    if (!Array.isArray(list)) continue;
+    for (const name of new Set(list.map(String))) {
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
+/** How many conversations currently enable `name` despite Settings having it off. */
+export function countChatsEnablingServer(name) {
+  return chatOverrideCounts().get(String(name)) || 0;
+}
+
+/** Ensure one configured server is connected (used for per-chat overrides of Settings-off servers). */
+export async function ensureServerConnected(name) {
+  const existing = runtime.get(name);
+  if (existing && existing.status === 'connected' && existing.client) {
+    return { name, status: 'connected', toolCount: existing.tools.length };
+  }
+  const row = db.prepare('SELECT * FROM mcp_servers WHERE name = ?').get(name);
+  if (!row) throw new Error(`Unknown MCP server "${name}"`);
+  return connectServer(row);
+}
+
+/** Ensure every server explicitly enabled for `conversation` is connected. */
+export async function ensureChatServersConnected(conversation) {
+  if (!conversation) return;
+  const policy = normalizePolicy(conversation);
+  for (const name of policy.enabledServers) {
+    if (policy.disabledServers.has(name)) continue;
+    if (name === 'files' && !policy.filesEnabled) continue;
+    if (name === 'shell' && !policy.shellEnabled) continue;
+    if (name === 'python' && !policy.pythonEnabled) continue;
+    try {
+      await ensureServerConnected(name);
+    } catch (e) {
+      console.warn(`[mcp] failed to connect per-chat server "${name}": ${e.message}`);
+    }
+  }
+}
+
+/** Disconnect a Settings-disabled server once no conversation enables it anymore. */
+export async function disconnectIfUnused(name) {
+  if (isServerGloballyEnabled(name)) return false;
+  if (countChatsEnablingServer(name) > 0) return false;
+  await disconnectServer(name);
+  return true;
+}
+
+/** Remove (or rename) a server name inside every conversation's `mcp_enabled` list. */
+export function updateServerInChatOverrides(oldName, newName = null) {
+  const rows = db.prepare("SELECT id, mcp_enabled FROM conversations WHERE mcp_enabled IS NOT NULL AND mcp_enabled != ''").all();
+  const upd = db.prepare('UPDATE conversations SET mcp_enabled = ? WHERE id = ?');
+  for (const r of rows) {
+    let list;
+    try { list = JSON.parse(r.mcp_enabled); } catch { continue; }
+    if (!Array.isArray(list) || !list.includes(oldName)) continue;
+    const next = [...new Set(list.flatMap((n) => (n === oldName ? (newName ? [newName] : []) : [n])))];
+    upd.run(next.length ? JSON.stringify(next) : null, r.id);
   }
 }
 
@@ -142,9 +226,12 @@ export async function connectAll() {
  */
 export function statusList({ includeSecrets = false } = {}) {
   const rows = db.prepare('SELECT * FROM mcp_servers ORDER BY name').all();
+  const counts = includeSecrets ? chatOverrideCounts() : null;
   return rows.map((r) => {
     const entry = runtime.get(r.name);
-    return {
+    const exposeLive = !!r.enabled || includeSecrets;
+    const liveStatus = exposeLive ? (entry ? entry.status : 'disconnected') : 'disconnected';
+    const out = {
       id: r.id,
       name: r.name,
       transport: r.transport,
@@ -158,24 +245,37 @@ export function statusList({ includeSecrets = false } = {}) {
       env: includeSecrets ? parseJson(r.env, {}) || {} : {},
       headers: includeSecrets ? parseJson(r.headers, {}) || {} : {},
       status: !r.enabled ? 'disabled' : entry ? entry.status : 'disconnected',
-      error: entry?.error || null,
-      tools: entry?.tools || []
+      live_status: liveStatus,
+      error: exposeLive ? (entry?.error || null) : null,
+      tools: exposeLive ? (entry?.tools || []) : []
     };
+    if (includeSecrets) out.active_chat_count = counts.get(r.name) || 0;
+    return out;
   });
 }
 
 /**
  * All tools from all connected servers, namespaced and in MCP shape.
- * Pass the conversation to hide the built-in tool sets it has switched off.
+ * Pass the conversation to honour its per-chat switches (including servers
+ * disabled in Settings that this chat explicitly turned on via `mcp_enabled`).
  */
-export function allTools(conversation) {
+export function allTools(conversation, { ignoreChatDisabled = false } = {}) {
   const policy = conversation ? normalizePolicy(conversation) : null;
+  const globallyEnabled = new Set(
+    db.prepare('SELECT name FROM mcp_servers WHERE enabled = 1').all().map((r) => r.name)
+  );
   const out = [];
   for (const entry of runtime.values()) {
     if (entry.status !== 'connected') continue;
-    if (policy && policy.disabledServers.has(entry.name)) continue;
-    if (policy && entry.builtinKey === 'files' && !policy.filesEnabled) continue;
-    if (policy && entry.builtinKey === 'shell' && !policy.shellEnabled) continue;
+    const onGlobally = globallyEnabled.has(entry.name);
+    const onForChat = policy ? policy.enabledServers.has(entry.name) : false;
+    if (!onGlobally && !onForChat) continue;
+    if (policy && !ignoreChatDisabled) {
+      if (policy.disabledServers.has(entry.name)) continue;
+      if (entry.builtinKey === 'files' && !policy.filesEnabled) continue;
+      if (entry.builtinKey === 'shell' && !policy.shellEnabled) continue;
+      if (entry.builtinKey === 'python' && !policy.pythonEnabled) continue;
+    }
     for (const t of entry.tools) {
       out.push({
         ...t,
@@ -205,10 +305,13 @@ export async function callTool(qualifiedName, args, timeoutMs = 60000, signal = 
   if (!entry || entry.status !== 'connected' || !entry.client) {
     throw new Error(`MCP server "${server}" is not connected`);
   }
-  // A chat can switch a server off: never run a tool it should not see, even
-  // if the model echoes a name from an earlier turn.
+  // A chat can switch a server off, or only enable a Settings-off server for
+  // itself: never run a tool it should not see, even if echoed from history.
   if (!serverEnabled(server)) {
     throw new Error(`MCP server "${server}" is disabled for this chat`);
+  }
+  if (hasPolicyContext() && !isServerGloballyEnabled(server) && !chatEnabledServer(server)) {
+    throw new Error(`MCP server "${server}" is switched off in Settings and not enabled for this chat`);
   }
   if (signal?.aborted) { const e = new Error('cancelled'); e.name = 'AbortError'; throw e; }
   // SDK signature: callTool(params, resultSchema = CallToolResultSchema, options)

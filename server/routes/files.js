@@ -53,6 +53,17 @@ const VIDEO_MIME = {
   '.mkv': 'video/x-matroska'
 };
 const VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|mkv)$/i;
+const AUDIO_MIME = {
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/opus',
+  '.weba': 'audio/webm'
+};
 function entryOf(dir, name) {
   const full = path.join(dir, name);
   try {
@@ -289,10 +300,12 @@ conversationFsRouter.get('/raw', async (req, res) => {
     const ext = path.extname(abs).toLowerCase();
     const imageMime = IMAGE_MIME[ext];
     const videoMime = VIDEO_MIME[ext];
-    if (videoMime && req.query.download !== '1') {
+    const audioMime = AUDIO_MIME[ext];
+    const streamMime = videoMime || audioMime;
+    if (streamMime && req.query.download !== '1') {
       const total = st.size;
       const range = req.headers.range;
-      res.setHeader('Content-Type', videoMime);
+      res.setHeader('Content-Type', streamMime);
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
       if (range) {
@@ -329,7 +342,7 @@ conversationFsRouter.get('/raw', async (req, res) => {
       await fsp.readFile(abs).then((buf) => res.end(buf));
       return undefined;
     }
-    res.setHeader('Content-Type', imageMime || videoMime || 'application/octet-stream');
+    res.setHeader('Content-Type', imageMime || videoMime || audioMime || 'application/octet-stream');
     res.setHeader('Content-Length', String(st.size));
     res.setHeader(
       'Content-Disposition',
@@ -460,7 +473,7 @@ conversationFsRouter.post('/attach-server', async (req, res) => {
 
     const ext = path.extname(resolvedSrc).toLowerCase();
     const isImage = !!IMAGE_MIME[ext];
-    const mime = IMAGE_MIME[ext] || VIDEO_MIME[ext] || 'application/octet-stream';
+    const mime = IMAGE_MIME[ext] || VIDEO_MIME[ext] || AUDIO_MIME[ext] || 'application/octet-stream';
 
     let destAbs = resolvedSrc;
     let copied = false;

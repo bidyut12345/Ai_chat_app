@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import { db, syncDefaultChatWorkdir } from '../db.js';
 import { sseInit } from '../sse.js';
@@ -7,10 +9,42 @@ import { compressNow, normalizeCompactLevel, contextStatus } from '../services/c
 import { startRun, subscribe, stopRun, cancelToolCall, activeRuns, addSteering } from '../services/runManager.js';
 import { requestBatchPause, getVideoBatchStatus } from '../services/builtin/videoServer.js';
 import { inspectGufoLlmState, ensureLlmReady } from '../services/builtin/gpuMedia.js';
+import { runWithPolicy, resolvePath } from '../services/builtin/policy.js';
 
 const router = Router();
 
-/** Build the effective config for a turn: global settings, then chat overrides. */
+/**
+ * Validate and normalize user-attached file entries against this conversation's
+ * policy so persisted user messages can render inline chips/players safely.
+ */
+function sanitizeUserAttachedFiles(conversation, rawFiles) {
+  if (!Array.isArray(rawFiles) || !rawFiles.length) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawFiles.slice(0, 20)) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    if (!rawPath || typeof rawPath !== 'string') continue;
+    try {
+      const abs = runWithPolicy(conversation, () => resolvePath(rawPath, { mustExist: true }));
+      if (seen.has(abs)) continue;
+      const st = fs.statSync(abs);
+      if (!st.isFile()) continue;
+      seen.add(abs);
+      out.push({
+        path: abs,
+        name: path.basename(abs),
+        dir: false,
+        size: st.size,
+        mtime: st.mtime.toISOString()
+      });
+    } catch {
+      /* ignore invalid or out-of-policy paths */
+    }
+  }
+  return out;
+}
+
+/** Build the effective config for a turn: global settings, then request/chat overrides. */
 function turnConfig(conversation, body) {
   const cfg = runtimeConfig({
     model: body?.model,
@@ -18,7 +52,6 @@ function turnConfig(conversation, body) {
     maxTokens: body?.max_tokens,
     reasoningEffort: body?.reasoning_effort
   });
-  if (conversation.model) cfg.model = conversation.model;
   if (conversation.reasoning_effort) cfg.reasoningEffort = conversation.reasoning_effort;
   return cfg;
 }
@@ -29,6 +62,7 @@ function turnConfig(conversation, body) {
  *   conversation_id: number,
  *   content?: string,          // user message text (omit when regenerate=true)
  *   image_url?: string,        // optional image for vision-capable servers
+ *   files?: Array<{path}>,     // optional workspace files attached to the user message
  *   regenerate?: boolean,      // drop the last assistant reply and re-answer
  *   continue?: boolean,        // continue the last assistant reply without a new user turn
  *   use_tools?: boolean,       // expose connected MCP tools (default true)
@@ -42,7 +76,7 @@ function turnConfig(conversation, body) {
  * connection never stops the generation.
  */
 router.post('/', async (req, res) => {
-  const { conversation_id, content, image_url, regenerate = false, continue: cont = false, use_tools = true, extra_system } = req.body || {};
+  const { conversation_id, content, image_url, files, regenerate = false, continue: cont = false, use_tools = true, extra_system } = req.body || {};
 
   const conversation = loadConversation(Number(conversation_id));
   if (!conversation || conversation.user_id !== req.user.id) {
@@ -100,15 +134,14 @@ router.post('/', async (req, res) => {
     }
   } else if (!cont) {
     const text = String(content ?? '').trim();
-    if (!text && !image_url) {
+    const userFiles = sanitizeUserAttachedFiles(conversation, files);
+    const userFilesJson = userFiles.length ? JSON.stringify(userFiles) : null;
+    if (!text && !image_url && !userFiles.length) {
       return res.status(400).json({ error: 'content is required' });
     }
-    const info = db.prepare('INSERT INTO messages (conversation_id, role, content, image_url) VALUES (?, ?, ?, ?)').run(
-      conversation.id,
-      'user',
-      text,
-      image_url || null
-    );
+    const info = db
+      .prepare('INSERT INTO messages (conversation_id, role, content, image_url, files) VALUES (?, ?, ?, ?, ?)')
+      .run(conversation.id, 'user', text, image_url || null, userFilesJson);
     turnMessageId = Number(info.lastInsertRowid);
     userMessage = db
       .prepare(
@@ -241,10 +274,11 @@ router.post('/stop-tool', (req, res) => {
 
 /**
  * POST /api/chat/video-batch/pause { conversation_id, call_id?, mode: 'now' | 'after_current' | 'resume' }
- * Pause an active process_video_batch run for this chat:
- * - 'now': stops the current video generation immediately, preserves remaining queued items, and restarts the LLM.
- * - 'after_current': lets gufo finish the current video untouched, then stops gufo and restarts the LLM.
- * - 'resume': clears a pending 'after_current' pause before the active clip completes.
+ * Pause or resume an active MiniMax H3 video generation (`process_video_batch`,
+ * `generate_video`, or `edit_video`) without ending the tool call:
+ * - 'now': pauses the active job in gufo (`POST /v1/videos/:id/pause`) and waits for 'resume'.
+ * - 'after_current': lets gufo finish the current video, starts the LLM server, and waits for 'resume' before starting the next video.
+ * - 'resume': resumes a paused run (or clears a queued 'after_current' pause).
  */
 router.post('/video-batch/pause', (req, res) => {
   const id = Number(req.body?.conversation_id);

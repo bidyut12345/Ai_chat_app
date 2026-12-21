@@ -134,11 +134,19 @@ router.put('/:id', requireAdmin, async (req, res) => {
     const toggled = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id);
     let connect = { status: 'disabled' };
     if (toggled.enabled) {
+      mcp.updateServerInChatOverrides(toggled.name, null);
       try {
         await mcp.connectServer(toggled);
         connect = { status: 'connected' };
       } catch (e) {
         connect = { status: 'error', error: e.message };
+      }
+    } else if (!row.enabled && mcp.countChatsEnablingServer(toggled.name) > 0) {
+      try {
+        await mcp.connectServer(toggled);
+        connect = { status: 'disabled', live_status: 'connected' };
+      } catch (e) {
+        connect = { status: 'disabled', live_status: 'error', error: e.message };
       }
     }
     return res.json({ ...shape(toggled), connect });
@@ -164,15 +172,26 @@ router.put('/:id', requireAdmin, async (req, res) => {
     if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: `a server named "${next.name}" already exists` });
     throw e;
   }
+  if (next.name !== row.name) {
+    mcp.updateServerInChatOverrides(row.name, next.name);
+  }
   await mcp.disconnectServer(row.name);
   const updated = db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id);
   let connect = { status: 'disabled' };
   if (updated.enabled) {
+    mcp.updateServerInChatOverrides(updated.name, null);
     try {
       await mcp.connectServer(updated);
       connect = { status: 'connected' };
     } catch (e) {
       connect = { status: 'error', error: e.message };
+    }
+  } else if (!row.enabled && mcp.countChatsEnablingServer(updated.name) > 0) {
+    try {
+      await mcp.connectServer(updated);
+      connect = { status: 'disabled', live_status: 'connected' };
+    } catch (e) {
+      connect = { status: 'disabled', live_status: 'error', error: e.message };
     }
   }
   res.json({ ...shape(updated), connect });
@@ -239,6 +258,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
   }
   await mcp.disconnectServer(row.name);
   db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(row.id);
+  mcp.updateServerInChatOverrides(row.name, null);
   res.json({ ok: true });
 });
 

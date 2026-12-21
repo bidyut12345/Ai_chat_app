@@ -320,6 +320,23 @@ async function main() {
       fresh?.shell_enabled === 1,
     JSON.stringify(fresh)
   );
+  // Special characters and whitespace in auto-created chat folder names become underscores.
+  const specialChat = (await api('/conversations', { method: 'POST', body: { title: 'My: Cool/Chat? (v2.1) & notes!' } })).data;
+  const expectedSpecialDir = path.join(tmp, 'aitemp', `${specialChat?.id} - My_Cool_Chat_v2_1_notes`);
+  check(
+    'auto-created chat folder replaces special characters with underscores',
+    specialChat?.workdir === expectedSpecialDir && fs.existsSync(expectedSpecialDir),
+    JSON.stringify(specialChat)
+  );
+  const symOnlyChat = (await api('/conversations', { method: 'POST', body: { title: '???***!!!' } })).data;
+  const expectedSymDir = path.join(tmp, 'aitemp', `${symOnlyChat?.id}`);
+  check(
+    'auto-created chat folder falls back to <id> when title is only special characters',
+    symOnlyChat?.workdir === expectedSymDir && fs.existsSync(expectedSymDir),
+    JSON.stringify(symOnlyChat)
+  );
+  await api(`/conversations/${specialChat.id}`, { method: 'DELETE' });
+  await api(`/conversations/${symOnlyChat.id}`, { method: 'DELETE' });
   // Renaming the chat manually does NOT rename the folder after initial creation / AI auto-naming.
   fs.writeFileSync(path.join(expectedDir, 'keep.txt'), 'kept');
   const renamed = (await api(`/conversations/${fresh.id}`, { method: 'PATCH', body: { title: 'My: Cool/Chat?' } })).data;

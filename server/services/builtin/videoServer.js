@@ -637,6 +637,27 @@ function httpDelete(port, apiPath) {
   });
 }
 
+function httpPostEmpty(port, apiPath, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: '127.0.0.1', port, path: apiPath, method: 'POST', headers: { 'Content-Length': 0 } },
+      (res) => {
+        const chunks = [];
+        res.on('data', (d) => chunks.push(d));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({ status: res.statusCode || 0, text, json });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`POST ${apiPath} timed out`)));
+    req.end();
+  });
+}
+
 function httpPost(port, apiPath, headers, body) {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -714,10 +735,62 @@ export async function submitVideoJob(port, { payload, files }, reporter = null) 
   return job.id;
 }
 
-export async function pollVideoJob(port, jobId, child, reporter = null) {
+function resolveResume(ctrl) {
+  const w = ctrl?.resumeWaiter;
+  if (w) {
+    ctrl.resumeWaiter = null;
+    w.resolve();
+  }
+}
+
+function waitForResume(ctrl, signal = null, child = null) {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  if (child && child.exitCode !== null) {
+    return Promise.reject(new Error(`gufo video server exited unexpectedly while paused (code ${child.exitCode}).`));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (ctrl?.resumeWaiter?.resolve === finishOk) ctrl.resumeWaiter = null;
+      signal?.removeEventListener('abort', onAbort);
+      child?.off('exit', onChildExit);
+    };
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => finishErr(makeAbortError());
+    const onChildExit = (code) => {
+      finishErr(new Error(`gufo video server exited unexpectedly while paused (code ${code ?? 'unknown'}).`));
+    };
+    ctrl.resumeWaiter = { resolve: finishOk, reject: finishErr };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child?.on('exit', onChildExit);
+  });
+}
+
+export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = null) {
   const pollPath = `/v1/videos/${encodeURIComponent(jobId)}`;
+  const pausePath = `${pollPath}/pause`;
+  const resumePath = `${pollPath}/resume`;
   const startedAt = Date.now();
   let lastLogSig = '';
+  let pauseSent = false;
+  if (ctrl) {
+    ctrl.port = port;
+    ctrl.jobId = jobId;
+    ctrl.child = child;
+    ctrl.pauseSent = false;
+  }
+
   while (true) {
     if (reporter?.signal?.aborted) {
       reporter.log(`[video] Cancelling job ${jobId}…`);
@@ -727,6 +800,24 @@ export async function pollVideoJob(port, jobId, child, reporter = null) {
     if (child && child.exitCode !== null) {
       throw new Error(`gufo video server exited unexpectedly during job ${jobId} (code ${child.exitCode}).`);
     }
+
+    if (ctrl?.pauseMode === 'now' && !pauseSent && !ctrl.pauseSent) {
+      pauseSent = true;
+      ctrl.pauseSent = true;
+      try {
+        const pr = await httpPostEmpty(port, pausePath);
+        if (pr.status < 200 || pr.status >= 300) {
+          reporter?.log(`[video] Pause request returned HTTP ${pr.status}: ${pr.text.slice(0, 200)}`);
+          pauseSent = false;
+          ctrl.pauseSent = false;
+        }
+      } catch (err) {
+        reporter?.log(`[video] Pause request error: ${err.message}`);
+        pauseSent = false;
+        ctrl.pauseSent = false;
+      }
+    }
+
     const { status, text, json } = await httpGetJson(port, pollPath);
     if (status < 200 || status >= 300) throw errorFromResponse(status, text);
 
@@ -744,6 +835,71 @@ export async function pollVideoJob(port, jobId, child, reporter = null) {
       lastLogSig = sig;
       reporter?.log(`[video] ${jobId}: ${stageLabel} (${pct}%)`);
     }
+
+    if (jobStatus === 'paused') {
+      if (ctrl?.pauseMode === 'now') {
+        ctrl.pauseState = 'paused_gufo';
+        reporter?.log(`[video] Job ${jobId} paused in gufo engine at ${stageLabel} (${pct}%). Waiting for Resume…`);
+        reporter?.progress({
+          phase: 'paused',
+          progress: pct,
+          status: `Paused in gufo (${stageLabel}, ${pct}%) — click Resume to continue`,
+          stage,
+          step,
+          total,
+          job_id: jobId,
+          elapsed_ms: elapsedMs,
+          eta_ms: null,
+          pause_mode: 'now',
+          pause_state: 'paused_gufo'
+        });
+        try {
+          await waitForResume(ctrl, reporter?.signal, child);
+        } catch (e) {
+          if (reporter?.signal?.aborted || e?.name === 'AbortError') {
+            reporter?.log(`[video] Cancelling paused job ${jobId}…`);
+            await httpDelete(port, pollPath);
+          }
+          throw e;
+        }
+      }
+      if (reporter?.signal?.aborted) {
+        reporter.log(`[video] Cancelling paused job ${jobId}…`);
+        await httpDelete(port, pollPath);
+        throw makeAbortError();
+      }
+      const rr = await httpPostEmpty(port, resumePath);
+      if (rr.status < 200 || rr.status >= 300) throw errorFromResponse(rr.status, rr.text);
+      pauseSent = false;
+      if (ctrl) {
+        ctrl.pauseSent = false;
+        if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
+      }
+      reporter?.log(`[video] Resumed job ${jobId} from gufo checkpoint.`);
+      reporter?.progress({
+        phase: 'generating',
+        progress: Math.max(10, Math.min(96, pct)),
+        status: 'Resumed from checkpoint…',
+        stage,
+        step,
+        total,
+        job_id: jobId,
+        elapsed_ms: elapsedMs,
+        eta_ms: etaMs,
+        pause_mode: ctrl?.pauseMode || null,
+        pause_state: ctrl?.pauseState || 'running'
+      });
+      continue;
+    }
+
+    if (jobStatus === 'cancelled') {
+      throw makeAbortError();
+    }
+
+    if (ctrl && ctrl.pauseState === 'resuming') {
+      ctrl.pauseState = 'running';
+    }
+
     reporter?.progress({
       phase: 'generating',
       progress: jobStatus === 'completed' ? 96 : Math.max(10, Math.min(96, pct)),
@@ -760,8 +916,9 @@ export async function pollVideoJob(port, jobId, child, reporter = null) {
     if (jobStatus === 'failed') {
       throw new Error(json?.error?.message || 'Video generation failed.');
     }
+    const pollSleepMs = ctrl?.pauseState === 'pausing_now' ? 400 : 1500;
     try {
-      await abortableSleep(1500, reporter?.signal);
+      await abortableSleep(pollSleepMs, reporter?.signal);
     } catch (e) {
       reporter?.log(`[video] Cancelling job ${jobId}…`);
       await httpDelete(port, pollPath);
@@ -823,27 +980,62 @@ export function downloadVideoContent(port, jobId, outAbs, reporter = null) {
 
 async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
   const absOut = resolvePath(outRel, { mustExist: false });
+  const { scopeKey, conversationId } = await currentBatchScope();
   const reporter = await createProgressReporter(toolName);
+  const ctrlKey = reporter.callId || `vid-${stamp()}-${Math.random().toString(36).slice(2, 7)}`;
+  const ctrl = {
+    callId: ctrlKey,
+    conversationId,
+    scopeKey,
+    isBatch: false,
+    port: null,
+    jobId: null,
+    child: null,
+    pauseMode: null,
+    pauseState: 'running',
+    pauseSent: false,
+    lastClipStatus: '',
+    resumeWaiter: null,
+    reporter
+  };
+  activeVideoRuns.set(ctrlKey, ctrl);
+  const jobReporter = {
+    signal: reporter.signal,
+    log: (line) => reporter.log(line),
+    progress: (info) => reporter.progress({
+      ...info,
+      pause_mode: info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode,
+      pause_state: info.pause_state !== undefined ? info.pause_state : ctrl.pauseState
+    })
+  };
   try {
     return await withGpuExclusive(async () => {
       const { child, port } = await startVideoServer({
         variant: reqSpec.variant,
         loraArgs: reqSpec.loraArgs,
-        reporter
+        reporter: jobReporter
       });
+      ctrl.child = child;
+      ctrl.port = port;
       try {
-        const jobId = await submitVideoJob(port, reqSpec, reporter);
-        await pollVideoJob(port, jobId, child, reporter);
-        const bytes = await downloadVideoContent(port, jobId, absOut, reporter);
+        const jobId = await submitVideoJob(port, reqSpec, jobReporter);
+        ctrl.jobId = jobId;
+        await pollVideoJob(port, jobId, child, jobReporter, ctrl);
+        ctrl.jobId = null;
+        const bytes = await downloadVideoContent(port, jobId, absOut, jobReporter);
         recordLastVideo(absOut);
-        reporter.progress({ phase: 'done', progress: 100, status: 'Completed' });
+        reporter.progress({ phase: 'done', progress: 100, pause_mode: null, pause_state: 'done', status: 'Completed' });
         reporter.log(`[video] Saved ${outRel} (${Math.round(bytes / 1024)} KB)`);
         return { abs: absOut, rel: outRel, bytes, jobId };
       } finally {
+        ctrl.jobId = null;
+        ctrl.port = null;
+        ctrl.child = null;
         await killChild(child);
       }
     }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
   } finally {
+    activeVideoRuns.delete(ctrlKey);
     reporter.flush();
   }
 }
@@ -1884,80 +2076,142 @@ function sanitizeSingleBatchItemInput(rawArgs) {
   return clean;
 }
 
-const activeVideoBatches = new Map();
+const activeVideoRuns = new Map();
 
-function findActiveBatchByScope(scopeKey) {
-  for (const ctrl of activeVideoBatches.values()) {
-    if (ctrl.scopeKey === scopeKey) return ctrl;
+function findActiveRunByScope(scopeKey, { batchOnly = false } = {}) {
+  for (const ctrl of activeVideoRuns.values()) {
+    if (ctrl.scopeKey === scopeKey && (!batchOnly || ctrl.isBatch)) return ctrl;
   }
   return null;
 }
 
+function findActiveBatchByScope(scopeKey) {
+  return findActiveRunByScope(scopeKey, { batchOnly: true });
+}
+
 /**
- * Request a pause on an active `process_video_batch` run for a conversation.
- * - `mode: 'now'`: cancels the current clip immediately in gufo, resets it to `pending`,
- *   stops gufo, and restarts the LLM server.
- * - `mode: 'after_current'`: does NOT pause/interrupt gufo; lets the current clip finish
- *   and save cleanly, then stops gufo, leaves remaining items `pending`, and restarts the LLM.
- * - `mode: 'resume'`: clears a pending `'after_current'` pause before the clip finishes.
+ * Pause or resume an active MiniMax H3 video generation (`process_video_batch`,
+ * `generate_video`, or `edit_video`) WITHOUT ending the tool call:
+ * - `mode: 'now'` ("Pause current"): pauses immediately via gufo `POST /v1/videos/:id/pause`
+ *   and waits in place until the user resumes.
+ * - `mode: 'after_current'` ("Pause after current", batch only): lets the current clip finish
+ *   in gufo, closes gufo and starts the LLM server while keeping the tool call waiting; on
+ *   Resume, closes the LLM server, restarts MiniMax H3, and continues remaining clips.
+ * - `mode: 'resume'`: cancels a queued `after_current` pause or resumes a paused run.
  */
 export function requestBatchPause({ conversationId = null, callId = null, scopeKey = null, mode = 'after_current' } = {}) {
   const normMode = str(mode).trim().toLowerCase();
   if (!['now', 'after_current', 'resume'].includes(normMode)) {
     throw new PolicyError('Pause mode must be "now", "after_current", or "resume".');
   }
-  let ctrl = callId ? activeVideoBatches.get(String(callId)) : null;
+  let ctrl = callId ? activeVideoRuns.get(String(callId)) : null;
   if (!ctrl && conversationId != null) {
-    for (const c of activeVideoBatches.values()) {
+    for (const c of activeVideoRuns.values()) {
       if (c.conversationId === Number(conversationId)) { ctrl = c; break; }
     }
   }
-  if (!ctrl && scopeKey) ctrl = findActiveBatchByScope(scopeKey);
-  if (!ctrl) return { applied: false, pause_mode: null };
+  if (!ctrl && scopeKey) ctrl = findActiveRunByScope(scopeKey);
+  if (!ctrl) return { applied: false, pause_mode: null, pause_state: null };
 
   if (normMode === 'resume') {
-    if (ctrl.pauseMode === 'after_current') {
+    if (ctrl.pauseState === 'pause_after_queued') {
       ctrl.pauseMode = null;
+      ctrl.pauseState = 'running';
       ctrl.reporter?.log('[video-batch] Pause-after-current cancelled; batch will continue.');
-      ctrl.reporter?.progress({ pause_mode: null, status: ctrl.lastClipStatus || 'Continuing batch…' });
+      ctrl.reporter?.progress({ pause_mode: null, pause_state: 'running', status: ctrl.lastClipStatus || 'Continuing batch…' });
+    } else if (ctrl.pauseState === 'paused_gufo' || ctrl.pauseState === 'pausing_now') {
+      ctrl.pauseMode = null;
+      ctrl.pauseState = 'resuming';
+      ctrl.reporter?.log('[video] Resuming video generation in gufo engine…');
+      ctrl.reporter?.progress({
+        phase: 'resuming',
+        pause_mode: null,
+        pause_state: 'resuming',
+        status: 'Resuming video from gufo checkpoint…'
+      });
+      resolveResume(ctrl);
+    } else if (ctrl.pauseState === 'paused_between_clips' || ctrl.pauseState === 'restarting_llm') {
+      ctrl.pauseMode = null;
+      ctrl.pauseState = 'resuming';
+      ctrl.reporter?.log('[video-batch] Resuming batch: closing LLM server and restarting MiniMax H3…');
+      ctrl.reporter?.progress({
+        phase: 'resuming',
+        pause_mode: null,
+        pause_state: 'resuming',
+        status: 'Closing LLM server and restarting MiniMax H3…'
+      });
+      resolveResume(ctrl);
     }
-    return { applied: true, pause_mode: ctrl.pauseMode };
+    return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
   }
 
   if (normMode === 'after_current') {
-    if (ctrl.pauseMode !== 'now') {
-      ctrl.pauseMode = 'after_current';
-      ctrl.reporter?.log('[video-batch] Pause after current requested: current clip will finish cleanly in gufo (nothing paused at gufo level), then LLM will restart.');
-      ctrl.reporter?.progress({
-        pause_mode: 'after_current',
-        status: ctrl.lastClipStatus ? `${ctrl.lastClipStatus} · Pausing after current clip` : 'Pausing after current clip finishes…'
-      });
+    if (!ctrl.isBatch) {
+      return {
+        applied: false,
+        pause_mode: ctrl.pauseMode,
+        pause_state: ctrl.pauseState,
+        error: 'Pause after current is only supported for video batches.'
+      };
     }
-    return { applied: true, pause_mode: ctrl.pauseMode };
+    if (['paused_gufo', 'paused_between_clips', 'pausing_now', 'restarting_llm'].includes(ctrl.pauseState)) {
+      return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
+    }
+    ctrl.pauseMode = 'after_current';
+    ctrl.pauseState = 'pause_after_queued';
+    ctrl.reporter?.log('[video-batch] Pause after current requested: current clip will finish cleanly, then LLM server will start while waiting for Resume.');
+    ctrl.reporter?.progress({
+      pause_mode: 'after_current',
+      pause_state: 'pause_after_queued',
+      status: ctrl.lastClipStatus ? `${ctrl.lastClipStatus} · Pausing after current clip` : 'Pausing after current clip finishes…'
+    });
+    return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
   }
 
   // normMode === 'now'
+  if (['paused_gufo', 'paused_between_clips', 'pausing_now'].includes(ctrl.pauseState)) {
+    return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
+  }
   ctrl.pauseMode = 'now';
-  ctrl.reporter?.log('[video-batch] Pause current requested: stopping active video generation, preserving queued items, and restarting LLM…');
+  ctrl.pauseState = 'pausing_now';
+  ctrl.reporter?.log('[video] Pause current requested: pausing active job in gufo engine…');
   ctrl.reporter?.progress({
     phase: 'pausing',
     pause_mode: 'now',
-    status: 'Pausing current video & restarting LLM…'
+    pause_state: 'pausing_now',
+    status: 'Pausing current video in gufo engine…'
   });
-  try { ctrl.currentAbort.abort(); } catch {}
-  return { applied: true, pause_mode: 'now' };
+  if (ctrl.port && ctrl.jobId && !ctrl.pauseSent) {
+    ctrl.pauseSent = true;
+    httpPostEmpty(ctrl.port, `/v1/videos/${encodeURIComponent(ctrl.jobId)}/pause`)
+      .then((pr) => {
+        if (pr.status < 200 || pr.status >= 300) {
+          ctrl.pauseSent = false;
+          ctrl.reporter?.log(`[video] Pause request returned HTTP ${pr.status}: ${pr.text.slice(0, 200)}`);
+        }
+      })
+      .catch((err) => {
+        ctrl.pauseSent = false;
+        ctrl.reporter?.log(`[video] Pause request error: ${err.message}`);
+      });
+  }
+  return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
 }
 
 /** Inspect per-chat video batch queue and active run state (for routes & tests). */
 export function getVideoBatchStatus({ conversationId = null, scopeKey = null } = {}) {
   const key = scopeKey || (conversationId != null ? `conv:${Number(conversationId)}` : null);
-  if (!key) return { running: false, pause_mode: null, items: [] };
-  const ctrl = findActiveBatchByScope(key);
+  if (!key) return { running: false, paused: false, pause_mode: null, pause_state: null, items: [] };
+  const ctrl = findActiveRunByScope(key);
   const rows = listVideoBatchRows(key);
+  const paused = !!(ctrl && (ctrl.pauseState === 'paused_gufo' || ctrl.pauseState === 'paused_between_clips'));
   return {
     running: !!ctrl,
+    paused,
+    is_batch: !!ctrl?.isBatch,
     call_id: ctrl?.callId || null,
     pause_mode: ctrl?.pauseMode || null,
+    pause_state: ctrl?.pauseState || null,
     items: rows.map((r) => ({
       index: r.seq_index,
       status: r.status,
@@ -2464,12 +2718,18 @@ export const videoTools = [
         callId: ctrlKey,
         conversationId,
         scopeKey,
+        isBatch: true,
+        port: null,
+        jobId: null,
+        child: null,
         pauseMode: null,
+        pauseState: 'running',
+        pauseSent: false,
         lastClipStatus: '',
-        currentAbort: new AbortController(),
+        resumeWaiter: null,
         reporter
       };
-      activeVideoBatches.set(ctrlKey, ctrl);
+      activeVideoRuns.set(ctrlKey, ctrl);
 
       const clipBySeq = new Map();
       const chainMetaByClip = new Map();
@@ -2584,262 +2844,297 @@ export const videoTools = [
         return s;
       };
 
-      const combineSignals = () => {
-        const sigs = [reporter.signal, ctrl.currentAbort.signal].filter(Boolean);
-        if (!sigs.length) return null;
-        return sigs.length === 1 ? sigs[0] : AbortSignal.any(sigs);
-      };
-
       const updateRowStatus = db.prepare(
         "UPDATE video_batch_items SET status = ?, output_path = COALESCE(?, output_path), upscaled_path = COALESCE(?, upscaled_path), error = ?, updated_at = datetime('now') WHERE id = ?"
       );
 
-      let pausedMode = null;
-      let pausedAtSeq = null;
       const newlyGeneratedSeqs = [];
+      const completedThisRun = new Set();
+      const upscaledThisRun = new Set();
+      let mergedInfo = null;
 
       try {
-        return await withGpuExclusive(async () => {
-          const pendingEntries = resolvedEntries.filter(({ row }) => reprocessDone || !clipBySeq.has(row.seq_index));
-          if (pendingEntries.length > 0) {
-            const startupReporter = {
-              signal: combineSignals(),
-              log: (line) => reporter.log(line),
-              progress: (info) => reporter.progress({ ...info, pause_mode: ctrl.pauseMode })
-            };
-            let child = null;
-            let port = null;
-            try {
-              const started = await startVideoServer({ variant, loraArgs: allLoraArgs, reporter: startupReporter });
-              child = started.child;
-              port = started.port;
+        while (true) {
+          if (reporter.signal?.aborted) throw makeAbortError();
 
-              for (let idx = 0; idx < resolvedEntries.length; idx++) {
-                const { row, merged } = resolvedEntries[idx];
-                const seq = row.seq_index;
-                if (!reprocessDone && clipBySeq.has(seq)) continue;
-                if (reporter.signal?.aborted) throw makeAbortError();
-                if (ctrl.pauseMode === 'now') {
-                  pausedMode = 'now';
-                  pausedAtSeq = seq;
-                  break;
-                }
+          const sessionOut = await withGpuExclusive(async () => {
+            const pendingEntries = resolvedEntries.filter(
+              ({ row }) => !completedThisRun.has(row.seq_index) && (reprocessDone || !clipBySeq.has(row.seq_index))
+            );
+            let pausedBetweenClips = null;
 
-                const item = { ...merged };
-                const clipId = str(item.id).trim();
-                const restoreLast = item.restore_last_frame !== false;
-                let chainedFromClipAbs = null;
+            if (pendingEntries.length > 0) {
+              const startupReporter = {
+                signal: reporter.signal,
+                log: (line) => reporter.log(line),
+                progress: (info) => reporter.progress({
+                  ...info,
+                  pause_mode: info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode,
+                  pause_state: info.pause_state !== undefined ? info.pause_state : ctrl.pauseState
+                })
+              };
+              let child = null;
+              let port = null;
+              try {
+                const started = await startVideoServer({ variant, loraArgs: allLoraArgs, reporter: startupReporter });
+                child = started.child;
+                port = started.port;
+                ctrl.child = child;
+                ctrl.port = port;
 
-                updateRowStatus.run('running', null, null, null, row.id);
-                try {
-                  if ((item.first_frame_from_last_video || item.use_prev_last_frame) && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
-                    if (seq > 1) {
-                      item.first_frame = '$PREV_LAST_FRAME';
-                    } else {
-                      const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                      reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
-                      item.first_frame = f.outAbs;
-                    }
-                  }
-                  if (item.last_frame_from_last_video && (item.last_frame === undefined || item.last_frame === null || str(item.last_frame).trim() === '')) {
-                    if (seq > 1) {
-                      item.last_frame = '$PREV_LAST_FRAME';
-                    } else {
-                      const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                      reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
-                      item.last_frame = f.outAbs;
-                    }
-                  }
-                  if (item.use_prev_pose_continuation && (item.pose_continuation_image === undefined || item.pose_continuation_image === null || str(item.pose_continuation_image).trim() === '')) {
-                    item.pose_continuation_image = '$PREV_LAST_FRAME';
-                  }
+                for (let idx = 0; idx < resolvedEntries.length; idx++) {
+                  const { row, merged } = resolvedEntries[idx];
+                  const seq = row.seq_index;
+                  if (completedThisRun.has(seq) || (!reprocessDone && clipBySeq.has(seq))) continue;
+                  if (reporter.signal?.aborted) throw makeAbortError();
 
-                  if (item.first_frame !== undefined && item.first_frame !== null && str(item.first_frame).trim() !== '') {
-                    item.first_frame = await resolveBatchMediaValue(item.first_frame, seq, {
-                      restoreLast,
-                      onLastFrameChain: (srcAbs) => { chainedFromClipAbs = srcAbs; }
+                  if (ctrl.pauseMode === 'now') {
+                    ctrl.pauseState = 'paused_gufo';
+                    reporter.log(`[video-batch] Paused before clip #${seq}. Waiting for Resume…`);
+                    reporter.progress({
+                      phase: 'paused',
+                      progress: Math.round((completedThisRun.size / Math.max(1, resolvedEntries.length)) * 88),
+                      step: seq,
+                      total: resolvedEntries.length,
+                      pause_mode: 'now',
+                      pause_state: 'paused_gufo',
+                      status: `Paused before clip #${seq} — click Resume to continue`
                     });
-                  } else {
-                    delete item.first_frame;
+                    await waitForResume(ctrl, reporter.signal, child);
+                    ctrl.pauseState = 'running';
                   }
 
-                  if (item.last_frame !== undefined && item.last_frame !== null && str(item.last_frame).trim() !== '') {
-                    item.last_frame = await resolveBatchMediaValue(item.last_frame, seq, { restoreLast });
-                  } else {
-                    delete item.last_frame;
-                  }
+                  const item = { ...merged };
+                  const clipId = str(item.id).trim();
+                  const restoreLast = item.restore_last_frame !== false;
+                  let chainedFromClipAbs = null;
 
-                  if (item.pose_continuation_image !== undefined && item.pose_continuation_image !== null && str(item.pose_continuation_image).trim() !== '') {
-                    item.pose_continuation_image = await resolveBatchMediaValue(item.pose_continuation_image, seq, {
-                      restoreLast,
-                      onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
-                    });
-                  } else {
-                    delete item.pose_continuation_image;
-                  }
-
-                  if (item.video !== undefined && item.video !== null && str(item.video).trim() !== '') {
-                    item.video = await resolveBatchMediaValue(item.video, seq, { expectVideo: true, restoreLast });
-                  } else {
-                    delete item.video;
-                  }
-
-                  if (Array.isArray(item.reference_images)) {
-                    const resolvedRefs = [];
-                    for (const r of item.reference_images) {
-                      if (r !== undefined && r !== null && str(r).trim() !== '') {
-                        resolvedRefs.push(await resolveBatchMediaValue(r, seq, {
-                          restoreLast,
-                          onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
-                        }));
+                  updateRowStatus.run('running', null, null, null, row.id);
+                  try {
+                    if ((item.first_frame_from_last_video || item.use_prev_last_frame) && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
+                      if (seq > 1) {
+                        item.first_frame = '$PREV_LAST_FRAME';
+                      } else {
+                        const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                        reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
+                        item.first_frame = f.outAbs;
                       }
                     }
-                    item.reference_images = resolvedRefs;
-                  }
+                    if (item.last_frame_from_last_video && (item.last_frame === undefined || item.last_frame === null || str(item.last_frame).trim() === '')) {
+                      if (seq > 1) {
+                        item.last_frame = '$PREV_LAST_FRAME';
+                      } else {
+                        const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                        reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
+                        item.last_frame = f.outAbs;
+                      }
+                    }
+                    if (item.use_prev_pose_continuation && (item.pose_continuation_image === undefined || item.pose_continuation_image === null || str(item.pose_continuation_image).trim() === '')) {
+                      item.pose_continuation_image = '$PREV_LAST_FRAME';
+                    }
 
-                  const reqSpec = buildVideoRequest(item, item.video !== undefined ? { sourceVideoPath: item.video } : {});
-                  const safeId = clipId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
-                  let clipBase = str(item.path).trim() || (safeId ? `ai_videos/${safeId}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`);
-                  if (!str(item.path).trim() && usedRelPaths.has(clipBase.toLowerCase())) {
-                    clipBase = safeId ? `ai_videos/${safeId}-${seq}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`;
-                  }
-                  usedRelPaths.add(clipBase.toLowerCase());
-                  const clipRel = /\.mp4$/i.test(clipBase) ? clipBase : `${clipBase}.mp4`;
-                  const clipAbs = resolvePath(clipRel, { mustExist: false });
-                  fs.mkdirSync(path.dirname(clipAbs), { recursive: true });
+                    if (item.first_frame !== undefined && item.first_frame !== null && str(item.first_frame).trim() !== '') {
+                      item.first_frame = await resolveBatchMediaValue(item.first_frame, seq, {
+                        restoreLast,
+                        onLastFrameChain: (srcAbs) => { chainedFromClipAbs = srcAbs; }
+                      });
+                    } else {
+                      delete item.first_frame;
+                    }
 
-                  const itemSignal = combineSignals();
-                  const itemReporter = {
-                    signal: itemSignal,
-                    log: (line) => reporter.log(line),
-                    progress(info = {}) {
-                      const itemPct = Number(info.progress) || 0;
-                      const doneBefore = resolvedEntries.slice(0, idx).length;
-                      const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
-                      const baseStatus = `Clip #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''}: ${info.status || 'Running'}`;
-                      ctrl.lastClipStatus = baseStatus;
-                      const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+                    if (item.last_frame !== undefined && item.last_frame !== null && str(item.last_frame).trim() !== '') {
+                      item.last_frame = await resolveBatchMediaValue(item.last_frame, seq, { restoreLast });
+                    } else {
+                      delete item.last_frame;
+                    }
+
+                    if (item.pose_continuation_image !== undefined && item.pose_continuation_image !== null && str(item.pose_continuation_image).trim() !== '') {
+                      item.pose_continuation_image = await resolveBatchMediaValue(item.pose_continuation_image, seq, {
+                        restoreLast,
+                        onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                      });
+                    } else {
+                      delete item.pose_continuation_image;
+                    }
+
+                    if (item.video !== undefined && item.video !== null && str(item.video).trim() !== '') {
+                      item.video = await resolveBatchMediaValue(item.video, seq, { expectVideo: true, restoreLast });
+                    } else {
+                      delete item.video;
+                    }
+
+                    if (Array.isArray(item.reference_images)) {
+                      const resolvedRefs = [];
+                      for (const r of item.reference_images) {
+                        if (r !== undefined && r !== null && str(r).trim() !== '') {
+                          resolvedRefs.push(await resolveBatchMediaValue(r, seq, {
+                            restoreLast,
+                            onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                          }));
+                        }
+                      }
+                      item.reference_images = resolvedRefs;
+                    }
+
+                    const reqSpec = buildVideoRequest(item, item.video !== undefined ? { sourceVideoPath: item.video } : {});
+                    const safeId = clipId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+                    let clipBase = str(item.path).trim() || (safeId ? `ai_videos/${safeId}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`);
+                    if (!str(item.path).trim() && usedRelPaths.has(clipBase.toLowerCase())) {
+                      clipBase = safeId ? `ai_videos/${safeId}-${seq}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`;
+                    }
+                    usedRelPaths.add(clipBase.toLowerCase());
+                    const clipRel = /\.mp4$/i.test(clipBase) ? clipBase : `${clipBase}.mp4`;
+                    const clipAbs = resolvePath(clipRel, { mustExist: false });
+                    fs.mkdirSync(path.dirname(clipAbs), { recursive: true });
+
+                    const itemReporter = {
+                      signal: reporter.signal,
+                      log: (line) => reporter.log(line),
+                      progress(info = {}) {
+                        const itemPct = Number(info.progress) || 0;
+                        const doneBefore = resolvedEntries.slice(0, idx).length;
+                        const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
+                        const baseStatus = `Clip #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''}: ${info.status || 'Running'}`;
+                        ctrl.lastClipStatus = baseStatus;
+                        const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+                        const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
+                        const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
+                        reporter.progress({
+                          ...info,
+                          progress: overall,
+                          step: seq,
+                          total: resolvedEntries.length,
+                          pause_mode: pMode,
+                          pause_state: pState,
+                          status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
+                        });
+                      }
+                    };
+
+                    if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
+                    reporter.log(`[video-batch] Starting clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} -> ${clipRel}`);
+                    const jobId = await submitVideoJob(port, reqSpec, itemReporter);
+                    ctrl.jobId = jobId;
+                    await pollVideoJob(port, jobId, child, itemReporter, ctrl);
+                    ctrl.jobId = null;
+                    const bytes = await downloadVideoContent(port, jobId, clipAbs, itemReporter);
+
+                    let workAbs = clipAbs;
+                    if (batchInterCodec !== 'none') {
+                      const intermExt = batchInterCodec === 'ffv1' ? '.mkv' : '.mp4';
+                      const intermRel = shouldMerge
+                        ? `.tmp/batch-interm-${batchStamp}-${seq}${intermExt}`
+                        : (batchInterCodec === 'ffv1' ? `${clipRel.replace(/\.mp4$/i, '')}.mkv` : clipRel);
+                      const exported = await exportIntermediateClip({
+                        src: clipAbs,
+                        path: intermRel,
+                        codec: batchInterCodec
+                      });
+                      workAbs = exported.abs;
+                      if (shouldMerge && path.resolve(exported.abs) !== path.resolve(clipAbs)) {
+                        batchIntermTemps.push(exported.abs);
+                      }
+                      reporter.log(`[video-batch] Exported ${batchInterCodec} intermediate for clip #${seq} -> ${exported.rel}`);
+                    }
+
+                    recordLastVideo(clipAbs);
+                    if (chainedFromClipAbs && chainMetaByClip.has(chainedFromClipAbs)) {
+                      chainMetaByClip.set(workAbs, chainMetaByClip.get(chainedFromClipAbs));
+                    } else {
+                      const initAnchorAbs = item.first_frame ? resolvePath(item.first_frame, { mustExist: true }) : null;
+                      chainMetaByClip.set(workAbs, { rootClipAbs: workAbs, rootFirstFrameAbs: initAnchorAbs });
+                    }
+                    const savedClip = { seq, id: clipId, abs: clipAbs, workAbs, rel: clipRel, bytes, jobId, upscaled: null };
+                    clipBySeq.set(seq, savedClip);
+                    completedThisRun.add(seq);
+                    newlyGeneratedSeqs.push(seq);
+                    updateRowStatus.run('done', clipRel, null, null, row.id);
+                    reporter.log(`[video-batch] Clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} saved (${Math.round(bytes / 1024)} KB)`);
+
+                    const hasMorePending = resolvedEntries.slice(idx + 1).some(
+                      ({ row: r }) => !completedThisRun.has(r.seq_index) && (reprocessDone || !clipBySeq.has(r.seq_index))
+                    );
+                    if (ctrl.pauseMode === 'after_current' && (hasMorePending || shouldUpscale)) {
+                      pausedBetweenClips = { afterSeq: seq, reason: 'clip' };
+                      ctrl.pauseState = 'restarting_llm';
+                      reporter.log(`[video-batch] Clip #${seq} completed. Stopping video server & starting LLM while waiting for Resume…`);
                       reporter.progress({
-                        ...info,
-                        progress: overall,
+                        phase: 'pausing',
+                        progress: Math.round((clipBySeq.size / Math.max(1, resolvedEntries.length)) * 88),
                         step: seq,
                         total: resolvedEntries.length,
-                        pause_mode: ctrl.pauseMode,
-                        status: `${baseStatus}${suffix}`
+                        pause_mode: 'after_current',
+                        pause_state: 'restarting_llm',
+                        status: `Clip #${seq} finished · Starting LLM server…`
                       });
+                      break;
                     }
-                  };
-
-                  reporter.log(`[video-batch] Starting clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} -> ${clipRel}`);
-                  const jobId = await submitVideoJob(port, reqSpec, itemReporter);
-                  await pollVideoJob(port, jobId, child, itemReporter);
-                  const bytes = await downloadVideoContent(port, jobId, clipAbs, itemReporter);
-
-                  let workAbs = clipAbs;
-                  if (batchInterCodec !== 'none') {
-                    const intermExt = batchInterCodec === 'ffv1' ? '.mkv' : '.mp4';
-                    const intermRel = shouldMerge
-                      ? `.tmp/batch-interm-${batchStamp}-${seq}${intermExt}`
-                      : (batchInterCodec === 'ffv1' ? `${clipRel.replace(/\.mp4$/i, '')}.mkv` : clipRel);
-                    const exported = await exportIntermediateClip({
-                      src: clipAbs,
-                      path: intermRel,
-                      codec: batchInterCodec
-                    });
-                    workAbs = exported.abs;
-                    if (shouldMerge && path.resolve(exported.abs) !== path.resolve(clipAbs)) {
-                      batchIntermTemps.push(exported.abs);
+                  } catch (err) {
+                    ctrl.jobId = null;
+                    if (reporter.signal?.aborted || err?.name === 'AbortError') {
+                      updateRowStatus.run('pending', null, null, null, row.id);
+                      throw err;
                     }
-                    reporter.log(`[video-batch] Exported ${batchInterCodec} intermediate for clip #${seq} -> ${exported.rel}`);
-                  }
-
-                  recordLastVideo(clipAbs);
-                  if (chainedFromClipAbs && chainMetaByClip.has(chainedFromClipAbs)) {
-                    chainMetaByClip.set(workAbs, chainMetaByClip.get(chainedFromClipAbs));
-                  } else {
-                    const initAnchorAbs = item.first_frame ? resolvePath(item.first_frame, { mustExist: true }) : null;
-                    chainMetaByClip.set(workAbs, { rootClipAbs: workAbs, rootFirstFrameAbs: initAnchorAbs });
-                  }
-                  const savedClip = { seq, id: clipId, abs: clipAbs, workAbs, rel: clipRel, bytes, jobId, upscaled: null };
-                  clipBySeq.set(seq, savedClip);
-                  newlyGeneratedSeqs.push(seq);
-                  updateRowStatus.run('done', clipRel, null, null, row.id);
-                  reporter.log(`[video-batch] Clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} saved (${Math.round(bytes / 1024)} KB)`);
-
-                  if (ctrl.pauseMode === 'after_current') {
-                    pausedMode = 'after_current';
-                    pausedAtSeq = seq;
-                    reporter.log(`[video-batch] Clip #${seq} completed. Pausing batch now and restarting LLM server…`);
-                    break;
-                  }
-                } catch (err) {
-                  if (ctrl.pauseMode === 'now' && !reporter.signal?.aborted) {
-                    updateRowStatus.run('pending', null, null, null, row.id);
-                    pausedMode = 'now';
-                    pausedAtSeq = seq;
-                    reporter.log(`[video-batch] Paused during clip #${seq}. Item #${seq} remains pending in queue; restarting LLM server…`);
-                    break;
-                  }
-                  if (reporter.signal?.aborted || err?.name === 'AbortError') {
-                    updateRowStatus.run('pending', null, null, null, row.id);
+                    updateRowStatus.run('failed', null, null, str(err?.message || err), row.id);
                     throw err;
                   }
-                  updateRowStatus.run('failed', null, null, str(err?.message || err), row.id);
-                  throw err;
                 }
-              }
-            } catch (err) {
-              if (ctrl.pauseMode === 'now' && !reporter.signal?.aborted) {
-                pausedMode = 'now';
-                if (pausedAtSeq == null) pausedAtSeq = pendingEntries[0]?.row?.seq_index ?? 1;
-              } else {
-                throw err;
-              }
-            } finally {
-              if (child) await killChild(child);
-              for (const f of batchAnchorTemps) {
-                try { fs.unlinkSync(f); } catch {}
+              } finally {
+                ctrl.jobId = null;
+                ctrl.port = null;
+                ctrl.child = null;
+                if (child) await killChild(child);
               }
             }
-          }
 
-          // Phase 2: Upscale with SeedVR2 if opted and not paused
-          const orderedClips = resolvedEntries
-            .map(({ row }) => ({ row, clip: clipBySeq.get(row.seq_index) }))
-            .filter((x) => !!x.clip);
+            // Phase 2: Upscale with SeedVR2 if opted and not pausing between clips
+            const orderedClips = resolvedEntries
+              .map(({ row }) => ({ row, clip: clipBySeq.get(row.seq_index) }))
+              .filter((x) => !!x.clip);
 
-          if (!pausedMode && shouldUpscale && orderedClips.length > 0) {
-            const toUpscale = orderedClips.filter(({ clip }) => reprocessDone || !clip.upscaled);
-            for (let u = 0; u < toUpscale.length; u++) {
-              if (reporter.signal?.aborted) throw makeAbortError();
-              if (ctrl.pauseMode === 'now') {
-                pausedMode = 'now';
-                pausedAtSeq = toUpscale[u].clip.seq;
-                break;
-              }
-              const { row, clip } = toUpscale[u];
-              const upSignal = combineSignals();
-              const upReporter = {
-                signal: upSignal,
-                log: (line) => reporter.log(line),
-                progress(info = {}) {
-                  const subPct = Number(info.progress) || 0;
-                  const overall = Math.min(94, Math.round(80 + ((u + subPct / 100) / toUpscale.length) * 14));
-                  const baseStatus = `Upscaling #${clip.seq} (${u + 1}/${toUpscale.length})${clip.id ? ` [${clip.id}]` : ''}: ${info.status || 'Running'}`;
-                  ctrl.lastClipStatus = baseStatus;
-                  const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+            if (!pausedBetweenClips && shouldUpscale && orderedClips.length > 0) {
+              const toUpscale = orderedClips.filter(
+                ({ clip }) => !upscaledThisRun.has(clip.seq) && (reprocessDone || !clip.upscaled)
+              );
+              for (let u = 0; u < toUpscale.length; u++) {
+                if (reporter.signal?.aborted) throw makeAbortError();
+                if (ctrl.pauseMode === 'now') {
+                  ctrl.pauseState = 'paused_gufo';
+                  reporter.log(`[video-batch] Paused before upscaling clip #${toUpscale[u].clip.seq}. Waiting for Resume…`);
                   reporter.progress({
-                    ...info,
-                    progress: overall,
+                    phase: 'paused',
+                    progress: 85,
                     step: u + 1,
                     total: toUpscale.length,
-                    pause_mode: ctrl.pauseMode,
-                    status: `${baseStatus}${suffix}`
+                    pause_mode: 'now',
+                    pause_state: 'paused_gufo',
+                    status: `Paused before upscaling clip #${toUpscale[u].clip.seq} — click Resume to continue`
                   });
+                  await waitForResume(ctrl, reporter.signal);
+                  ctrl.pauseState = 'running';
                 }
-              };
-              reporter.log(`[video-batch] Upscaling clip #${clip.seq} before merge (${args.upscale_model || '3b'} ${Number(args.upscale_scale) === 4 ? 4 : 2}x)…`);
-              try {
+                const { row, clip } = toUpscale[u];
+                const upReporter = {
+                  signal: reporter.signal,
+                  log: (line) => reporter.log(line),
+                  progress(info = {}) {
+                    const subPct = Number(info.progress) || 0;
+                    const overall = Math.min(94, Math.round(80 + ((u + subPct / 100) / toUpscale.length) * 14));
+                    const baseStatus = `Upscaling #${clip.seq} (${u + 1}/${toUpscale.length})${clip.id ? ` [${clip.id}]` : ''}: ${info.status || 'Running'}`;
+                    ctrl.lastClipStatus = baseStatus;
+                    const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+                    reporter.progress({
+                      ...info,
+                      progress: overall,
+                      step: u + 1,
+                      total: toUpscale.length,
+                      pause_mode: ctrl.pauseMode,
+                      pause_state: ctrl.pauseState,
+                      status: `${baseStatus}${suffix}`
+                    });
+                  }
+                };
+                reporter.log(`[video-batch] Upscaling clip #${clip.seq} before merge (${args.upscale_model || '3b'} ${Number(args.upscale_scale) === 4 ? 4 : 2}x)…`);
                 const upRes = await runUpscaleVideoOnce({
                   srcAbs: clip.workAbs || clip.abs,
                   model: args.upscale_model,
@@ -2852,31 +3147,30 @@ export const videoTools = [
                 });
                 const upRel = path.relative(workdir, upRes.abs).replace(/\\/g, '/') || upRes.rel;
                 clip.upscaled = { abs: upRes.abs, rel: upRel, bytes: upRes.bytes, scale: upRes.scale, variant: upRes.variant };
+                upscaledThisRun.add(clip.seq);
                 updateRowStatus.run('done', clip.rel, upRel, null, row.id);
                 reporter.log(`[video-batch] Upscaled clip #${clip.seq} -> ${upRel} (${Math.round(upRes.bytes / 1024)} KB)`);
-                if (ctrl.pauseMode === 'after_current') {
-                  pausedMode = 'after_current';
-                  pausedAtSeq = clip.seq;
-                  reporter.log(`[video-batch] Finished upscaling #${clip.seq}. Pausing batch and restarting LLM server…`);
+                if (ctrl.pauseMode === 'after_current' && u + 1 < toUpscale.length) {
+                  pausedBetweenClips = { afterSeq: clip.seq, reason: 'upscale' };
+                  ctrl.pauseState = 'restarting_llm';
+                  reporter.log(`[video-batch] Finished upscaling #${clip.seq}. Starting LLM while waiting for Resume…`);
+                  reporter.progress({
+                    phase: 'pausing',
+                    progress: Math.round(80 + ((u + 1) / toUpscale.length) * 14),
+                    step: u + 1,
+                    total: toUpscale.length,
+                    pause_mode: 'after_current',
+                    pause_state: 'restarting_llm',
+                    status: `Upscaled clip #${clip.seq} · Starting LLM server…`
+                  });
                   break;
                 }
-              } catch (err) {
-                if (ctrl.pauseMode === 'now' && !reporter.signal?.aborted) {
-                  pausedMode = 'now';
-                  pausedAtSeq = clip.seq;
-                  reporter.log(`[video-batch] Paused during upscale of clip #${clip.seq}; restarting LLM server…`);
-                  break;
-                }
-                throw err;
               }
             }
-          }
 
-          // Phase 3: Merge if opted and not paused
-          let mergedInfo = null;
-          try {
-            if (!pausedMode && shouldMerge && orderedClips.length > 0) {
-              reporter.progress({ phase: 'merging', progress: 96, pause_mode: null, status: `Merging ${orderedClips.length} clip(s) into ${mergedRel}…` });
+            // Phase 3: Merge if opted and not pausing between clips
+            if (!pausedBetweenClips && shouldMerge && orderedClips.length > 0) {
+              reporter.progress({ phase: 'merging', progress: 96, pause_mode: null, pause_state: 'running', status: `Merging ${orderedClips.length} clip(s) into ${mergedRel}…` });
               reporter.log(`[video-batch] Merging ${orderedClips.length} clip(s) -> ${mergedRel}`);
               mergedInfo = await mergeVideoFiles({
                 videos: orderedClips.map(({ clip }) => clip.upscaled?.abs || clip.workAbs || clip.abs),
@@ -2885,38 +3179,48 @@ export const videoTools = [
                 crf: args.crf
               });
             }
-          } finally {
-            for (const f of batchIntermTemps) {
-              try { fs.unlinkSync(f); } catch {}
+
+            return { pausedBetweenClips, orderedClips };
+          }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+
+          if (sessionOut.pausedBetweenClips) {
+            if (ctrl.pauseState === 'resuming' && ctrl.pauseMode !== 'after_current') {
+              ctrl.pauseState = 'running';
+              continue;
             }
-          }
-
-          const latestRows = listVideoBatchRows(scopeKey);
-          const doneRows = latestRows.filter((r) => r.status === 'done');
-          const remainingRows = latestRows.filter((r) => r.status !== 'done');
-
-          if (pausedMode) {
-            const pctDone = Math.round((doneRows.length / Math.max(1, latestRows.length)) * 100);
-            const reason = pausedMode === 'after_current'
-              ? `Paused after clip #${pausedAtSeq} finished`
-              : `Paused during clip #${pausedAtSeq ?? '?'}`;
+            const { afterSeq } = sessionOut.pausedBetweenClips;
+            const latestRows = listVideoBatchRows(scopeKey);
+            const doneCount = latestRows.filter((r) => r.status === 'done').length;
+            const totalCount = latestRows.length;
+            ctrl.pauseState = 'paused_between_clips';
+            reporter.log(`[video-batch] Paused after clip #${afterSeq} (${doneCount}/${totalCount} done). LLM server is running; waiting for Resume…`);
             reporter.progress({
               phase: 'paused',
-              progress: pctDone,
-              pause_mode: pausedMode,
-              status: `${reason} (${doneRows.length}/${latestRows.length} done)`
+              progress: Math.round((doneCount / Math.max(1, totalCount)) * 100),
+              step: doneCount,
+              total: totalCount,
+              pause_mode: 'after_current',
+              pause_state: 'paused_between_clips',
+              status: `Paused after clip #${afterSeq} (${doneCount}/${totalCount} done) · LLM running — click Resume to continue`
             });
-            return `Video batch ${reason.toLowerCase()} for this chat (${doneRows.length}/${latestRows.length} done, ${remainingRows.length} pending).\n` +
-              (doneRows.length
-                ? `Completed clips:\n${doneRows.map((r) => `#${r.seq_index} ${r.output_path}${r.upscaled_path ? ` (upscaled: ${r.upscaled_path})` : ''}`).join('\n')}\n`
-                : '') +
-              (remainingRows.length
-                ? `Remaining queued items:\n${remainingRows.map((r) => `#${r.seq_index} (${r.status})${r.item?.id ? ` [${r.item.id}]` : ''}`).join('\n')}\n`
-                : '') +
-              `The video server was stopped and the LLM server was restarted. Use \`view_video_batch\`, edit the queue if desired, or call \`process_video_batch\` to resume.`;
+            await waitForResume(ctrl, reporter.signal);
+            ctrl.pauseState = 'running';
+            reporter.log('[video-batch] Resumed by user: closing LLM server and restarting MiniMax H3…');
+            reporter.progress({
+              phase: 'resuming',
+              progress: Math.round((doneCount / Math.max(1, totalCount)) * 100),
+              step: doneCount,
+              total: totalCount,
+              pause_mode: null,
+              pause_state: 'resuming',
+              status: 'Closing LLM server and restarting MiniMax H3…'
+            });
+            continue;
           }
 
-          reporter.progress({ phase: 'done', progress: 100, step: latestRows.length, total: latestRows.length, pause_mode: null, status: 'Completed' });
+          const orderedClips = sessionOut.orderedClips;
+          const latestRows = listVideoBatchRows(scopeKey);
+          reporter.progress({ phase: 'done', progress: 100, step: latestRows.length, total: latestRows.length, pause_mode: null, pause_state: 'done', status: 'Completed' });
           const clipLines = orderedClips.map(({ clip }) =>
             `#${clip.seq}. ${clip.id ? `[${clip.id}] ` : ''}${clip.rel} (${Math.round(clip.bytes / 1024)} KB)${clip.skipped ? ' [previously done]' : ''}` +
             (clip.upscaled ? ` -> upscaled: ${clip.upscaled.rel} (${Math.round(clip.upscaled.bytes / 1024)} KB)` : '')
@@ -2925,9 +3229,15 @@ export const videoTools = [
             clipLines.join('\n') +
             (mergedInfo ? `\n\nMerged video:\n${mergedInfo.rel} (${Math.round(mergedInfo.bytes / 1024)} KB) [${mergedInfo.method}]` : '') +
             `\nThe video server was stopped and the LLM server was restarted.`;
-        }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+        }
       } finally {
-        activeVideoBatches.delete(ctrlKey);
+        activeVideoRuns.delete(ctrlKey);
+        for (const f of batchAnchorTemps) {
+          try { fs.unlinkSync(f); } catch {}
+        }
+        for (const f of batchIntermTemps) {
+          try { fs.unlinkSync(f); } catch {}
+        }
         reporter.flush();
       }
     }

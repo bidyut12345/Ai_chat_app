@@ -289,7 +289,7 @@ function checkReady(port) {
 }
 
 /** POST JSON via node:http and return raw Buffer (no undici headers timeout). */
-function postJsonBinary(port, apiPath, payload, signal = null) {
+export function postJsonBinary(port, apiPath, payload, signal = null, errLabel = 'TTS API') {
   if (signal?.aborted) return Promise.reject(makeAbortError());
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
   return new Promise((resolve, reject) => {
@@ -316,7 +316,7 @@ function postJsonBinary(port, apiPath, payload, signal = null) {
           if (res.statusCode !== 200) {
             let msg = buf.toString('utf8');
             try { msg = JSON.parse(msg)?.error?.message || msg; } catch {}
-            reject(new Error(`TTS API ${res.statusCode}: ${String(msg).slice(0, 500)}`));
+            reject(new Error(`${errLabel} ${res.statusCode}: ${String(msg).slice(0, 500)}`));
             return;
           }
           resolve(buf);
@@ -341,7 +341,7 @@ function postJsonBinary(port, apiPath, payload, signal = null) {
 }
 
 /** Split very long text into sentence/paragraph chunks (mirrors Gufo tts-webui.py). */
-function splitSpeechText(text, maxChars = 14000) {
+export function splitSpeechText(text, maxChars = 14000) {
   const clean = str(text).trim();
   if (!clean) return [];
   if (clean.length <= maxChars) return [clean];
@@ -390,7 +390,7 @@ function splitSpeechText(text, maxChars = 14000) {
 }
 
 /** Extract { sampleRate, channels, bitsPerSample, pcm } from a RIFF/WAVE buffer. */
-function parseWavBuffer(buf) {
+export function parseWavBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 44 ||
     buf.toString('ascii', 0, 4) !== 'RIFF' ||
     buf.toString('ascii', 8, 12) !== 'WAVE') {
@@ -420,7 +420,7 @@ function parseWavBuffer(buf) {
 }
 
 /** Wrap raw PCM samples in a standard 44-byte RIFF/WAVE header. */
-function encodeWav(pcmParts, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+export function encodeWav(pcmParts, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const totalBytes = pcmParts.reduce((sum, p) => sum + p.length, 0);
   const head = Buffer.alloc(44);
   const byteRate = sampleRate * channels * (bitsPerSample / 8);
@@ -441,7 +441,7 @@ function encodeWav(pcmParts, sampleRate = 24000, channels = 1, bitsPerSample = 1
   return Buffer.concat([head, ...pcmParts]);
 }
 
-function optionalNum(val, min, max, integer = false) {
+export function optionalNum(val, min, max, integer = false) {
   if (val === undefined || val === null || val === '') return undefined;
   const n = Number(val);
   if (!Number.isFinite(n) || n < min || n > max) {
@@ -467,15 +467,15 @@ function buildSamplingFields(args) {
   return out;
 }
 
-/** Load reference audio as base64 WAV (converting non-WAV via ffmpeg if available). */
-async function loadReferenceAudioBase64(rawPath) {
+/** Load reference audio as a WAV Buffer (converting non-WAV via ffmpeg if available). */
+export async function loadReferenceAudioBuffer(rawPath) {
   const abs = resolvePath(str(rawPath).trim(), { mustExist: true });
   const buf = fs.readFileSync(abs);
   const isWav = buf.length >= 12 &&
     buf.toString('ascii', 0, 4) === 'RIFF' &&
     buf.toString('ascii', 8, 12) === 'WAVE';
   if (isWav) {
-    return { abs, wavB64: buf.toString('base64') };
+    return { abs, wavBuf: buf };
   }
   try {
     const { stdout } = await execFileAsync(
@@ -483,13 +483,19 @@ async function loadReferenceAudioBase64(rawPath) {
       ['-y', '-i', abs, '-ar', '24000', '-ac', '1', '-f', 'wav', 'pipe:1'],
       { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, windowsHide: true }
     );
-    return { abs, wavB64: stdout.toString('base64') };
+    return { abs, wavBuf: stdout };
   } catch (err) {
     throw new PolicyError(
       `Reference audio "${path.basename(abs)}" is not a WAV file and ffmpeg conversion failed: ${err.message}. ` +
       `Please provide a .wav file.`
     );
   }
+}
+
+/** Load reference audio as base64 WAV (converting non-WAV via ffmpeg if available). */
+async function loadReferenceAudioBase64(rawPath) {
+  const { abs, wavBuf } = await loadReferenceAudioBuffer(rawPath);
+  return { abs, wavB64: wavBuf.toString('base64') };
 }
 
 /** Synthesize speech (chunking if needed) and save to a `.wav` file in the chat folder. */
@@ -556,7 +562,7 @@ async function synthesizeToFile(port, modelName, payloadBase, text, outRel, repo
   };
 }
 
-function defaultOutPath(prefix, rawPath) {
+export function defaultOutPath(prefix, rawPath) {
   const trimmed = str(rawPath).trim();
   if (trimmed) return /\.wav$/i.test(trimmed) ? trimmed : `${trimmed}.wav`;
   return `ai_audio/${prefix}-${stamp()}.wav`;

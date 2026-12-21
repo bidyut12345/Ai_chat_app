@@ -2744,4 +2744,231 @@ Status: **done**.
   - `test/e2e.mjs` (isolated scratch server on port 3199 + temp DB): All checks passed (exit code `0`).
 - **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
 
+### 2026-12-18 — Add Maya2-Native TTS, ACE-Music V1, and fix MiniMax H3 pause/resume
+> "add maya2-native tts and acemusic v1 support. they need the llm server to be closed and restarted after done.
+>
+> Minimax h3 when paused there is no way to resume and on pausing the tool call ends. the tool call should not end.
+> Pause currebt = will pause instantly the gufo engine pause
+> Pause after current = will pause the next video. it will start the llm server but the tools call will wait for resume and on resume the llm will be close and the video mdodel will restart and resume the video generation"
 
+Status: **done**.
+- **Maya2-Native TTS (`maya2_tts`) & ACE-Music V1 (`acemusic`)**:
+  - `server/services/builtin/ttsServer.js`: exported shared helpers (`postJsonBinary`, `splitSpeechText`, `parseWavBuffer`, `encodeWav`, `optionalNum`, `loadReferenceAudioBuffer`, `defaultOutPath`).
+  - `server/services/builtin/maya2TtsServer.js`: built-in `maya2_tts` MCP server (`list_voices`, `speak`, `clone_voice`, `speak_batch`) with `resolveMaya2Config`, `isMaya2ModelDir`, `loadMaya2Voices`, `normalizeMaya2Language`, `stopMaya2TtsServer`, supporting 12 Indian/English languages, 20 voices, zero-shot voice cloning via multipart `POST /api/tts`, and `withGpuExclusive(..., { manageLlm: true })` so the LLM server stops before generation and restarts after completion.
+  - `server/services/builtin/aceMusicServer.js`: built-in `acemusic` MCP server (`get_status`, `generate_music`, `generate_music_batch`) with `resolveAceMusicConfig`, `isAceMusicModelDir`, `stopAceMusicServer`, launching via `gufo.exe serve ... tts --model <dir>`, calling `POST /v1/audio/speech` (with `3000 -> 3001` token nudge for 120s duration), and `withGpuExclusive(..., { manageLlm: true })`.
+  - Registered both servers in `server/services/builtin/index.js` (`BUILTIN_SERVERS`, `stopAllBuiltin()`), classified `tts` (`music` vs `tts`) and `asr` in `server/services/builtin/gpuMedia.js` (`classifyGufoCommand()`), added `describeCall()` summaries in `server/services/builtin/policy.js`, enabled inline audio extraction in `server/services/chatService.js` (`extractToolAudioFiles()`), added `SERVER_ALIASES` in `server/services/subagentService.js`, added `maya2_tts_model_script` / `acemusic_model_script` settings validation in `server/routes/settings.js`, and added Settings UI fields (`#set-maya2_tts_model_script`, `#set-acemusic_model_script`) in `public/index.html` / `public/app.js`.
+- **MiniMax H3 Pause & Resume**:
+  - `server/services/builtin/videoServer.js` & `server/routes/chat.js` (`POST /api/chat/video-batch/pause`): replaced `activeVideoBatches` with `activeVideoRuns` supporting both `process_video_batch` and standalone `generate_video` / `edit_video`.
+  - **Pause current**: instantly sends `POST /v1/videos/:id/pause` inside `pollVideoJob`, keeps the tool call alive in `waitForResume` while paused, and on Resume sends `POST /v1/videos/:id/resume` to continue generation.
+  - **Pause after current**: lets the current clip finish cleanly, exits `withGpuExclusive` to stop Gufo and restart the LLM server, keeps `process_video_batch` waiting in `waitForResume` (`paused_between_clips`), and on Resume re-enters `withGpuExclusive` (stopping the LLM server, restarting MiniMax H3, and completing remaining clips/upscaling/merge).
+  - `public/index.html`, `public/styles.css`, `public/app.js`: added `#btn-vp-resume` (`▶ Resume`) in `#dlg-video-progress` and inline `.tool-resume-btn` on active paused tool chips, kept Cancel available while paused, and refreshed LLM health on `paused_between_clips`/`resuming`.
+- **Verified**:
+  - `node --check` clean on all created/modified `.js`/`.mjs` files (`syntax-ok:True`).
+  - `test/maya2-acemusic.mjs`: 10 passed, 0 failed.
+  - `test/batch-media.mjs`: 42 passed, 0 failed.
+  - Sequential suites (`RISRIGPT_LLM_MANAGE=0` where applicable): `test/tts.mjs` 7 passed, `test/asr.mjs` 4 passed, `test/llm-preflight.mjs` 17 passed, `test/video-and-llm-lifecycle.mjs` 49 passed, `test/video-progress-and-prompt.mjs` 16 passed, `test/video-agent.mjs` 15 passed, `test/builtin-tools.mjs` 62 passed, `test/auth.mjs` 46 passed, `test/context-compress.mjs` 34 passed, `test/e2e.mjs` All checks passed (exit code `0`).
+  - Headless Chrome UI test (`run-e2e-and-ui.mjs`): 9 passed, 0 failed + visual screenshot verification of Settings (`02-settings-scripts.png`), Video Progress running/Pause buttons (`03-running-modal.png`), `Paused (Gufo)` modal & Resume (`04-paused-gufo-modal.png`), paused tool chip with inline Resume (`05-paused-chip.png`), and `Paused (LLM ready)` modal & Resume (`06-paused-after-modal.png`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-18 — Play audio files in Files explorer and chat messages
+> "in files and chat message allow to play audio files."
+
+Status: **done**.
+- **Server audio streaming & chat detection/persistence**:
+  - `server/routes/files.js`: added `AUDIO_MIME` (`.wav`, `.mp3`, `.ogg`, `.oga`, `.flac`, `.m4a`, `.aac`, `.opus`, `.weba`), updated `conversationFsRouter.get('/raw')` to serve audio inline with `Content-Type`, `Accept-Ranges: bytes`, and HTTP `206 Partial Content` range seeking (keeping `?download=1` as attachment), and updated `/attach-server` MIME resolution.
+  - `server/services/chatService.js`: added `AUDIO_EXT_RE` and included audio files in `findNewImages()` so audio files created on disk during a turn emit `file_created` and persist on the assistant message (`audioChip`).
+  - `server/routes/chat.js`: imported `sanitizeUserAttachedFiles()` (policy-validated via `runWithPolicy` + `resolvePath`, capped at 20 files), accepted optional `files` on `POST /api/chat`, and persisted valid workspace attachments in `messages.files` for user messages.
+- **Files explorer UI** (`public/index.html`, `public/app.js`, `public/styles.css`):
+  - Added `<button class="fb-kind-pill" data-kind="audio">Audio</button>` filter pill in `#files-kind-pills`.
+  - Extended `PREVIEW_AUDIO`, `AUDIO_EXT_RE`, `fileTypeMeta()`, `renderFilesEntries()`, Server File Picker icons, and composer `renderAttachments()` icons (`🎵`).
+  - Added `previewFile()` handler for `PREVIEW_AUDIO` with centered `.file-preview-audio-card`, `<audio controls preload="metadata">`, and `‹ Prev` / `Next ›` (`ArrowLeft`/`ArrowRight`) navigation across folder audio files.
+  - Added `#dlg-files` `close` listener to pause active `<audio>` / `<video>` elements when closing the modal.
+  - Updated `sendMessage()` in `public/app.js` to include non-primary uploaded/attached workspace files in `POST /api/chat` (`files`) so user-attached audio renders inline as a playable `audioChip`.
+- **Chat message Markdown audio embeds** (`public/markdown.js`, `public/styles.css`):
+  - Extended `FILE_EXT_RE`, added `AUDIO_EXT_RE`, `isLocalAudioPath()`, `audioPlayUrl()`, and `renderAudioEmbed()` for both `[label](audio)` and `![alt](audio)` links pointing to local workspace or `http(s)` audio files, protecting generated HTML in `codes` so underscores in filenames never get mangled by italic formatting.
+  - Added `.md-audio-embed` and `.file-preview-audio*` / `.fb-ext-badge.is-aud` / `.file-grid-media.is-audio` styles across dark/light themes and desktop/mobile viewports.
+- **Verified**:
+  - `node --check` clean on `server/routes/files.js`, `server/routes/chat.js`, `server/services/chatService.js`, `public/app.js`, `public/markdown.js`.
+  - `verify-audio-playback.mjs` (API + headless Chrome UI on scratch server/temp DB): `16 passed, 0 failed` (real `206` range requests, out-of-policy file rejection, `findNewImages` disk `.wav` `file_created` & persistence, Files `Audio` filter, `tone_one.wav` playback, `Next ›` navigation to `tone_two.wav`, pause-on-dialog-close, user-attached `.wav` chip playback & reload persistence, Markdown `[...]` / `![...]` / ``[`...`]`` audio embeds without underscore mangling, and dark desktop + light mobile screenshots inspected).
+  - Sequential regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`62 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), `test/maya2-acemusic.mjs` (`10 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed`, exit code `0` on scratch port 3109).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-18 — Fix ACE-Music V1 PowerShell `$ModelDir` resolution error
+> "Access denied: ACE-Music V1 model directory not found or incomplete at \"$ModelDir\" (set RISRIGPT_ACEMUSIC_MODEL_DIR or ACE-Music script in Settings)."
+
+Status: **done**.
+- Root cause: `C:\AI\gufo\start_music_ui.ps1` defines `[string]$ModelDir = "C:\AI\gufo-acemusic-v1-Models"` and launches `gufo.exe serve tts --model "$ModelDir"`. `parseScriptVars()` extracted `--model "$ModelDir"` into `cliModel = "$ModelDir"` without expanding PowerShell variables, so `resolveAceMusicConfig()` picked literal `"$ModelDir"` ahead of `$ModelDir` assignment fallback.
+- `server/services/builtin/gpuMedia.js` (`parseScriptVars`): added `psVars` (`PSSCRIPTROOT` default, `Join-Path $PSScriptRoot ...`, `[type]$Var = "..."` / `$env:VAR = "..."` assignments), expanded `$Var` / `${Var}` / `$env:VAR` inside `expand()`, and made `pickFlag()` drop values still containing unexpanded `%VAR%` or `$Var` tokens.
+- `server/services/builtin/aceMusicServer.js` (`resolveAceMusicConfig`): filtered candidate paths against unexpanded `%VAR%` / `$Var` tokens before selecting the resolved model directory.
+- `test/maya2-acemusic.mjs`: added PowerShell `$ModelDir` expansion & unexpanded-var filtering regression test.
+- Verified:
+  - `node --check` clean on `server/services/builtin/gpuMedia.js`, `server/services/builtin/aceMusicServer.js`, `test/maya2-acemusic.mjs`.
+  - Direct host script resolution check (`resolveAceMusicConfig()` + `isAceMusicModelDir()`): `modelDir: 'C:\\AI\\gufo-acemusic-v1-Models'`, `valid: true`.
+  - Sequential suites (`RISRIGPT_LLM_MANAGE=0`): `test/maya2-acemusic.mjs` (`11 passed, 0 failed`), `test/video-and-llm-lifecycle.mjs` (`49 passed, 0 failed`), `test/builtin-tools.mjs` (`62 passed, 0 failed`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-19 — Mid-conversation model change uses old model ID
+> "mid conversation if model is changed, then it is not working. it is only trying to use the old model id."
+
+Status: **done**.
+- Root cause: `newConversation()` in `public/app.js` sent `model: state.settings.model || null` when creating a chat, pinning the old global model onto `conversations.model`. Since there is no per-chat model picker in the UI, changing the model in Settings (`PUT /api/settings`) updated `settings.model` while `turnConfig()` in `server/routes/chat.js` still forced `if (conversation.model) cfg.model = conversation.model`.
+- Fixes:
+  - `public/app.js`: stopped sending `model` from `newConversation()` so new chats inherit `settings.model` dynamically, and cleared `c.model = null` on `state.conversations` after `saveSettings()`.
+  - `server/routes/settings.js`: imported `db` and cleared `conversations.model = NULL` whenever `PUT /api/settings` updates `model`, so existing conversations also switch to the new Settings model immediately.
+  - `server/routes/chat.js`: updated `turnConfig()` to respect an explicit `body?.model` override before falling back to `conversation.model`.
+- Verified:
+  - `node --check` clean on `server/routes/settings.js`, `server/routes/chat.js`, `public/app.js`.
+  - Targeted verification (`verify-model-switch.mjs` on scratch server + temp DB): `old-model-id` -> `new-model-id` (on a pinned existing chat) and `new-model-id` -> `third-model-id` (on an unpinned new chat) all passed.
+  - Test suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`62 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-19 — Resume still refers to old model ID
+> "i am trying to resume. it still refers to old model id."
+
+Status: **done**.
+- Root cause: `data/app.db` already had `settings.model = 'GUFO-MODEL'`, while existing conversations (`231`, `230`, `228`, ...) still had old model IDs (`mistral5`, `qwen3.8-flash-next-unsloth-q4-k-xl`, etc.) stored in `conversations.model`. Because the earlier fix only cleared `conversations.model` on `PUT /api/settings`, resuming an existing conversation after restarting (without re-saving Settings) still hit `if (!body?.model && conversation.model) cfg.model = conversation.model;` in `server/routes/chat.js`.
+- Fixes:
+  - `server/routes/chat.js`: removed the `conversation.model` override in `turnConfig()` so send, resume/continue, regenerate, and compact always use `body?.model` or the current `getSetting('model')`.
+  - `server/routes/conversations.js`: removed the `full.model` override in `POST /:id/generate-title` so title generation also uses the current `getSetting('model')`.
+- Verified:
+  - `node --check` clean on `server/routes/chat.js` and `server/routes/conversations.js`.
+  - `verify-model-switch.mjs` (scratch server + temp DB): confirmed stale pinned conversations use current Settings `model` on turn 1 and on `continue: true` resume without re-saving Settings, and explicit `body.model` overrides still work (`[ 'new-model-id', 'new-model-id', 'third-model-id', 'third-model-id' ]`).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-21 — Inbuilt Python support with per-chat venv and optional global mode
+> "allow inbuilt python support and all python will run in env for each chat. if user want the python can can run globally as well."
+
+Status: **done**.
+- **Shared Python environment manager (`server/services/builtin/pythonEnv.js`)**:
+  - Manages isolated per-chat virtual environments at `<chat_workdir>/.venv` (lazy creation with in-flight promise deduplication, `cleanBaseEnv()` stripping inherited `VIRTUAL_ENV`/`PYTHONHOME`/`__PYVENV_LAUNCHER__`, UTF-8 defaults `PYTHONIOENCODING=utf-8` / `PYTHONUTF8=1` / `PYTHONUNBUFFERED=1`, case-insensitive Windows `Path` handling).
+  - `detectGlobalPython()` honors the optional `builtin_python_executable` setting or probes `py -3` / `python` / `python3` (Windows) / `python3` / `python` (POSIX), spawning the resolved `executable` directly (no leftover `-3` flag).
+  - `prepareShellEnvForPython()` activates `<chat_workdir>/.venv` in `shell__run_command` / `shell__start_command` (creating it lazily only when the command invokes Python tooling at command position or reusing an existing `.venv`), and strips `VIRTUAL_ENV` when `python_env_mode === 'global'`.
+- **Built-in `python` MCP server (`server/services/builtin/pythonServer.js`, registered in `server/services/builtin/index.js`)**:
+  - 8 tools: `env_info` (read-only), `run_python`, `run_python_file`, `install_packages`, `uninstall_packages`, `list_packages` (read-only), `create_venv`, `reset_venv`.
+  - Runs multiline code via temp `.py` file (cleaned up in `finally`), respects `resolveCwd()` / `resolvePath()` / `shellTimeoutMs()`, enforces user-controlled `python_env_mode` (tools cannot override `venv` to `global`), refuses `create_venv` / `reset_venv` in `global` mode, and rejects leading `-` flag injection in `packages`.
+  - Tracks active foreground Python child processes and kills them via `stopAllPythonProcesses()` in `stopAllBuiltin()`.
+- **Shell Windows quoting fix (`server/services/builtin/shellServer.js`)**:
+  - Exported `killTree`, integrated `prepareShellEnvForPython()`, and passed `windowsVerbatimArguments: true` with outer `"..."` wrapping for `cmd.exe /d /s /c` so quoted `python -c "..."` commands run cleanly on Windows.
+- **Per-chat policy, DB migration, settings, sub-agent & prompt integration**:
+  - `server/db.js`, `server/routes/conversations.js`, `server/services/builtin/policy.js`, `server/services/mcpManager.js`, `server/routes/settings.js`, `server/services/subagentService.js`, `server/services/chatService.js`: added `python_enabled` (default `1`) and `python_env_mode` (`'venv'` default | `'global'`) to `conversations` (with sub-chat inheritance, API validation, and `mcpManager.allTools()` filtering), added `builtin_python_executable` setting with validation and cache invalidation, added `python__*` approval descriptions (`Chat .venv` vs `Global Python`), added `SERVER_ALIASES` in `subagentService.js`, and added a concise Python environment note in `chatService.js`.
+- **UI controls (`public/index.html`, `public/app.js`)**:
+  - Added `#co-python-mode` (`Env` | `Global`) and `#co-python-on` switch inside `#chat-options` (shared between the blank-chat inline panel and the `+` popup), synced with the `python` row in Built-in MCP (`chatOffServers()`, `setServerEnabled()`).
+  - Added optional **Python executable (optional)** input (`#set-builtin_python_executable`) in Settings → Tools.
+- **Verified**:
+  - `node --check` clean on all 13 modified/created JS/MJS files.
+  - `test/python.mjs`: **32 passed, 0 failed** (including offline `.whl` install/import/list/uninstall, Chat A vs Chat B isolation, `restricted` file access, `reset_venv`, `.venv` skipped by recursive listing, global mode, shell activation + non-Python skip + Windows quoted `python -c`, approval prompts labeling `Chat .venv` vs `Global Python`, read-only `env_info`, and `python_enabled=0`).
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`64 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port `3109`, temp DB removed).
+  - Headless Chrome UI verification + inspected screenshots: blank-chat inline panel (`1400×900` dark & light, `390×844` mobile), `Global` persistence across reload, Built-in MCP switch sync with `#co-python-on`, Settings → Tools `#set-builtin_python_executable`, and `+` popup after sending a message.
+- **Requires a server restart + page reload** of the running port-3000 instance for the server-side and client changes to take effect.
+> "when creating chat folder, the naming will be alway using underscore in place of special characters."
+
+Status: **done**.
+- `server/db.js` (`sanitizeFolderTitle()`): updated to normalize to `NFC`, replace all non-letter/non-combining-mark/non-number runs (`/[^\p{L}\p{M}\p{N}]+/gu`) — covering Windows-reserved characters, punctuation, symbols, hyphens, whitespace, and existing underscores — with a single `_`, trim leading/trailing underscores, and slice to 80 code points before trimming trailing underscores.
+  - Applies automatically to `defaultChatWorkdir()` (`{aitemp_root}/{id} - {sanitized_title}`, or `{aitemp_root}/{id}` if empty) and `syncDefaultChatWorkdir()` (initial first-turn auto-title and AI title generation).
+  - Keeps the `<num> - <title>` prefix format and `isDefaultChatWorkdir()` matching existing legacy spaced folders untouched.
+  - Preserves Unicode scripts with combining marks (e.g. Devanagari `"नमस्ते दुनिया!"` → `"नमस्ते_दुनिया"`).
+- `test/builtin-tools.mjs`: added checks verifying special characters become underscores (`My: Cool/Chat? (v2.1) & notes!` → `<id> - My_Cool_Chat_v2_1_notes`) and symbol-only titles fall back to `<id>`.
+- Verified:
+  - `node --check` clean on `server/db.js` and `test/builtin-tools.mjs`.
+  - Direct unit check (`sanitizeFolderTitle`, `defaultChatWorkdir`, `isDefaultChatWorkdir`, `syncDefaultChatWorkdir`): 18 passed (including Unicode combining marks, Windows-reserved chars, ellipsis/em-dash, collapsing/trimming underscores, 80-char cutoff, and legacy spaced folder sync).
+  - Test suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`64 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109, temp DB removed).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+
+### 2026-12-21 — Add support for restart self
+> "add support for restart self."
+
+Status: **done**.
+- **Self-restart coordinator (`server/services/selfRestart.js`)**:
+  - Exports `BOOT_ID` (UUID per server boot), `STARTED_AT`, `isRestarting()`, `serverBootInfo()`, `registerShutdownHandler()`, `prepareSelfRestart({ force, logFile, exitCode })`, and `triggerSelfRestart({ exitCode, delayMs })`.
+  - Checks `activeRuns()` and `backgroundTasks.runningCount()` before restarting; returns `{ conflict: true, active_runs, active_tasks }` when work is running unless `force: true` is passed.
+  - Spawns a tiny detached Node waiter (`process.execPath -e ...`, inheriting `process.env` and passing only the small JSON spec via `RISRIGPT_RESTART_SPEC`) that waits until `parentPid` exits before launching the replacement process with the same binary, args (stripping `--watch`), cwd, environment, and (on Windows) elevation / interactive desktop session — avoiding `EADDRINUSE`, pipe leaks, UAC prompts, and Windows env-var size limits.
+  - Writes replacement startup lines to `RISRIGPT_LOG_FILE` (or `logs/server.log` when `NODE_ENV === 'production'`); supports external supervisor mode via `RISRIGPT_RESTART_EXIT_CODE=<0..255>`.
+- **Server lifecycle & health identity (`server/index.js`, `server/services/builtin/index.js`, `server/routes/settings.js`)**:
+  - `GET /api/health` now includes `pid`, `boot_id`, `started_at`, `restarting`, `restarted_from`, and `restart_count`.
+  - Graceful `shutdown()` in `server/index.js` guards against re-entry, runs `stopAll()` (with 2s bound; also calls `stopGpuChild()` in `stopAllBuiltin()`), closes SSE/keep-alive connections promptly via `server.closeIdleConnections?.()` / `server.closeAllConnections?.()`, closes SQLite cleanly, and logs resumed PID on startup when `RISRIGPT_RESTARTED_FROM` is set.
+  - Added admin-only `POST /api/settings/restart-self` (`requireAdmin`, optional `{ force }`): returns `409` with `needs_confirm: true` if runs/tasks are active without `force`, `409` if already restarting, `500` if waiter spawn fails, and `200` before triggering shutdown on response `finish`/`close` (with 500ms fallback).
+- **UI controls (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Relabeled `#btn-restart-server` to `🔄 Restart AI` for clarity and added admin-only full-width `🔁 Restart App` (`#btn-restart-app`) in the sidebar footer (`.side-link-span`).
+  - Added **App Server** card in Settings → **Tools & Workspace** (`#settings-app-server-card`) showing live `PID · up <duration>` and `🔁 Restart RiSriGPT` (`#btn-settings-restart-app`), plus `Restart RiSriGPT app` in the Command Palette (`Ctrl+K`) for admins.
+  - `restartSelfApp()` confirms when `409 needs_confirm` is returned, polls `/api/health` until a new `boot_id` (and `!restarting`) responds, then automatically reloads the browser page.
+- **Verified**:
+  - `node --check` clean on `server/services/selfRestart.js`, `server/index.js`, `server/routes/settings.js`, `server/services/builtin/index.js`, `public/app.js`, and `test/self-restart.mjs`.
+  - `test/self-restart.mjs`: **22 passed, 0 failed** (401 unauth, 403 non-admin, two consecutive real self-restarts with session & DB persistence, `restarted_from` / `restart_count`, log file continuity, active background task conflict check, and `RISRIGPT_RESTART_EXIT_CODE=42` supervisor mode).
+  - Headless Chrome UI test (`verify-self-restart-ui.mjs`) + inspected screenshots (dark sidebar, mobile 390px sidebar, dark & light Settings → Tools & Workspace): **10 passed, 0 failed** (non-admin hiding/disabling, admin controls & live PID/uptime, real click-to-restart + automatic page reload staying signed in as `alice`).
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (**64 passed, 0 failed**; first run hit a 1s UTC second-boundary flake on `updated_at`), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/e2e.mjs` (**All checks passed** on scratch port 3109).
+- **Requires a one-time manual server restart** of the running port-3000 instance (`restart-server.bat`) to load the new self-restart feature; future restarts can then be triggered from inside RiSriGPT.
+
+### 2026-12-21 — Allow Chrome tools to open currently signed-in profiles
+> "in chrome tools allow to open current signed prodiles as well."
+
+Status: **done**.
+- Because Chrome 136+ blocks `--remote-debugging-port` on the default User Data directory and Chrome 144+ exposes opt-in remote debugging via `chrome://inspect/#remote-debugging` (`DevToolsActivePort`, WebSocket-only), added two sanctioned paths for `chrome` while keeping the private automation profile (port 9222) as the default and keeping `edge` untouched (11 tools):
+  - **`server/services/builtin/cdp.js`**:
+    - Added `browserSupportsProfiles()`, `findUserDataDir()` (respects `RISPRIGPT_CHROME_USER_DATA_DIR`), `listBrowserProfiles()` (reads `Local State` metadata only — directory, display name, `signedIn`, `lastUsed`, `activeTime`; skips deleted dirs; never reads cookies, passwords, tokens, or emails), `resolveBrowserProfile()` (exact dir/name, keywords `last_used`/`default`/`signed_in`, unique substring, clear errors on ambiguous/missing matches), `openBrowserProfile()` (spawns Chrome with `--profile-directory=<dir>` without `--remote-debugging-port`, passing `--user-data-dir` only when `RISPRIGPT_CHROME_USER_DATA_DIR` is explicitly set; never tracked in `running`, so `stopBrowsers()` never kills the user's Chrome).
+    - Added `readDevToolsActivePort()`, `BrowserSession` (browser-level WebSocket multiplexing `sessionId` via `Target.getTargets` / `Target.createTarget` / `Target.closeTarget` / `Target.attachToTarget` with `flatten: true` + `Target.detachFromTarget`), `attachBrowser()`, `getAttachedInfo()`, and `detachBrowser()`. `stopBrowsers()` closes attached WebSockets only and never kills Chrome.
+  - **`server/services/builtin/browserServer.js`**:
+    - Added read-only `chrome__list_profiles` (Chrome now exposes 12 tools; Edge stays at 11).
+    - Extended `chrome__open` with optional `profile` and `attach` (`true` attaches CDP to running signed-in Chrome via `DevToolsActivePort`; `false` detaches and returns to the private automation profile). Rejects unsafe combinations (`profile` + `headless`/`port`, `attach` + `headless`/`port`, `javascript:`/`vbscript:` URLs on OS launch). When attached, `list_pages` and all page tools (`navigate`, `page_text`, `evaluate_js`, `click`, `fill`, `press_key`, `wait_for_selector`, `screenshot`, `close_page`) route transparently through the cached browser-level WebSocket session so the user only approves Chrome's prompt once.
+  - **`server/services/builtin/policy.js`**: updated `describeCall()` for `chrome__open`/`edge__open` to show distinct approval titles for signed-in profile launch, attach, and open+attach.
+  - **`server/services/builtin/index.js`**: updated the `chrome` built-in server description.
+  - **`test/automation.mjs`**: updated `chrome` expected tool count to 12, wired `RISPRIGPT_CHROME_USER_DATA_DIR` to a fake `Local State` directory, and added checks for `list_profiles`, `open` validations, and real Chrome `DevToolsActivePort` WebSocket attach/detach.
+- **Verified**:
+  - `node --check` clean on `cdp.js`, `browserServer.js`, `policy.js`, `index.js`, and `test/automation.mjs`.
+  - Isolated unit & real-Chrome 159 `DevToolsActivePort` attach script (`verify-chrome-profiles.mjs`): **8 passed, 0 failed** (including real `Local State` discovery without leaking emails, full attach/reuse/`navigate`/`page_text`/`click`/`fill`/`evaluate_js`/`press_key`/`wait_for_selector`/`screenshot`/`close_page`/`stopBrowsers`/detach lifecycle without killing Chrome, and invalid/missing/stale error paths).
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/e2e.mjs` (**All checks passed** on scratch port 3109), plus live HTTP API Chrome checks (`list_profiles`, `open({ attach: true })`, `navigate`, `page_text`, `close_page`, `open({ attach: false, port: 9444 })`).
+  - Not run: full `test/automation.mjs` (avoided connecting to and closing tabs in the already-running port-9222 Chrome PID 26780); visible OS profile launch via `open({ profile })` was not triggered on the live desktop; `chrome://inspect/#remote-debugging` manual UI prompt was not clicked.
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-21 — Enable Settings-disabled MCP tools for a single chat
+> "if i switch off mcp tools from settings, allow to enabled them in chat for that chat only."
+
+Status: **done**.
+- **Per-chat override column & policy (`server/db.js`, `server/services/builtin/policy.js`)**:
+  - Added `conversations.mcp_enabled TEXT` (JSON array of MCP server names explicitly enabled for that chat only even when switched off in Settings; default `null`).
+  - Added `enabledServers` to `BASE_POLICY` / `normalizePolicy()`, plus `hasPolicyContext()` and `chatEnabledServer()`.
+- **On-demand connection, scoping & cleanup (`server/services/mcpManager.js`, `server/routes/conversations.js`, `server/routes/mcp.js`, `server/services/chatService.js`, `server/services/subagentService.js`)**:
+  - `mcpManager.js`: deduplicated concurrent `connectServer()` calls, guarded stale `client.onclose`, added `isServerGloballyEnabled()`, `countChatsEnablingServer()`, `ensureServerConnected()`, `ensureChatServersConnected()`, `disconnectIfUnused()`, and `updateServerInChatOverrides()`.
+  - `allTools(conversation, { ignoreChatDisabled })` exposes globally enabled connected servers plus Settings-off servers in `conversation.mcp_enabled` (without leaking them to other chats or global `allTools()`). `callTool()` enforces the same guard whenever a policy context is active.
+  - `statusList()` keeps `status: 'disabled'` for globally off servers while returning `live_status`, `error`, `tools`, and `active_chat_count` only to admins (`includeSecrets`).
+  - `routes/conversations.js`: added `mcp_enabled` to `POLICY_COLUMNS`, `GET /`, `POST /` (including sub-chat inheritance), and `PATCH /:id`; rejects invalid/unknown/conflicting names with `400` and non-admin attempts to enable Settings-off servers with `403`; keeps `mcp_enabled`/`mcp_disabled` disjoint and syncs `files_enabled`/`shell_enabled`/`python_enabled`; connects newly added Settings-off servers on create/patch and disconnects unused ones on disable or chat delete.
+  - `routes/mcp.js`: clears stale `mcp_enabled` overrides when a server is switched back on globally, renames/removes them on rename/delete, and reconnects edited Settings-off servers that are still active in a chat.
+  - `chatService.js` and `subagentService.js`: call `ensureChatServersConnected(conversation)` before listing tools so overrides recover after restart, and scope sub-agent candidates to `allTools(conversation, { ignoreChatDisabled: true })`.
+- **UI (`public/app.js`, `public/styles.css`)**:
+  - Admins can toggle Settings-off built-in and custom MCP servers on for one chat (both in the blank-chat setup panel and the `+` popup, and synced with `#co-files-on` / `#co-shell-on` / `#co-python-on`).
+  - Shows `Settings off` when off, green/red live dot + `this chat` badge (plus tool count on desktop setup) when enabled for that chat only, `N chat-only` in the footer hint, and `on in N chat(s)` next to `disabled` in Settings → MCP Servers.
+  - Non-admins see Settings-off switches disabled (including `#co-*-on`, dimmed via `.pm-row.off .switch:disabled`).
+  - Compact `.plus-menu` hides `.pm-mcp-count` when `.chat-only` so server names stay readable next to `this chat`.
+- **Verified**:
+  - `node --check` clean on all modified server/client/test JS files.
+  - New `test/mcp-chat-override.mjs`: **36 passed, 0 failed** (built-in & custom stdio connect on demand, Chat A vs Chat B isolation, sub-chat inheritance, disconnect on disable/delete, editing disabled server in use, clearing stale override when globally enabled, validation/conflicts, `AUTH_DISABLED=0` non-admin `403` and scrubbing, sub-agent isolation, and `callTool` guard).
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`64 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109).
+  - Headless Chrome UI verification + inspected screenshots (dark, light, 390px mobile, Settings → MCP Servers `on in 1 chat`, `+` popup with `this chat`, and non-admin disabled state): **6 passed, 0 failed**.
+- **Requires a server restart + page reload** of the running port-3000 instance for the changes to take effect.
+
+### 2026-12-21 — Fix Chrome open profile / remote debugging attach
+> "chrome open profile not working. it is not able to acces. i enabled remote debbuging but still when allowed it is not able to work."
+
+Status: **done**.
+- **Root causes found** (verified against conv 230 in `data/app.db`, live Chrome 159.0.8154.108, and `DevToolsActivePort`):
+  1. **Passing `port: 9222` broke live attached sessions**: `chrome__open({ attach: true })` and `chrome__list_pages` actually succeeded after the user clicked Allow, **but** subsequent calls (`chrome__navigate`, `chrome__evaluate_js`) passed `port: 9222` (advertised in the tool schema as `"DevTools port. Default 9222."`). `ensureBrowser()` skipped `curAttach` whenever `hasPort` was true, hit HTTP `http://127.0.0.1:9222/json/version` (which returns `404 Not Found` on Chrome 144+/159's WebSocket-only `chrome://inspect/#remote-debugging` server), spawned a second Chrome on `9222`, and timed out after 20s (`"Google Chrome did not open its debugging port 9222 in time."`). `open` also detached `curAttach` whenever `explicitPort` was set.
+  2. **Stale `DevToolsActivePort` detection missing**: when Chrome exited or was launched with `--remote-debugging-port=9222` on the default `User Data` dir (which Chrome 136+ blocks and suppresses `chrome://inspect/#remote-debugging`), `DevToolsActivePort` stayed on disk pointing to a closed port, and `list_profiles` / `open` falsely reported `"Remote debugging is enabled"`.
+  3. **Cold-launch race & error detail**: `open({ profile, attach: true })` only waited a fixed 600ms; `BrowserSession.open()` rejected on `error` before `close` could report the WebSocket close code/reason; `withPage()` picked `chrome://inspect/#remote-debugging` ahead of normal web tabs if it appeared first.
+- **Fixes (`server/services/builtin/cdp.js`, `server/services/builtin/browserServer.js`)**:
+  - `ensureBrowser()` now reuses an active attached session when `attach === undefined && !headless` and `port` is omitted, equals `curAttach.port`, or equals `def.defaultPort`. `open` only detaches on `attach: false`, `headless: true`, or a different non-default port.
+  - Updated `PORT_ARG` descriptions on Chrome tools to tell models to omit `port` when attached to a signed-in profile (and `open` reminds after attaching).
+  - Added TCP loopback check `isPortReachable()` and `checkRemoteDebuggingStatus(kind)` (never sends an HTTP/WS Upgrade, so never triggers Chrome's Allow dialog). Used in `list_profiles`, `list_pages`, `open({ profile })`, and `attachBrowser()` to detect stale `DevToolsActivePort` files and fail fast with clear Chrome 136+ guidance (do not launch Chrome with `--remote-debugging-port` on the default `User Data` dir).
+  - `ensureBrowser()` now detects an already-occupied WebSocket-only port immediately (suggesting `attach: true` or another port) instead of spawning a doomed Chrome and waiting 20s.
+  - `open({ profile, attach: true })` polls up to 5s for `DevToolsActivePort` to become reachable instead of a hardcoded 600ms sleep.
+  - `BrowserSession.open()` captures the `close` event code/reason and elapsed seconds; `withPage()` skips `chrome://` and `chrome-extension://` tabs when choosing the default tab.
+- **Verified**:
+  - `node --check` clean on `server/services/builtin/cdp.js`, `server/services/builtin/browserServer.js`, and `test/chrome-profile-attach.mjs`.
+  - New `test/chrome-profile-attach.mjs` (raw RFC 6455 WebSocket-only Chrome 144+/159 mock returning 404 on `/json/*`): **12 passed, 0 failed**.
+  - Live real Chrome 159 headless `DevToolsActivePort` check (isolated temp user-data dir): `list_profiles`, `open({ attach: true })`, `navigate({ port: attachPort })`, `evaluate_js({ port: 9222 })`, `close_page({ port: 9222 })`, and `detachBrowser` all passed without killing Chrome.
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), and `test/e2e.mjs` (**All checks passed** on scratch port 3109).
+- **Action needed**: restart the port-3000 RiSriGPT server, AND close the currently running Chrome launched with `--remote-debugging-port=9222` on the default `User Data` dir, reopen Chrome normally, confirm `chrome://inspect/#remote-debugging` is enabled, then attach via `open` with `attach: true`.
+
+### 2026-12-21 — Add YouTube video upload feature using Chrome profile
+> "add video upload to youtube feature using chrome profile. it will ask me select the profile."
+
+Status: **in progress**.

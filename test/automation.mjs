@@ -28,7 +28,28 @@ const IS_WINDOWS = process.platform === 'win32';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-check-'));
 const dbPath = path.join(tmp, 'test.db');
 const workDir = path.join(tmp, 'workspace');
+const fakeChromeUserData = path.join(tmp, 'fake-chrome-user-data');
 fs.mkdirSync(workDir, { recursive: true });
+fs.mkdirSync(path.join(fakeChromeUserData, 'Default'), { recursive: true });
+fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 1'), { recursive: true });
+fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 2'), { recursive: true });
+fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 3'), { recursive: true });
+// Note: Profile 99 intentionally does NOT exist on disk (ghost entry check).
+fs.writeFileSync(
+  path.join(fakeChromeUserData, 'Local State'),
+  JSON.stringify({
+    profile: {
+      last_used: 'Profile 1',
+      info_cache: {
+        Default: { name: 'Personal', gaia_name: 'Alice', user_name: 'alice@secret.example', active_time: 100 },
+        'Profile 1': { name: 'Work Main', gaia_name: 'Alice W', user_name: 'work@secret.example', active_time: 300 },
+        'Profile 2': { name: 'Work Dev', gaia_name: 'Alice D', user_name: 'dev@secret.example', active_time: 200 },
+        'Profile 3': { name: 'Guest Local', active_time: 50 },
+        'Profile 99': { name: 'Deleted Ghost', gaia_name: 'Ghost', user_name: 'ghost@secret.example', active_time: 400 }
+      }
+    }
+  })
+);
 
 const children = [];
 function start(name, args, env = {}) {
@@ -110,7 +131,8 @@ async function main() {
     DB_PATH: dbPath,
     AUTH_DISABLED: '1',
     OPENAI_BASE_URL: `${MOCK}/v1`,
-    OPENAI_MODEL: 'mock-gpt'
+    OPENAI_MODEL: 'mock-gpt',
+    RISPRIGPT_CHROME_USER_DATA_DIR: fakeChromeUserData
   });
 
   const up = await waitFor(async () => (await fetch(`${BASE}/api/health`)).ok);
@@ -122,7 +144,7 @@ async function main() {
   console.log('\nBuilt-in automation servers are registered');
   for (const [name, count] of [
     ['windows', 13],
-    ['chrome', 11],
+    ['chrome', 13],
     ['edge', 11]
   ]) {
     const entry = byName[name];
@@ -289,6 +311,141 @@ async function main() {
 
     const closedPage = await callTool(server, 'close_page');
     check(`${label} close_page`, /Closed tab/.test(textOf(closedPage)), textOf(closedPage));
+  }
+
+  console.log('\nChrome signed-in profiles & DevToolsActivePort attach');
+  {
+    const chrome = byName.chrome;
+    const listTool = chrome?.tools?.find((t) => t.name === 'list_profiles');
+    check('chrome list_profiles is read-only', listTool?.annotations?.readOnlyHint === true, JSON.stringify(listTool));
+
+    const profilesRes = await callTool(chrome, 'list_profiles');
+    const pText = textOf(profilesRes);
+    check(
+      'chrome list_profiles lists existing profiles and marks signed-in/last-used',
+      /Work Main \(Profile 1, signed in, last used\)/.test(pText) &&
+        /Work Dev \(Profile 2, signed in\)/.test(pText) &&
+        /Personal \(Default, signed in\)/.test(pText) &&
+        /Guest Local \(Profile 3, not signed in\)/.test(pText),
+      pText
+    );
+    check('chrome list_profiles skips deleted profile dirs', !pText.includes('Deleted Ghost') && !pText.includes('Profile 99'), pText);
+    check('chrome list_profiles does not leak emails', !pText.includes('@secret.example'), pText);
+    check('chrome list_profiles reports remote debugging off without DevToolsActivePort', /remote debugging on the default profile is off/i.test(pText), pText);
+
+    const noHeadless = await callTool(chrome, 'open', { profile: 'Work Main', headless: true });
+    check('open rejects profile + headless', /cannot run in headless/i.test(textOf(noHeadless)), textOf(noHeadless));
+
+    const noPort = await callTool(chrome, 'open', { profile: 'Work Main', port: 9333 });
+    check('open rejects profile + port', /Cannot combine profile with port/i.test(textOf(noPort)), textOf(noPort));
+
+    const noAttachHeadless = await callTool(chrome, 'open', { attach: true, headless: true });
+    check('open rejects attach + headless', /Cannot combine attach: true with headless/i.test(textOf(noAttachHeadless)), textOf(noAttachHeadless));
+
+    const noAttachPort = await callTool(chrome, 'open', { attach: true, port: 9333 });
+    check('open rejects attach + port', /Cannot combine attach: true with port/i.test(textOf(noAttachPort)), textOf(noAttachPort));
+
+    const noActivePort = await callTool(chrome, 'open', { attach: true });
+    check('open attach fails clearly without DevToolsActivePort', /chrome:\/\/inspect\/#remote-debugging/i.test(textOf(noActivePort)), textOf(noActivePort));
+
+    const ambig = await callTool(chrome, 'open', { profile: 'Work' });
+    check('open rejects ambiguous profile substring', /Multiple Google Chrome profiles match "Work"/i.test(textOf(ambig)), textOf(ambig));
+
+    const missing = await callTool(chrome, 'open', { profile: 'NoSuchProfile' });
+    check('open rejects unknown profile name', /No Google Chrome profile matches "NoSuchProfile"/i.test(textOf(missing)), textOf(missing));
+
+    const badScheme = await callTool(chrome, 'open', { profile: 'Work Main', url: 'javascript:alert(1)' });
+    check('open rejects javascript: URL for real profile', /Refusing to launch a javascript:/i.test(textOf(badScheme)), textOf(badScheme));
+
+    // Real Chrome DevToolsActivePort WebSocket attach test (isolated temp user-data-dir).
+    const { findBrowserExe } = await import('../server/services/builtin/cdp.js');
+    const chromeExe = findBrowserExe('chrome');
+    if (!chromeExe) {
+      skip('Chrome DevToolsActivePort attach', 'chrome not installed');
+    } else {
+      const attachDir = path.join(tmp, 'chrome-attach-dir');
+      fs.mkdirSync(attachDir, { recursive: true });
+      const attachChrome = spawn(
+        chromeExe,
+        [
+          '--headless=new',
+          '--remote-debugging-port=0',
+          `--user-data-dir=${attachDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--remote-allow-origins=*',
+          'about:blank'
+        ],
+        { stdio: 'ignore' }
+      );
+      children.push(attachChrome);
+      const activePortSrc = path.join(attachDir, 'DevToolsActivePort');
+      const ready = await waitFor(async () => {
+        if (!fs.existsSync(activePortSrc)) return false;
+        const lines = fs.readFileSync(activePortSrc, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        return lines.length >= 2 && Number(lines[0]) > 0 && lines[1].startsWith('/devtools/browser/');
+      }, 15000);
+      if (!ready) {
+        skip('Chrome DevToolsActivePort attach', 'headless Chrome did not write DevToolsActivePort');
+      } else {
+        const activePortDst = path.join(fakeChromeUserData, 'DevToolsActivePort');
+        fs.copyFileSync(activePortSrc, activePortDst);
+        const attachPort = Number(fs.readFileSync(activePortSrc, 'utf8').split(/\r?\n/)[0].trim());
+
+        const profilesWithDebug = await callTool(chrome, 'list_profiles');
+        check(
+          'list_profiles detects DevToolsActivePort',
+          new RegExp(`DevToolsActivePort ${attachPort}`).test(textOf(profilesWithDebug)),
+          textOf(profilesWithDebug)
+        );
+
+        const attachedRes = await callTool(chrome, 'open', { attach: true });
+        check('open attach connects over DevToolsActivePort WebSocket', /attached to your running signed-in session/i.test(textOf(attachedRes)), textOf(attachedRes));
+
+        const attachedList = await callTool(chrome, 'list_pages');
+        check('list_pages uses attached session', /attached signed-in session/i.test(textOf(attachedList)), textOf(attachedList));
+
+        const nav = await callTool(chrome, 'navigate', {
+          new_tab: true,
+          url: 'data:text/html,<title>Attached</title><h1>SignedIn</h1><button id="go">Go</button><input id="q"><p id="r"></p><script>go.onclick=()=>{r.textContent="ok"}</script>'
+        });
+        const navText = textOf(nav);
+        const tabMatch = /Opened a new tab \(([^)]+)\)/.exec(navText);
+        check('navigate (new_tab) works on attached session', /Attached/.test(navText) && !!tabMatch, navText);
+
+        const pageId = tabMatch?.[1];
+        const pt = await callTool(chrome, 'page_text', { page_id: pageId });
+        check('page_text works on attached session', /SignedIn/.test(textOf(pt)), textOf(pt));
+
+        const clk = await callTool(chrome, 'click', { page_id: pageId, selector: '#go' });
+        check('click works on attached session', /Clicked <button>/.test(textOf(clk)), textOf(clk));
+
+        const fl = await callTool(chrome, 'fill', { page_id: pageId, selector: '#q', text: 'attach-ok' });
+        check('fill works on attached session', /Filled <input>/.test(textOf(fl)), textOf(fl));
+
+        const ev = await callTool(chrome, 'evaluate_js', {
+          page_id: pageId,
+          expression: '({ r: r.textContent, q: q.value })'
+        });
+        check('evaluate_js works on attached session', /"r": "ok"/.test(textOf(ev)) && /"q": "attach-ok"/.test(textOf(ev)), textOf(ev));
+
+        const sh = await callTool(chrome, 'screenshot', { page_id: pageId, path: 'chrome-attached.png' });
+        check(
+          'screenshot works on attached session',
+          /Saved .*screenshot/.test(textOf(sh)) && fs.existsSync(path.join(workDir, 'chrome-attached.png')),
+          textOf(sh)
+        );
+
+        const cp = await callTool(chrome, 'close_page', { page_id: pageId });
+        check('close_page works on attached session', /Closed tab/.test(textOf(cp)), textOf(cp));
+
+        const detached = await callTool(chrome, 'open', { attach: false, headless: true });
+        check('open attach:false detaches cleanly', /Detached from signed-in Google Chrome session/i.test(textOf(detached)), textOf(detached));
+        check('detaching does not kill the attached Chrome process', attachChrome.exitCode === null, String(attachChrome.exitCode));
+        try { fs.unlinkSync(activePortDst); } catch { /* ignore */ }
+      }
+      try { attachChrome.kill(); } catch { /* ignore */ }
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);
