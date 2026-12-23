@@ -10,6 +10,7 @@ import {
   openIdeWorkspace,
   getIdeState,
   listIdeConversations,
+  listIdeChatHistory,
   selectIdeConversation,
   createIdeConversation,
   sendIdeMessage,
@@ -17,7 +18,11 @@ import {
   focusIdeWindow,
   closeIdeWindow,
   getIdeChangedFiles,
-  getIdeFileDiff
+  getIdeFileDiff,
+  runIdeTerminalCommand,
+  changeIdeTerminalFolder,
+  openNewIdeTerminal,
+  interruptIdeTerminal
 } from '../services/antigravityIde.js';
 
 const router = Router();
@@ -76,6 +81,17 @@ router.get('/instances/:hwnd/conversations', async (req, res) => {
   try {
     const expand = req.query.expand === '1' || req.query.expand === 'true';
     const data = await listIdeConversations(req.params.hwnd, { expand });
+    res.json(data);
+  } catch (e) {
+    handleError(res, e);
+  }
+});
+
+router.get('/instances/:hwnd/history', async (req, res) => {
+  try {
+    const query = String(req.query.q || '');
+    const more = Number(req.query.more || 0);
+    const data = await listIdeChatHistory(req.params.hwnd, { query, more });
     res.json(data);
   } catch (e) {
     handleError(res, e);
@@ -155,6 +171,53 @@ router.get('/instances/:hwnd/changes', async (req, res) => {
 router.get('/file-diff', (req, res) => {
   try {
     const data = getIdeFileDiff(req.query.path);
+    res.json(data);
+  } catch (e) {
+    handleError(res, e);
+  }
+});
+
+router.post('/instances/:hwnd/terminal/run', async (req, res) => {
+  try {
+    const data = await runIdeTerminalCommand(req.params.hwnd, {
+      command: req.body?.command,
+      cwd: req.body?.cwd || '',
+      capture: req.body?.capture !== false,
+      newTerminal: !!req.body?.newTerminal,
+      timeoutMs: req.body?.timeoutMs
+    });
+    res.json(data);
+  } catch (e) {
+    handleError(res, e);
+  }
+});
+
+router.post('/instances/:hwnd/terminal/cd', async (req, res) => {
+  try {
+    const data = await changeIdeTerminalFolder(req.params.hwnd, {
+      cwd: req.body?.cwd,
+      newTerminal: !!req.body?.newTerminal
+    });
+    res.json(data);
+  } catch (e) {
+    handleError(res, e);
+  }
+});
+
+router.post('/instances/:hwnd/terminal/new', async (req, res) => {
+  try {
+    const data = await openNewIdeTerminal(req.params.hwnd, {
+      cwd: req.body?.cwd || ''
+    });
+    res.json(data);
+  } catch (e) {
+    handleError(res, e);
+  }
+});
+
+router.post('/instances/:hwnd/terminal/interrupt', async (req, res) => {
+  try {
+    const data = await interruptIdeTerminal(req.params.hwnd);
     res.json(data);
   } catch (e) {
     handleError(res, e);

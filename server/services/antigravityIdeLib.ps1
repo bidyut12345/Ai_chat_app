@@ -81,6 +81,15 @@ function Get-AgentRootDoc {
   return $best
 }
 
+function Click-AtPoint {
+  param([int]$X, [int]$Y)
+  [RWin]::SetCursorPos($X, $Y) | Out-Null
+  Start-Sleep -Milliseconds 35
+  [RWin]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+  Start-Sleep -Milliseconds 35
+  [RWin]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+}
+
 function Invoke-UiaElement {
   param([System.Windows.Automation.AutomationElement]$El)
   if ($null -eq $El) { return $false }
@@ -103,7 +112,7 @@ function Invoke-UiaElement {
     if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
       $cx = [int]($r.X + ($r.Width / 2))
       $cy = [int]($r.Y + ($r.Height / 2))
-      [RWin]::MouseClick($cx, $cy, 'left', $false)
+      Click-AtPoint -X $cx -Y $cy
       return $true
     }
   } catch {}
@@ -118,7 +127,7 @@ function Click-UiaElementCenter {
     if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
       $cx = [int]($r.X + ($r.Width / 2))
       $cy = [int]($r.Y + ($r.Height / 2))
-      [RWin]::MouseClick($cx, $cy, 'left', $false)
+      Click-AtPoint -X $cx -Y $cy
       return $true
     }
   } catch {}
@@ -768,4 +777,284 @@ function Paste-TextViaClipboard {
       } catch {}
     }
   }
+}
+
+
+function Find-TerminalTextarea {
+  param([System.Windows.Automation.AutomationElement]$WinRoot)
+  if ($null -eq $WinRoot) { return $null }
+  $condEdit = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Edit
+  )
+  $edits = $WinRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condEdit)
+  foreach ($e in $edits) {
+    try {
+      $cls = [string]$e.Current.ClassName
+      $nm = [string]$e.Current.Name
+      if ($cls -like '*xterm-helper-textarea*' -or ($nm -like '*Terminal*' -and $cls -notlike '*input*')) {
+        return $e
+      }
+    } catch {}
+  }
+  return $null
+}
+
+function Run-IdeCommandPalette {
+  param([string]$CommandName)
+  [System.Windows.Forms.SendKeys]::SendWait('^+p')
+  Start-Sleep -Milliseconds 320
+  Paste-TextViaClipboard -Text $CommandName
+  Start-Sleep -Milliseconds 320
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Milliseconds 550
+}
+
+function Test-IdeWorkspaceTrustPrompt {
+  param([System.Windows.Automation.AutomationElement]$WinRoot)
+  if ($null -eq $WinRoot) { return $false }
+  $condBtn = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+  )
+  $btns = $WinRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condBtn)
+  foreach ($b in $btns) {
+    try {
+      if ([string]$b.Current.Name -like 'Yes, I trust the authors*') { return $true }
+    } catch {}
+  }
+  return $false
+}
+
+function Ensure-IdeTerminalFocused {
+  param([long]$Hwnd, [switch]$CreateNew)
+  Focus-IdeWindow -Hwnd $hwnd | Out-Null
+
+  $winRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+  if (Test-IdeWorkspaceTrustPrompt -WinRoot $winRoot) {
+    Throw-IdeJsonError -Code 'workspace_untrusted' -Message 'This Antigravity IDE window is waiting for Workspace Trust approval. Click "Yes, I trust the authors" in the IDE window first, then try again.'
+  }
+
+  if ($CreateNew) {
+    Run-IdeCommandPalette -CommandName 'Terminal: Create New Terminal'
+    Start-Sleep -Milliseconds 450
+    # In a multi-root workspace, VS Code may show a Quick Pick asking which folder to open the terminal in
+    $winRootPick = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $condEdit = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::Edit
+    )
+    $edits = $winRootPick.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condEdit)
+    foreach ($e in $edits) {
+      try {
+        if ([string]$e.Current.Name -like '*current working directory*' -or [string]$e.Current.Name -like '*Select a folder*') {
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 500
+          break
+        }
+      } catch {}
+    }
+    for ($i = 0; $i -lt 12; $i++) {
+      $winRootNew = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+      $taNew = Find-TerminalTextarea -WinRoot $winRootNew
+      if ($null -ne $taNew) {
+        try { $taNew.SetFocus() } catch {}
+        Start-Sleep -Milliseconds 900
+        return $true
+      }
+      Start-Sleep -Milliseconds 250
+    }
+    return $true
+  }
+
+  $ta = Find-TerminalTextarea -WinRoot $winRoot
+  if ($null -ne $ta) {
+    try { $ta.SetFocus() } catch {}
+    Click-UiaElementCenter $ta | Out-Null
+    Start-Sleep -Milliseconds 120
+    return $true
+  }
+
+  # Try switching to Terminal tab directly if panel is open
+  $condTab = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::TabItem
+  )
+  $tabs = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condTab)
+  $termTab = $null
+  foreach ($t in $tabs) {
+    try {
+      if ([string]$t.Current.Name -like 'Terminal*') { $termTab = $t; break }
+    } catch {}
+  }
+  if ($null -ne $termTab) {
+    Click-UiaElementCenter $termTab | Out-Null
+    Start-Sleep -Milliseconds 500
+    $winRoot2 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $ta2 = Find-TerminalTextarea -WinRoot $winRoot2
+    if ($null -ne $ta2) {
+      try { $ta2.SetFocus() } catch {}
+      Click-UiaElementCenter $ta2 | Out-Null
+      Start-Sleep -Milliseconds 350
+      return $true
+    }
+  }
+
+  # Guaranteed fallback: built-in VS Code command always opens/creates/focuses terminal without toggling it closed
+  Run-IdeCommandPalette -CommandName 'Terminal: Focus Terminal'
+  for ($i = 0; $i -lt 14; $i++) {
+    $winRoot3 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $ta3 = Find-TerminalTextarea -WinRoot $winRoot3
+    if ($null -ne $ta3) {
+      try { $ta3.SetFocus() } catch {}
+      Start-Sleep -Milliseconds 950
+      return $true
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  Throw-IdeJsonError -Code 'terminal_unavailable' -Message 'Could not open or focus the Integrated Terminal in this Antigravity IDE window.'
+}
+
+
+function Read-HistoryList {
+  param([System.Windows.Automation.AutomationElement]$AgentDoc, [string]$ActiveTitle)
+  $items = [System.Collections.ArrayList]::new()
+  $seen = @{}
+  $hasMore = $false
+  $moreLabel = $null
+  $moreX = 0
+  $moreY = 0
+  if ($null -eq $AgentDoc) {
+    return [pscustomobject]@{ items = @(); hasMore = $false; moreLabel = $null; moreX = 0; moreY = 0 }
+  }
+
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $condLi = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::ListItem
+  )
+  $listItems = $AgentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condLi)
+
+  foreach ($li in $listItems) {
+    try {
+      $cls = [string]$li.Current.ClassName
+      $rawName = ([string]$li.Current.Name).Trim()
+      if (-not $rawName) { continue }
+      $r = $li.Current.BoundingRectangle
+
+      if ($rawName -match '^Show\s+\d+\s+more') {
+        $hasMore = $true
+        $moreLabel = $rawName
+        if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
+          $moreX = [int]($r.X + ($r.Width / 2))
+          $moreY = [int]($r.Y + ($r.Height / 2))
+        }
+        continue
+      }
+
+      if ($cls -notlike '*cursor-pointer*') { continue }
+
+      # Extract child text tokens to separate Title, Project, and Relative Time cleanly
+      $textParts = [System.Collections.ArrayList]::new()
+      $descs = $li.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Text
+      )))
+      foreach ($d in $descs) {
+        try {
+          $t = ([string]$d.Current.Name).Trim()
+          if ($t) { [void]$textParts.Add($t) }
+        } catch {}
+      }
+
+      $title = $rawName
+      $project = ''
+      $timeAgo = ''
+      $partsArr = $textParts.ToArray()
+      if ($partsArr.Length -ge 1) {
+        $title = $partsArr[0]
+        if ($partsArr.Length -ge 2) {
+          $last = $partsArr[$partsArr.Length - 1]
+          if ($last -match '^(now|\d+[smhdw]|just now)$') {
+            $timeAgo = $last
+            if ($partsArr.Length -ge 3) {
+              $project = $partsArr[1]
+            }
+          } else {
+            $project = $partsArr[1]
+          }
+        }
+      } else {
+        # Fallback regex on rawName: "<Title> <project> [count] <time>"
+        if ($rawName -match '^(.+?)\s+([A-Za-z0-9_.\-]+)(?:\s+\d+)?\s+(now|\d+[smhdw])$') {
+          $title = $Matches[1].Trim()
+          $project = $Matches[2].Trim()
+          $timeAgo = $Matches[3].Trim()
+        }
+      }
+
+      $key = ($title + '|' + $project).ToLowerInvariant()
+      if ($title -and -not $seen.ContainsKey($key)) {
+        $seen[$key] = $true
+        $cx = if (-not $r.IsEmpty -and $r.Width -gt 0) { [int]($r.X + ($r.Width / 2)) } else { 0 }
+        $cy = if (-not $r.IsEmpty -and $r.Height -gt 0) { [int]($r.Y + ($r.Height / 2)) } else { 0 }
+        $isActive = ($ActiveTitle -and $title -ieq $ActiveTitle)
+        [void]$items.Add([pscustomobject]@{
+          index = $items.Count
+          title = $title
+          project = $project
+          time = $timeAgo
+          rawName = $rawName
+          active = [bool]$isActive
+          x = $cx
+          y = $cy
+        })
+      }
+    } catch {}
+  }
+
+  return [pscustomobject]@{
+    items = @($items.ToArray())
+    hasMore = $hasMore
+    moreLabel = $moreLabel
+    moreX = $moreX
+    moreY = $moreY
+  }
+}
+
+function Open-SearchConversations {
+  param([long]$Hwnd)
+  $agentDoc = Ensure-AgentOpen -Hwnd $Hwnd
+  $existing = Read-HistoryList -AgentDoc $agentDoc -ActiveTitle ''
+  if ($existing.items.Count -gt 0) { return $agentDoc }
+
+  $searchBtn = $null
+  for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    $winRootNow = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $docNow = Get-AgentRootDoc -WinRoot $winRootNow
+    if ($null -ne $docNow) {
+      $existingNow = Read-HistoryList -AgentDoc $docNow -ActiveTitle ''
+      if ($existingNow.items.Count -gt 0) { return $docNow }
+      $searchBtn = Find-AgentButton -AgentDoc $docNow -ExactName 'Search Conversations'
+      if ($null -eq $searchBtn) {
+        $searchBtn = Find-AgentButton -AgentDoc $docNow -LikeName '*Search Conversations*'
+      }
+      if ($null -ne $searchBtn) { break }
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  if ($null -eq $searchBtn) {
+    Throw-IdeJsonError -Code 'history_button_not_found' -Message 'Could not find the "Search Conversations" button in the Antigravity Agent panel.'
+  }
+  Invoke-UiaElement $searchBtn | Out-Null
+  for ($i = 0; $i -lt 16; $i++) {
+    Start-Sleep -Milliseconds 250
+    $winRoot2 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+    $agentDoc2 = Get-AgentRootDoc -WinRoot $winRoot2
+    if ($null -ne $agentDoc2) {
+      $check = Read-HistoryList -AgentDoc $agentDoc2 -ActiveTitle ''
+      if ($check.items.Count -gt 0) { return $agentDoc2 }
+    }
+  }
+  return (Get-AgentRootDoc -WinRoot ([System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)))
 }

@@ -694,58 +694,48 @@ if ($targetTitle -and $snapBefore.activeConversation -and $snapBefore.activeConv
   exit 0
 }
 
-function Pick-Target($items) {
+function Pick-HistTarget($items) {
   if ($targetTitle) {
     $exact = $items | Where-Object { $_.title -ieq $targetTitle } | Select-Object -First 1
     if ($null -ne $exact) { return $exact }
-    $part = $items | Where-Object { $_.title -ilike ('*' + $targetTitle + '*') } | Select-Object -First 1
+    $part = $items | Where-Object { $_.title -ilike ('*' + $targetTitle + '*') -or $_.rawName -ilike ('*' + $targetTitle + '*') } | Select-Object -First 1
     if ($null -ne $part) { return $part }
   }
   if ($targetIdx -ge 0 -and $targetIdx -lt $items.Count) { return $items[$targetIdx] }
   return $null
 }
 
-$items = @(Collect-ConversationItems -AgentDoc $agentDoc -ActiveTitle $snapBefore.activeConversation)
-$match = Pick-Target $items
+$agentDoc = Open-SearchConversations -Hwnd $hwnd
+$hist = Read-HistoryList -AgentDoc $agentDoc -ActiveTitle $snapBefore.activeConversation
+$match = Pick-HistTarget $hist.items
 
-# Try toggling the conversation sidebar if the target isn't currently visible
-if ($null -eq $match -or ($match.x -eq 0 -and $match.y -eq 0)) {
-  $sidebarBtn = Find-AgentButton -AgentDoc $agentDoc -ExactName 'Toggle Sidebar'
-  if ($null -ne $sidebarBtn) {
-    Invoke-UiaElement $sidebarBtn | Out-Null
-    Start-Sleep -Milliseconds 450
-    $winRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
-    $agentDoc = Get-AgentRootDoc -WinRoot $winRoot
-    if ($null -ne $agentDoc) {
-      $items = @(Collect-ConversationItems -AgentDoc $agentDoc -ActiveTitle $snapBefore.activeConversation)
-      $match = Pick-Target $items
-    }
+# If not in the initial visible page, filter using the Search Conversations input box
+if ($null -eq $match -and $targetTitle) {
+  Paste-TextViaClipboard -Text $targetTitle
+  Start-Sleep -Milliseconds 500
+  $winRoot2 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+  $agentDoc2 = Get-AgentRootDoc -WinRoot $winRoot2
+  if ($null -ne $agentDoc2) {
+    $hist2 = Read-HistoryList -AgentDoc $agentDoc2 -ActiveTitle $snapBefore.activeConversation
+    $match = Pick-HistTarget $hist2.items
   }
 }
 
 $clicked = $false
 if ($null -ne $match -and $match.x -gt 0 -and $match.y -gt 0) {
-  [RWin]::MouseClick([int]$match.x, [int]$match.y, 'left', $false)
+  Click-AtPoint -X ([int]$match.x) -Y ([int]$match.y)
   $clicked = $true
 } elseif ($targetTitle) {
-  # Fallback: use the Search Conversations button to locate older conversations
-  $searchBtn = Find-AgentButton -AgentDoc $agentDoc -ExactName 'Search Conversations'
-  if ($null -ne $searchBtn) {
-    Invoke-UiaElement $searchBtn | Out-Null
-    Start-Sleep -Milliseconds 400
-    Paste-TextViaClipboard -Text $targetTitle
-    Start-Sleep -Milliseconds 450
-    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    $clicked = $true
-  }
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  $clicked = $true
 }
 
 if (-not $clicked) {
+  [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
   Throw-IdeJsonError -Code 'conversation_not_found' -Message ('Could not find conversation "' + $targetTitle + '" in this Antigravity IDE window.')
 }
 
-# Wait briefly for the active conversation title to update
-for ($i = 0; $i -lt 12; $i++) {
+for ($i = 0; $i -lt 14; $i++) {
   Start-Sleep -Milliseconds 250
   $snapCheck = Read-AgentSnapshot -Hwnd $hwnd
   if ($targetTitle -and $snapCheck.activeConversation -and ($snapCheck.activeConversation -ieq $targetTitle -or $snapCheck.activeConversation -ilike ('*' + $targetTitle + '*'))) {
@@ -768,6 +758,76 @@ $snapAfter = Read-AgentSnapshot -Hwnd $hwnd -IncludeMessages
           RI_HWND: String(hwnd),
           RI_TITLE: cleanTitle,
           RI_INDEX: hasIndex ? String(Number(index)) : ''
+        },
+        json: true,
+        timeout: 30000
+      }
+    )
+  );
+}
+
+/**
+ * List old chats from Antigravity IDE's "Search Conversations" history view.
+ * Supports optional server-side search query and "Show N more..." pagination,
+ * then closes the overlay with Escape so the IDE stays clean.
+ */
+export async function listIdeChatHistory(rawHwnd, { query = '', more = 0 } = {}) {
+  const hwnd = parseHwnd(rawHwnd);
+  const cleanQuery = String(query || '').trim();
+  const loadMoreSteps = Math.max(0, Math.min(Number(more) || 0, 4));
+
+  return enqueueIdeAction(() =>
+    runPsAsync(
+      `${IDE_PS_HELPERS}
+$hwnd = [long]$env:RI_HWND
+$query = [string]$env:RI_QUERY
+$moreSteps = [int]$env:RI_MORE
+
+Focus-IdeWindow -Hwnd $hwnd | Out-Null
+$snapBefore = Read-AgentSnapshot -Hwnd $hwnd
+$agentDoc = Open-SearchConversations -Hwnd $hwnd
+
+if ($query) {
+  Paste-TextViaClipboard -Text $query
+  Start-Sleep -Milliseconds 500
+}
+
+for ($step = 0; $step -lt $moreSteps; $step++) {
+  $curDoc = Get-AgentRootDoc -WinRoot ([System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd))
+  $curHist = Read-HistoryList -AgentDoc $curDoc -ActiveTitle $snapBefore.activeConversation
+  if (-not $curHist.hasMore -or $curHist.moreX -le 0) { break }
+  Click-AtPoint -X ([int]$curHist.moreX) -Y ([int]$curHist.moreY)
+  Start-Sleep -Milliseconds 500
+}
+
+$finalDoc = Get-AgentRootDoc -WinRoot ([System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd))
+$hist = Read-HistoryList -AgentDoc $finalDoc -ActiveTitle $snapBefore.activeConversation
+
+# Close the Search Conversations overlay cleanly
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 120
+
+[pscustomobject]@{
+  hwnd = $hwnd
+  activeConversation = $snapBefore.activeConversation
+  query = $query
+  hasMore = [bool]$hist.hasMore
+  moreLabel = $hist.moreLabel
+  conversations = @($hist.items | ForEach-Object {
+    [pscustomobject]@{
+      index = $_.index
+      title = $_.title
+      project = $_.project
+      time = $_.time
+      active = [bool]$_.active
+    }
+  })
+} | ConvertTo-Json -Depth 6 -Compress`,
+      {
+        env: {
+          RI_HWND: String(hwnd),
+          RI_QUERY: cleanQuery,
+          RI_MORE: String(loadMoreSteps)
         },
         json: true,
         timeout: 30000
@@ -1105,4 +1165,260 @@ export function getIdeFileDiff(rawFilePath) {
     isUntracked,
     diff: diff.slice(0, 120000)
   };
+}
+
+/* ── Antigravity IDE Integrated Terminal Control ── */
+
+function validateTerminalCwd(rawCwd) {
+  const cleaned = String(rawCwd || '').trim();
+  if (!cleaned) return null;
+  const expanded =
+    cleaned === '~'
+      ? os.homedir()
+      : cleaned.startsWith('~/') || cleaned.startsWith('~\\')
+        ? path.join(os.homedir(), cleaned.slice(2))
+        : cleaned;
+  const abs = path.resolve(expanded);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+    throw new IdeError(`Folder does not exist: ${abs}`, { status: 400, code: 'invalid_cwd' });
+  }
+  return abs;
+}
+
+/** Escape a string for PowerShell single-quoted literal `'...'`. */
+export function psSingleQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, "''")}'`;
+}
+
+/**
+ * Build a dot-sourceable PowerShell runner script that executes inside Antigravity IDE's
+ * Integrated Terminal while teeing output to `outFile`, saving the resulting CWD to `cwdFile`,
+ * and writing the exit code to `doneFile` upon completion.
+ */
+export function buildIdeTerminalRunnerScript({ command, cwd, outFile, cwdFile, doneFile }) {
+  const lines = [
+    '$__ri_prev_err = $ErrorActionPreference',
+    '$ErrorActionPreference = "Continue"'
+  ];
+  if (cwd) {
+    lines.push(`Set-Location -LiteralPath ${psSingleQuote(cwd)}`);
+  }
+  const cmdText = String(command || '').trim();
+  if (cmdText) {
+    lines.push(`$global:LASTEXITCODE = 0`);
+    lines.push(`$__ri_cmd_ok = $true`);
+    lines.push(`& {`);
+    lines.push(cmdText);
+    lines.push(`} *>&1 | Tee-Object -FilePath ${psSingleQuote(outFile)}`);
+    lines.push(`$__ri_code = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }`);
+  } else {
+    lines.push(`"" | Set-Content -LiteralPath ${psSingleQuote(outFile)} -Encoding UTF8`);
+    lines.push(`$__ri_code = 0`);
+  }
+  lines.push(`[System.IO.File]::WriteAllText(${psSingleQuote(cwdFile)}, (Get-Location).Path, [System.Text.UTF8Encoding]::new($false))`);
+  lines.push(`[System.IO.File]::WriteAllText(${psSingleQuote(doneFile)}, [string]$__ri_code, [System.Text.UTF8Encoding]::new($false))`);
+  lines.push('$ErrorActionPreference = $__ri_prev_err');
+  return lines.join('\r\n') + '\r\n';
+}
+
+async function sendLineToIdeTerminal(hwnd, lineText, { createNew = false, pressEnter = true } = {}) {
+  return runPsAsync(
+    `${IDE_PS_HELPERS}
+$hwnd = [long]$env:RI_HWND
+$text = [string]$env:RI_TEXT
+$createNew = ($env:RI_NEW -eq '1')
+$pressEnter = ($env:RI_ENTER -ne '0')
+
+Ensure-IdeTerminalFocused -Hwnd $hwnd -CreateNew:$createNew | Out-Null
+if ($text.Length -gt 0) {
+  Paste-TextViaClipboard -Text $text
+  Start-Sleep -Milliseconds 100
+}
+if ($pressEnter) {
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Milliseconds 150
+}
+[pscustomobject]@{ ok = $true; hwnd = $hwnd } | ConvertTo-Json -Compress`,
+    {
+      env: {
+        RI_HWND: String(hwnd),
+        RI_TEXT: String(lineText || ''),
+        RI_NEW: createNew ? '1' : '0',
+        RI_ENTER: pressEnter ? '1' : '0'
+      },
+      json: true,
+      timeout: 30000
+    }
+  );
+}
+
+/**
+ * Execute a command inside the selected Antigravity IDE window's Integrated Terminal.
+ * - When `capture: true` (default), dot-sources a temp `.ps1` in the IDE terminal so
+ *   directory changes (`cd` / `Set-Location`) persist, output appears live in the IDE
+ *   terminal AND is captured back with exit code & resulting CWD.
+ * - When `capture: false`, pastes the command (with optional `Set-Location`) verbatim.
+ */
+export async function runIdeTerminalCommand(
+  rawHwnd,
+  { command, cwd = '', capture = true, newTerminal = false, timeoutMs = 45000 } = {}
+) {
+  const hwnd = parseHwnd(rawHwnd);
+  const cleanCmd = String(command || '').trim();
+  const validCwd = validateTerminalCwd(cwd);
+  if (!cleanCmd && !validCwd) {
+    throw new IdeError('Command or target folder is required.', { status: 400, code: 'empty_command' });
+  }
+  const waitMs = Math.max(2000, Math.min(Number(timeoutMs) || 45000, 180000));
+
+  return enqueueIdeAction(async () => {
+    if (!capture) {
+      const rawLine = validCwd && cleanCmd
+        ? `Set-Location -LiteralPath ${psSingleQuote(validCwd)}; ${cleanCmd}`
+        : validCwd
+          ? `Set-Location -LiteralPath ${psSingleQuote(validCwd)}`
+          : cleanCmd;
+      await sendLineToIdeTerminal(hwnd, rawLine, { createNew: !!newTerminal, pressEnter: true });
+      return {
+        ok: true,
+        hwnd,
+        captured: false,
+        command: cleanCmd,
+        cwd: validCwd || null,
+        output: '',
+        exitCode: null,
+        timedOut: false
+      };
+    }
+
+    const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risrigpt-ideterm-'));
+    const scriptFile = path.join(runDir, 'run.ps1');
+    const outFile = path.join(runDir, 'out.txt');
+    const cwdFile = path.join(runDir, 'cwd.txt');
+    const doneFile = path.join(runDir, 'done.txt');
+    const startedAt = Date.now();
+
+    try {
+      const script = buildIdeTerminalRunnerScript({
+        command: cleanCmd,
+        cwd: validCwd,
+        outFile,
+        cwdFile,
+        doneFile
+      });
+      // UTF-8 with BOM so Windows PowerShell 5.1 reads Unicode cleanly
+      fs.writeFileSync(scriptFile, '\uFEFF' + script, 'utf8');
+
+      await sendLineToIdeTerminal(hwnd, `. ${psSingleQuote(scriptFile)}`, {
+        createNew: !!newTerminal,
+        pressEnter: true
+      });
+
+      let finished = false;
+      while (Date.now() - startedAt < waitMs) {
+        if (fs.existsSync(doneFile)) {
+          finished = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      let output = '';
+      if (fs.existsSync(outFile)) {
+        try {
+          // PowerShell 5.1 Tee-Object writes UTF-16LE by default
+          const buf = fs.readFileSync(outFile);
+          if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+            output = buf.slice(2).toString('utf16le');
+          } else if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+            output = buf.slice(3).toString('utf8');
+          } else {
+            output = buf.toString('utf8');
+          }
+        } catch {}
+      }
+
+      let newCwd = validCwd || null;
+      if (fs.existsSync(cwdFile)) {
+        try {
+          const c = fs.readFileSync(cwdFile, 'utf8').trim();
+          if (c) newCwd = c;
+        } catch {}
+      }
+
+      let exitCode = null;
+      if (finished) {
+        try {
+          const rawCode = fs.readFileSync(doneFile, 'utf8').trim();
+          const n = Number(rawCode);
+          exitCode = Number.isFinite(n) ? n : 0;
+        } catch {
+          exitCode = 0;
+        }
+      }
+
+      return {
+        ok: true,
+        hwnd,
+        captured: true,
+        command: cleanCmd,
+        cwd: newCwd,
+        output: output.slice(0, 120000),
+        exitCode,
+        timedOut: !finished,
+        durationMs: Date.now() - startedAt
+      };
+    } finally {
+      setTimeout(() => {
+        try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {}
+      }, 1500).unref();
+    }
+  });
+}
+
+export async function changeIdeTerminalFolder(rawHwnd, { cwd, newTerminal = false } = {}) {
+  const validCwd = validateTerminalCwd(cwd);
+  if (!validCwd) {
+    throw new IdeError('Folder path is required.', { status: 400, code: 'missing_cwd' });
+  }
+  return runIdeTerminalCommand(rawHwnd, {
+    command: '',
+    cwd: validCwd,
+    capture: true,
+    newTerminal: !!newTerminal,
+    timeoutMs: 15000
+  });
+}
+
+export async function openNewIdeTerminal(rawHwnd, { cwd = '' } = {}) {
+  const hwnd = parseHwnd(rawHwnd);
+  const validCwd = validateTerminalCwd(cwd);
+  if (validCwd) {
+    return runIdeTerminalCommand(hwnd, {
+      command: '',
+      cwd: validCwd,
+      capture: true,
+      newTerminal: true,
+      timeoutMs: 15000
+    });
+  }
+  return enqueueIdeAction(async () => {
+    await sendLineToIdeTerminal(hwnd, '', { createNew: true, pressEnter: false });
+    return { ok: true, hwnd, cwd: null };
+  });
+}
+
+export async function interruptIdeTerminal(rawHwnd) {
+  const hwnd = parseHwnd(rawHwnd);
+  return enqueueIdeAction(() =>
+    runPsAsync(
+      `${IDE_PS_HELPERS}
+$hwnd = [long]$env:RI_HWND
+Ensure-IdeTerminalFocused -Hwnd $hwnd | Out-Null
+[System.Windows.Forms.SendKeys]::SendWait('^c')
+Start-Sleep -Milliseconds 150
+[pscustomobject]@{ ok = $true; hwnd = $hwnd } | ConvertTo-Json -Compress`,
+      { env: { RI_HWND: String(hwnd) }, json: true, timeout: 20000 }
+    )
+  );
 }

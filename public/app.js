@@ -10569,6 +10569,11 @@ const ideUi = {
   conversations: [],
   changedFiles: [],
   selectedDiffPath: '',
+  activeTab: 'agent',
+  histories: {},
+  terminals: {},
+  termBrowserPath: '',
+  termBrowserParent: null,
   busy: false,
   syncTimer: null,
   browserPath: '',
@@ -10621,7 +10626,9 @@ function setIdeControlsDisabled(disabled) {
   const ids = [
     '#btn-ide-open-submit', '#btn-ide-focus', '#btn-ide-cancel', '#btn-ide-close-window',
     '#btn-ide-new-conv', '#btn-ide-switch-by-title', '#btn-ide-expand-convs',
-    '#btn-ide-send', '#btn-ide-new-and-send'
+    '#btn-ide-send', '#btn-ide-new-and-send',
+    '#btn-ide-hist-search', '#btn-ide-hist-refresh', '#btn-ide-hist-more',
+    '#btn-ide-term-run', '#btn-ide-term-cd', '#btn-ide-term-new', '#btn-ide-term-ctrlc'
   ];
   for (const sel of ids) {
     const btn = $(sel);
@@ -10790,6 +10797,8 @@ function renderIdeDetail() {
 
   renderIdeTranscript(d);
   renderIdeConversationsList();
+  renderIdeTerminalSection(inst);
+  if (ideUi.activeTab === 'history') renderIdeHistorySection();
 }
 
 function renderIdeTranscript(d) {
@@ -11260,9 +11269,27 @@ async function closeIdeInstance(hwnd, label = '') {
   }
 }
 
+function toggleDialogMaximize(dlg, btn) {
+  if (!dlg) return;
+  const maxed = dlg.classList.toggle('is-maximized');
+  if (btn) {
+    btn.textContent = maxed ? '❐' : '⛶';
+    btn.title = maxed ? 'Restore size' : 'Maximize';
+    btn.setAttribute('aria-label', maxed ? 'Restore size' : 'Maximize');
+    btn.setAttribute('aria-pressed', maxed ? 'true' : 'false');
+  }
+}
+
 function initIdeControlEvents() {
   const dlg = $('#dlg-ide-control');
   if (!dlg) return;
+
+  const maxBtn = $('#btn-ide-maximize');
+  maxBtn?.addEventListener('click', () => toggleDialogMaximize(dlg, maxBtn));
+  dlg.querySelector('.ide-head')?.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, input, a')) return;
+    toggleDialogMaximize(dlg, maxBtn);
+  });
 
   $('#btn-ide-close')?.addEventListener('click', () => closeIdeControlModal());
   dlg.addEventListener('close', () => stopIdeAutoSync());
@@ -11308,6 +11335,12 @@ function initIdeControlEvents() {
   $('#ide-sel-files')?.addEventListener('click', () => openIdeFilesDialog());
 
   const filesDlg = $('#dlg-ide-files');
+  const filesMaxBtn = $('#btn-ide-files-maximize');
+  filesMaxBtn?.addEventListener('click', () => toggleDialogMaximize(filesDlg, filesMaxBtn));
+  filesDlg?.querySelector('.ide-head')?.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, input, a')) return;
+    toggleDialogMaximize(filesDlg, filesMaxBtn);
+  });
   $('#btn-ide-files-close')?.addEventListener('click', () => { if (filesDlg?.open) filesDlg.close(); });
   filesDlg?.addEventListener('click', (e) => { if (e.target === filesDlg) filesDlg.close(); });
   $('#btn-ide-files-refresh')?.addEventListener('click', () => refreshIdeChangedFiles({ expand: true }));
@@ -11316,6 +11349,79 @@ function initIdeControlEvents() {
     ideUi.selectedDiffPath = '';
     $('#ide-files-diff-wrap')?.classList.add('hidden');
     renderIdeChangedFilesList();
+  });
+
+  // Agent / History / Terminal tab switcher & actions
+  $('#ide-tab-agent')?.addEventListener('click', () => setIdeActiveTab('agent'));
+  $('#ide-tab-history')?.addEventListener('click', () => setIdeActiveTab('history'));
+  $('#ide-tab-terminal')?.addEventListener('click', () => setIdeActiveTab('terminal'));
+  $('#btn-ide-hist-search')?.addEventListener('click', () => loadIdeChatHistory({ resetMore: true }));
+  $('#btn-ide-hist-refresh')?.addEventListener('click', () => loadIdeChatHistory({ resetMore: false }));
+  $('#btn-ide-hist-more')?.addEventListener('click', () => loadIdeChatHistory({ loadMore: true }));
+  $('#ide-hist-search')?.addEventListener('input', () => renderIdeHistorySection());
+  $('#ide-hist-search')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      loadIdeChatHistory({ resetMore: true });
+    }
+  });
+  $('#ide-hist-scope-ws')?.addEventListener('change', () => renderIdeHistorySection());
+  $('#ide-term-folder')?.addEventListener('change', (e) => {
+    const t = getIdeTerminalState(ideUi.selectedHwnd);
+    if (t) {
+      t.cwd = e.currentTarget.value || '';
+      updateIdeTerminalPrompt();
+    }
+  });
+  $('#btn-ide-term-cd')?.addEventListener('click', () => changeIdeTermFolderFromUi());
+  $('#btn-ide-term-new')?.addEventListener('click', () => openNewIdeTermFromUi());
+  $('#btn-ide-term-ctrlc')?.addEventListener('click', () => interruptIdeTermFromUi());
+  $('#btn-ide-term-clear')?.addEventListener('click', () => {
+    const t = getIdeTerminalState(ideUi.selectedHwnd);
+    if (t) {
+      t.entries = [];
+      renderIdeTerminalOutput();
+    }
+  });
+  $('#btn-ide-term-run')?.addEventListener('click', () => runIdeTermCommandFromUi());
+  $('#ide-term-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runIdeTermCommandFromUi();
+      return;
+    }
+    const t = getIdeTerminalState(ideUi.selectedHwnd);
+    if (!t || !t.history.length) return;
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (t.histIdx < 0) t.histIdx = t.history.length - 1;
+      else if (t.histIdx > 0) t.histIdx--;
+      e.currentTarget.value = t.history[t.histIdx] || '';
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (t.histIdx >= 0 && t.histIdx < t.history.length - 1) {
+        t.histIdx++;
+        e.currentTarget.value = t.history[t.histIdx] || '';
+      } else {
+        t.histIdx = -1;
+        e.currentTarget.value = '';
+      }
+    }
+  });
+  $('#btn-ide-term-browse')?.addEventListener('click', () => {
+    const t = getIdeTerminalState(ideUi.selectedHwnd);
+    browseIdeTermFolder(t?.cwd || '');
+  });
+  $('#btn-ide-term-browse-up')?.addEventListener('click', () => browseIdeTermFolder(ideUi.termBrowserParent || ''));
+  $('#btn-ide-term-browse-close')?.addEventListener('click', () => $('#ide-term-browser')?.classList.add('hidden'));
+  $('#btn-ide-term-browse-use')?.addEventListener('click', async () => {
+    if (!ideUi.termBrowserPath) return;
+    const t = getIdeTerminalState(ideUi.selectedHwnd);
+    if (t) t.cwd = ideUi.termBrowserPath;
+    $('#ide-term-browser')?.classList.add('hidden');
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    renderIdeTerminalSection(inst);
+    await changeIdeTermFolderFromUi();
   });
 
   $('#btn-ide-load-convs')?.addEventListener('click', () => {
@@ -11514,4 +11620,527 @@ async function openIdeFilesDialog() {
 
   // Always fetch fresh list (and auto-expand only if none were already visible)
   await refreshIdeChangedFiles({ expand: ideUi.changedFiles.length === 0 });
+}
+
+
+/* ── Antigravity IDE Integrated Terminal UI ── */
+function getIdeTerminalState(hwnd) {
+  if (!hwnd) return null;
+  const key = String(hwnd);
+  if (!ideUi.terminals[key]) {
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(hwnd));
+    ideUi.terminals[key] = {
+      cwd: inst?.folders?.[0] || '',
+      entries: [],
+      history: [],
+      histIdx: -1
+    };
+  }
+  return ideUi.terminals[key];
+}
+
+function setIdeActiveTab(tab) {
+  ideUi.activeTab = tab === 'terminal' ? 'terminal' : tab === 'history' ? 'history' : 'agent';
+  const isAgent = ideUi.activeTab === 'agent';
+  const isHist = ideUi.activeTab === 'history';
+  const isTerm = ideUi.activeTab === 'terminal';
+  $('#ide-tab-agent')?.classList.toggle('active', isAgent);
+  $('#ide-tab-agent')?.setAttribute('aria-selected', String(isAgent));
+  $('#ide-tab-history')?.classList.toggle('active', isHist);
+  $('#ide-tab-history')?.setAttribute('aria-selected', String(isHist));
+  $('#ide-tab-terminal')?.classList.toggle('active', isTerm);
+  $('#ide-tab-terminal')?.setAttribute('aria-selected', String(isTerm));
+  $('#ide-pane-agent')?.classList.toggle('hidden', !isAgent);
+  $('#ide-pane-history')?.classList.toggle('hidden', !isHist);
+  $('#ide-pane-terminal')?.classList.toggle('hidden', !isTerm);
+  if (isHist) {
+    renderIdeHistorySection();
+    const h = getIdeHistoryState(ideUi.selectedHwnd);
+    if (h && !h.loaded && !h.loading && ideUi.selectedHwnd) {
+      loadIdeChatHistory({ resetMore: true });
+    }
+  } else if (isTerm) {
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    renderIdeTerminalSection(inst);
+    $('#ide-term-input')?.focus();
+  }
+}
+
+/* ── Antigravity IDE Chat History UI ── */
+function getIdeHistoryState(hwnd) {
+  if (!hwnd) return null;
+  const key = String(hwnd);
+  if (!ideUi.histories[key]) {
+    ideUi.histories[key] = {
+      items: [],
+      query: '',
+      moreSteps: 0,
+      hasMore: false,
+      moreLabel: '',
+      loaded: false,
+      loading: false,
+      error: ''
+    };
+  }
+  return ideUi.histories[key];
+}
+
+function renderIdeHistorySection() {
+  const list = $('#ide-hist-list');
+  const countEl = $('#ide-hist-count');
+  const footer = $('#ide-hist-footer');
+  const moreBtn = $('#btn-ide-hist-more');
+  const scopeLbl = $('#ide-hist-scope-lbl');
+  if (!list) return;
+
+  const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+  const wsName = String(inst?.workspaceName || '').trim();
+  if (scopeLbl) {
+    scopeLbl.textContent = wsName ? `This workspace (${wsName})` : 'This workspace only';
+  }
+
+  const h = getIdeHistoryState(ideUi.selectedHwnd);
+  if (!h) {
+    list.innerHTML = '';
+    if (countEl) countEl.textContent = '';
+    footer?.classList.add('hidden');
+    return;
+  }
+
+  if (h.loading && !h.items.length) {
+    list.innerHTML = '<div class="muted" style="padding:16px;font-size:12.5px;">Loading old conversations from Antigravity IDE…</div>';
+    if (countEl) countEl.textContent = 'Loading…';
+    footer?.classList.add('hidden');
+    return;
+  }
+
+  if (h.error && !h.items.length) {
+    list.innerHTML = '';
+    list.append(el('div', { class: 'ide-hist-empty is-err' }, h.error));
+    if (countEl) countEl.textContent = '';
+    footer?.classList.add('hidden');
+    return;
+  }
+
+  const q = ($('#ide-hist-search')?.value || '').trim().toLowerCase();
+  const wsOnly = !!$('#ide-hist-scope-ws')?.checked && !!wsName;
+  const wsLower = wsName.toLowerCase();
+
+  const activeTitle = (
+    (ideUi.detail && Number(ideUi.detail.hwnd) === Number(ideUi.selectedHwnd) ? ideUi.detail.activeConversation : inst?.activeConversation) || ''
+  ).toLowerCase();
+
+  const filtered = (h.items || []).filter((c) => {
+    if (wsOnly) {
+      const proj = String(c.project || '').toLowerCase();
+      if (!proj || (!proj.includes(wsLower) && !wsLower.includes(proj))) return false;
+    }
+    if (q) {
+      const hay = `${c.title || ''} ${c.project || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (countEl) {
+    countEl.textContent = h.loaded
+      ? `${filtered.length}${filtered.length !== h.items.length ? ` of ${h.items.length}` : ''} shown`
+      : '';
+  }
+
+  list.innerHTML = '';
+  if (!h.loaded) {
+    list.append(
+      el(
+        'div',
+        { class: 'ide-hist-empty' },
+        'Click "↻ Load" to fetch old conversations from Antigravity IDE\'s Search Conversations history. Briefly focuses the IDE window while reading.'
+      )
+    );
+    footer?.classList.add('hidden');
+    return;
+  }
+
+  if (!filtered.length) {
+    list.append(
+      el(
+        'div',
+        { class: 'ide-hist-empty' },
+        q
+          ? `No loaded conversation matches "${q}". Press Enter or click "Search" to search older chats inside Antigravity IDE.`
+          : wsOnly
+            ? `No loaded conversations found for workspace "${wsName}". Uncheck the workspace filter or click "Show more…".`
+            : 'No conversations found.'
+      )
+    );
+  } else {
+    for (const c of filtered) {
+      const isAct = activeTitle
+        ? String(c.title || '').toLowerCase() === activeTitle
+        : !!c.active;
+      list.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `ide-hist-row${isAct ? ' active' : ''}`,
+            title: `${c.title}${c.project ? ` · ${c.project}` : ''}${c.time ? ` · ${c.time}` : ''}`,
+            onclick: async () => {
+              await switchIdeConversation({ title: c.title, index: c.index });
+              setIdeActiveTab('agent');
+            }
+          },
+          el(
+            'div',
+            { class: 'ide-hist-row-main' },
+            el('div', { class: 'ide-hist-row-title' }, `💬 ${c.title}`),
+            c.project ? el('span', { class: 'ide-hist-proj' }, c.project) : null
+          ),
+          el(
+            'div',
+            { class: 'ide-hist-row-right' },
+            c.time ? el('span', { class: 'ide-hist-time' }, c.time) : null,
+            isAct ? el('span', { class: 'ide-meta-tag' }, 'Active') : null
+          )
+        )
+      );
+    }
+  }
+
+  if (footer && moreBtn) {
+    footer.classList.toggle('hidden', !h.hasMore);
+    moreBtn.textContent = h.moreLabel || 'Show more…';
+  }
+}
+
+async function loadIdeChatHistory({ resetMore = false, loadMore = false } = {}) {
+  const hwnd = ideUi.selectedHwnd;
+  if (!hwnd) return;
+  const h = getIdeHistoryState(hwnd);
+  if (!h) return;
+
+  const query = ($('#ide-hist-search')?.value || '').trim();
+  if (resetMore) h.moreSteps = 0;
+  if (loadMore) h.moreSteps = Math.min((h.moreSteps || 0) + 1, 4);
+  h.query = query;
+  h.loading = true;
+  h.error = '';
+  renderIdeHistorySection();
+
+  setIdeControlsDisabled(true);
+  setIdeBanner(query ? `Searching Antigravity IDE chat history for "${query}"…` : 'Loading Antigravity IDE chat history…');
+  try {
+    const qs = new URLSearchParams();
+    if (query) qs.set('q', query);
+    if (h.moreSteps > 0) qs.set('more', String(h.moreSteps));
+    const res = await api(`/ide/instances/${encodeURIComponent(hwnd)}/history${qs.toString() ? `?${qs.toString()}` : ''}`);
+    h.items = Array.isArray(res.conversations) ? res.conversations : [];
+    h.hasMore = !!res.hasMore;
+    h.moreLabel = res.moreLabel || '';
+    h.loaded = true;
+    h.loading = false;
+    // Also mirror into the Agent drawer conversation list for quick switching
+    ideUi.conversations = h.items.map((c) => ({ index: c.index, title: c.title, active: c.active }));
+    renderIdeConversationsList();
+    renderIdeHistorySection();
+    setIdeBanner(`Loaded ${h.items.length} conversation${h.items.length === 1 ? '' : 's'} from history.`, 'ok');
+  } catch (e) {
+    h.loading = false;
+    h.error = e.message || 'Could not load chat history.';
+    renderIdeHistorySection();
+    setIdeBanner(h.error, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+function updateIdeTerminalPrompt() {
+  const promptEl = $('#ide-term-prompt');
+  if (!promptEl) return;
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  const cwd = (t?.cwd || '').trim();
+  const base = cwd ? cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || cwd : '';
+  promptEl.textContent = base ? `PS ${base}>` : 'PS>';
+  promptEl.title = cwd || 'Active IDE terminal folder';
+}
+
+function renderIdeTerminalSection(inst) {
+  const sel = $('#ide-term-folder');
+  if (!sel || !inst) return;
+  const t = getIdeTerminalState(inst.hwnd);
+  const folders = Array.isArray(inst.folders) ? inst.folders.filter(Boolean) : [];
+  if (!t.cwd && folders.length) t.cwd = folders[0];
+
+  const options = [];
+  const seen = new Set();
+  const pushOpt = (p, labelPrefix = '') => {
+    const clean = String(p || '').trim();
+    if (!clean) return;
+    const k = clean.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    const shortName = clean.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || clean;
+    options.push({ path: clean, label: `${labelPrefix}${shortName} — ${clean}` });
+  };
+
+  for (const f of folders) pushOpt(f, folders.length > 1 ? '📁 ' : '');
+  if (t.cwd) pushOpt(t.cwd, '📂 ');
+
+  sel.innerHTML = '';
+  if (!options.length) {
+    sel.append(el('option', { value: '' }, '(Default IDE terminal folder)'));
+  } else {
+    for (const opt of options) {
+      const o = el('option', { value: opt.path }, opt.label);
+      if (t.cwd && opt.path.toLowerCase() === t.cwd.toLowerCase()) o.selected = true;
+      sel.append(o);
+    }
+  }
+  updateIdeTerminalPrompt();
+  renderIdeTerminalOutput();
+}
+
+function renderIdeTerminalOutput() {
+  const out = $('#ide-term-output');
+  if (!out) return;
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  const entries = t?.entries || [];
+  out.innerHTML = '';
+
+  if (!entries.length) {
+    out.append(
+      el(
+        'div',
+        { class: 'ide-term-empty' },
+        'Commands execute directly inside this Antigravity IDE window\'s Integrated Terminal. Pick a workspace folder above or type a command below.'
+      )
+    );
+    return;
+  }
+
+  for (const entry of entries) {
+    const statusCls = entry.error
+      ? 'is-err'
+      : entry.timedOut
+        ? 'is-warn'
+        : entry.exitCode === 0
+          ? 'is-ok'
+          : entry.exitCode != null
+            ? 'is-err'
+            : 'is-info';
+    const statusText = entry.error
+      ? 'error'
+      : entry.running
+        ? 'running…'
+        : entry.timedOut
+          ? 'still running in IDE'
+          : entry.exitCode != null
+            ? `exit ${entry.exitCode}${entry.durationMs != null ? ` · ${(entry.durationMs / 1000).toFixed(1)}s` : ''}`
+            : 'sent to IDE';
+
+    out.append(
+      el(
+        'div',
+        { class: 'ide-term-entry' },
+        el(
+          'div',
+          { class: 'ide-term-entry-head' },
+          el('span', { class: 'ide-term-cmd' }, `${entry.cwd ? `[${entry.cwd}] ` : ''}$ ${entry.command}`),
+          el('span', { class: `ide-term-badge ${statusCls}` }, statusText)
+        ),
+        entry.output ? el('pre', { class: 'ide-term-pre' }, entry.output) : null,
+        entry.error ? el('div', { class: 'ide-term-err' }, entry.error) : null
+      )
+    );
+  }
+  out.scrollTop = out.scrollHeight;
+}
+
+async function browseIdeTermFolder(startPath = '') {
+  const browser = $('#ide-term-browser');
+  const listEl = $('#ide-term-browser-list');
+  const pathEl = $('#ide-term-browser-path');
+  if (!browser || !listEl) return;
+  browser.classList.remove('hidden');
+  listEl.innerHTML = '<div class="muted" style="padding:8px;font-size:12px;">Loading…</div>';
+  try {
+    const qs = startPath ? `?path=${encodeURIComponent(startPath)}` : '';
+    const data = await api(`/fs/browse${qs}`);
+    ideUi.termBrowserPath = data.path || '';
+    ideUi.termBrowserParent = data.parent ?? null;
+    if (pathEl) pathEl.textContent = ideUi.termBrowserPath || 'Drives';
+    const useBtn = $('#btn-ide-term-browse-use');
+    if (useBtn) useBtn.disabled = !ideUi.termBrowserPath;
+
+    listEl.innerHTML = '';
+    const dirs = (data.entries || []).filter((e) => e.dir);
+    if (!dirs.length) {
+      listEl.append(el('div', { class: 'muted', style: 'padding:8px;font-size:12px;' }, 'No subfolders here.'));
+      return;
+    }
+    for (const d of dirs) {
+      listEl.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'ide-browser-item',
+            onclick: () => browseIdeTermFolder(d.path)
+          },
+          el('span', {}, '📁'),
+          el('span', {}, d.name)
+        )
+      );
+    }
+  } catch (e) {
+    listEl.innerHTML = '';
+    listEl.append(el('div', { class: 'muted', style: 'padding:8px;font-size:12px;' }, e.message));
+  }
+}
+
+async function changeIdeTermFolderFromUi() {
+  if (!ideUi.selectedHwnd) return;
+  const sel = $('#ide-term-folder');
+  const cwd = (sel?.value || '').trim();
+  if (!cwd) return setIdeBanner('Select or browse to a folder first.', 'error');
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  const entry = { command: `cd "${cwd}"`, cwd, output: '', running: true };
+  t.entries.push(entry);
+  renderIdeTerminalOutput();
+
+  setIdeControlsDisabled(true);
+  setIdeBanner(`Changing IDE terminal folder to "${cwd}"…`);
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/terminal/cd`, {
+      method: 'POST',
+      body: { cwd }
+    });
+    entry.running = false;
+    entry.exitCode = res.exitCode;
+    entry.durationMs = res.durationMs;
+    entry.timedOut = !!res.timedOut;
+    entry.output = res.cwd ? `Current directory: ${res.cwd}` : 'Changed directory in IDE terminal.';
+    if (res.cwd) t.cwd = res.cwd;
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    renderIdeTerminalSection(inst);
+    setIdeBanner(`IDE terminal folder: ${t.cwd || cwd}`, 'ok');
+  } catch (e) {
+    entry.running = false;
+    entry.error = e.message;
+    renderIdeTerminalOutput();
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function runIdeTermCommandFromUi() {
+  if (!ideUi.selectedHwnd) return;
+  const inp = $('#ide-term-input');
+  const command = (inp?.value || '').trim();
+  if (!command) {
+    inp?.focus();
+    return;
+  }
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  const sel = $('#ide-term-folder');
+  const cwd = (sel?.value || t.cwd || '').trim();
+  const capture = $('#ide-term-capture')?.checked !== false;
+
+  if (t.history[t.history.length - 1] !== command) {
+    t.history.push(command);
+    if (t.history.length > 50) t.history.shift();
+  }
+  t.histIdx = -1;
+  if (inp) inp.value = '';
+
+  const entry = { command, cwd, output: '', running: true };
+  t.entries.push(entry);
+  if (t.entries.length > 60) t.entries.shift();
+  renderIdeTerminalOutput();
+
+  setIdeControlsDisabled(true);
+  setIdeBanner(`Running in Antigravity IDE terminal: ${command}`);
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/terminal/run`, {
+      method: 'POST',
+      body: { command, cwd, capture }
+    });
+    entry.running = false;
+    entry.output = res.output || (res.captured ? '(no output)' : 'Sent to Antigravity IDE terminal.');
+    entry.exitCode = res.exitCode;
+    entry.timedOut = !!res.timedOut;
+    entry.durationMs = res.durationMs;
+    if (res.cwd) {
+      t.cwd = res.cwd;
+      entry.cwd = res.cwd;
+    }
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    renderIdeTerminalSection(inst);
+    setIdeBanner(
+      res.timedOut
+        ? 'Command is still running in Antigravity IDE terminal (use Ctrl+C to interrupt).'
+        : res.captured
+          ? `Command finished (exit ${res.exitCode ?? 0}).`
+          : 'Sent command to Antigravity IDE terminal.',
+      res.exitCode && res.exitCode !== 0 ? 'error' : 'ok'
+    );
+  } catch (e) {
+    entry.running = false;
+    entry.error = e.message;
+    renderIdeTerminalOutput();
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+    $('#ide-term-input')?.focus();
+  }
+}
+
+async function openNewIdeTermFromUi() {
+  if (!ideUi.selectedHwnd) return;
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  const cwd = ($('#ide-term-folder')?.value || t?.cwd || '').trim();
+  setIdeControlsDisabled(true);
+  setIdeBanner('Opening new Integrated Terminal in Antigravity IDE…');
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/terminal/new`, {
+      method: 'POST',
+      body: { cwd }
+    });
+    if (res.cwd && t) t.cwd = res.cwd;
+    if (t) {
+      t.entries.push({
+        command: 'New Integrated Terminal',
+        cwd: res.cwd || cwd,
+        output: res.cwd ? `Opened new terminal in ${res.cwd}` : 'Opened new terminal in Antigravity IDE.',
+        exitCode: 0
+      });
+    }
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    renderIdeTerminalSection(inst);
+    setIdeBanner('Opened new Integrated Terminal in Antigravity IDE.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function interruptIdeTermFromUi() {
+  if (!ideUi.selectedHwnd) return;
+  const t = getIdeTerminalState(ideUi.selectedHwnd);
+  setIdeControlsDisabled(true);
+  setIdeBanner('Sending Ctrl+C to Antigravity IDE terminal…');
+  try {
+    await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/terminal/interrupt`, { method: 'POST' });
+    if (t) {
+      t.entries.push({ command: '^C (Interrupt)', cwd: t.cwd, output: 'Sent Ctrl+C to Antigravity IDE terminal.' });
+      renderIdeTerminalOutput();
+    }
+    setIdeBanner('Sent Ctrl+C to Antigravity IDE terminal.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
 }

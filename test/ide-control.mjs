@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risrigpt-ide-test-'));
 const tempDb = path.join(tmpDir, 'ide-test.db');
@@ -46,6 +46,8 @@ const {
   getRecentWorkspaces,
   findAntigravityIdeCli,
   runIdeCli,
+  psSingleQuote,
+  buildIdeTerminalRunnerScript,
   IdeError
 } = await import('../server/services/antigravityIde.js');
 
@@ -138,6 +140,38 @@ await test('recordRecentWorkspace persists, deduplicates, and caps entries', () 
   assert.equal(list[1].kind, 'workspace');
 });
 
+await test('psSingleQuote and buildIdeTerminalRunnerScript run commands and persist cwd', () => {
+  assert.equal(psSingleQuote("C:\\Bob's [Dir]"), "'C:\\Bob''s [Dir]'");
+  if (process.platform !== 'win32') return;
+  const subA = path.join(tmpDir, 'ws-a');
+  const subB = path.join(tmpDir, 'ws-b');
+  fs.mkdirSync(subA, { recursive: true });
+  fs.mkdirSync(subB, { recursive: true });
+  const scriptFile = path.join(tmpDir, 'runner.ps1');
+  const outFile = path.join(tmpDir, 'out.txt');
+  const cwdFile = path.join(tmpDir, 'cwd.txt');
+  const doneFile = path.join(tmpDir, 'done.txt');
+  const script = buildIdeTerminalRunnerScript({
+    command: `Write-Output "TERM_OK"; Set-Location -LiteralPath ${psSingleQuote(subB)}`,
+    cwd: subA,
+    outFile,
+    cwdFile,
+    doneFile
+  });
+  fs.writeFileSync(scriptFile, '\uFEFF' + script, 'utf8');
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000
+  });
+  assert.equal(r.status, 0);
+  assert.equal(fs.readFileSync(doneFile, 'utf8').trim(), '0');
+  assert.equal(fs.readFileSync(cwdFile, 'utf8').trim().toLowerCase(), subB.toLowerCase());
+  const rawOut = fs.readFileSync(outFile);
+  const txt = rawOut[0] === 0xff && rawOut[1] === 0xfe ? rawOut.slice(2).toString('utf16le') : rawOut.toString('utf8');
+  assert.ok(txt.includes('TERM_OK'), `unexpected out: ${txt}`);
+});
+
 console.log('\n2. API auth gating & live read-only endpoints');
 
 const PORT = 3137;
@@ -216,12 +250,22 @@ try {
     const r4 = await reqJson('/api/ide/instances/123456/close', { method: 'POST', cookie: userCookie });
     const r5 = await reqJson('/api/ide/instances/123456/changes', { cookie: userCookie });
     const r6 = await reqJson('/api/ide/file-diff?path=C:\\Windows\\win.ini', { cookie: userCookie });
+    const r7 = await reqJson('/api/ide/instances/123456/terminal/run', { method: 'POST', cookie: userCookie, body: { command: 'echo hi' } });
+    const r8 = await reqJson('/api/ide/instances/123456/terminal/cd', { method: 'POST', cookie: userCookie, body: { cwd: tmpDir } });
+    const r9 = await reqJson('/api/ide/instances/123456/terminal/new', { method: 'POST', cookie: userCookie });
+    const r10 = await reqJson('/api/ide/instances/123456/terminal/interrupt', { method: 'POST', cookie: userCookie });
+    const r11 = await reqJson('/api/ide/instances/123456/history', { cookie: userCookie });
     assert.equal(r1.status, 403);
     assert.equal(r2.status, 403);
     assert.equal(r3.status, 403);
     assert.equal(r4.status, 403);
     assert.equal(r5.status, 403);
     assert.equal(r6.status, 403);
+    assert.equal(r7.status, 403);
+    assert.equal(r8.status, 403);
+    assert.equal(r9.status, 403);
+    assert.equal(r10.status, 403);
+    assert.equal(r11.status, 403);
   });
 
   await test('admin GET /api/ide/status reports platform and CLI info', async () => {
@@ -268,6 +312,15 @@ try {
     const rBadDiff = await reqJson('/api/ide/file-diff', { cookie: adminCookie });
     assert.equal(rBadDiff.status, 400);
 
+    const rEmptyTerm = await reqJson('/api/ide/instances/123456/terminal/run', { method: 'POST', cookie: adminCookie, body: { command: '  ' } });
+    assert.equal(rEmptyTerm.status, 400);
+
+    const rBadCwd = await reqJson('/api/ide/instances/123456/terminal/cd', { method: 'POST', cookie: adminCookie, body: { cwd: path.join(tmpDir, 'nope') } });
+    assert.equal(rBadCwd.status, 400);
+
+    const rBadHistHwnd = await reqJson('/api/ide/instances/not-a-number/history', { cookie: adminCookie });
+    assert.equal(rBadHistHwnd.status, 400);
+
     if (process.platform === 'win32') {
       const rStale = await reqJson('/api/ide/instances/999999999/state', { cookie: adminCookie });
       assert.equal(rStale.status, 404);
@@ -275,6 +328,10 @@ try {
       assert.equal(rStaleClose.status, 404);
       const rStaleChanges = await reqJson('/api/ide/instances/999999999/changes', { cookie: adminCookie });
       assert.equal(rStaleChanges.status, 404);
+      const rStaleTerm = await reqJson('/api/ide/instances/999999999/terminal/run', { method: 'POST', cookie: adminCookie, body: { command: 'echo hi' } });
+      assert.equal(rStaleTerm.status, 404);
+      const rStaleHist = await reqJson('/api/ide/instances/999999999/history', { cookie: adminCookie });
+      assert.equal(rStaleHist.status, 404);
     }
   });
 

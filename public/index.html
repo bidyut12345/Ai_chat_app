@@ -1142,6 +1142,7 @@
         <div class="ide-head-actions">
           <button type="button" class="btn sm" id="btn-ide-toggle-open" title="Open a folder or .code-workspace file in Antigravity IDE">＋ Open Folder / Workspace</button>
           <button type="button" class="btn sm" id="btn-ide-refresh" title="Refresh open IDE windows and status">↻ Refresh</button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-close" aria-label="Close" title="Close">✕</button>
         </div>
       </header>
@@ -1214,6 +1215,14 @@
               </div>
             </div>
 
+            <!-- Agent / History / Terminal section switcher -->
+            <div class="ide-mode-tabs" role="tablist" aria-label="IDE Control Sections">
+              <button type="button" id="ide-tab-agent" class="ide-mode-tab active" role="tab" aria-selected="true">💬 Agent</button>
+              <button type="button" id="ide-tab-history" class="ide-mode-tab" role="tab" aria-selected="false">🕘 History</button>
+              <button type="button" id="ide-tab-terminal" class="ide-mode-tab" role="tab" aria-selected="false">💻 Terminal</button>
+            </div>
+
+            <div id="ide-pane-agent" class="ide-pane">
             <!-- Conversation Switcher & New Conversation -->
             <div class="ide-conv-section">
               <div class="ide-conv-head">
@@ -1261,6 +1270,71 @@
                 <button type="button" class="btn sm btn-primary" id="btn-ide-send" title="Send message to continue the current conversation">➤ Send to IDE</button>
               </div>
             </div>
+            </div>
+
+            <!-- Chat History section (old chats from Antigravity IDE Search Conversations) -->
+            <div id="ide-pane-history" class="ide-pane ide-hist-pane hidden">
+              <div class="ide-hist-toolbar">
+                <input id="ide-hist-search" type="text" placeholder="Search old chats across Antigravity IDE…" autocomplete="off" />
+                <button type="button" class="btn sm btn-primary" id="btn-ide-hist-search" title="Search old chats inside Antigravity IDE">Search</button>
+                <button type="button" class="btn sm" id="btn-ide-hist-refresh" title="Refresh chat history from Antigravity IDE">↻ Load</button>
+              </div>
+              <div class="ide-hist-subbar">
+                <label class="ide-check-inline" title="Filter loaded history to conversations matching this IDE window's workspace name">
+                  <input type="checkbox" id="ide-hist-scope-ws" />
+                  <span id="ide-hist-scope-lbl">This workspace only</span>
+                </label>
+                <span id="ide-hist-count" class="muted"></span>
+              </div>
+              <div id="ide-hist-list" class="ide-hist-list"></div>
+              <div id="ide-hist-footer" class="ide-hist-footer hidden">
+                <button type="button" class="btn sm" id="btn-ide-hist-more">Show more…</button>
+              </div>
+            </div>
+
+            <!-- Terminal section (execute commands via Antigravity IDE Integrated Terminal) -->
+            <div id="ide-pane-terminal" class="ide-pane ide-term-pane hidden">
+              <div class="ide-term-toolbar">
+                <div class="ide-term-folder-group">
+                  <span class="ide-term-lbl">Folder:</span>
+                  <select id="ide-term-folder" class="ide-term-folder-select" title="Select workspace folder for this IDE terminal"></select>
+                  <button type="button" class="btn sm" id="btn-ide-term-browse" title="Browse to a subfolder on disk">📂 Browse</button>
+                  <button type="button" class="btn sm" id="btn-ide-term-cd" title="Change folder (cd) in Antigravity IDE terminal">cd</button>
+                </div>
+                <div class="ide-term-acts">
+                  <button type="button" class="btn sm" id="btn-ide-term-new" title="Create a new Integrated Terminal tab in Antigravity IDE">＋ New</button>
+                  <button type="button" class="btn sm danger" id="btn-ide-term-ctrlc" title="Send Ctrl+C to Antigravity IDE terminal">Ctrl+C</button>
+                  <button type="button" class="btn sm ghost" id="btn-ide-term-clear" title="Clear terminal output view">Clear</button>
+                </div>
+              </div>
+
+              <div id="ide-term-browser" class="ide-browser ide-term-browser hidden">
+                <div class="ide-browser-bar">
+                  <button type="button" class="btn sm" id="btn-ide-term-browse-up" title="Go to parent folder">↑ Up</button>
+                  <span id="ide-term-browser-path" class="ide-browser-path"></span>
+                  <button type="button" class="btn sm btn-primary" id="btn-ide-term-browse-use">Use &amp; cd</button>
+                  <button type="button" class="btn sm ghost" id="btn-ide-term-browse-close">Hide</button>
+                </div>
+                <div id="ide-term-browser-list" class="ide-browser-list"></div>
+              </div>
+
+              <div id="ide-term-output" class="ide-term-output" aria-live="polite"></div>
+
+              <div class="ide-term-composer">
+                <div class="ide-term-input-row">
+                  <span id="ide-term-prompt" class="ide-term-prompt" title="Active terminal folder">PS&gt;</span>
+                  <input id="ide-term-input" type="text" autocomplete="off" spellcheck="false" placeholder="Run command via Antigravity IDE terminal (Enter to run, ↑/↓ history)…" />
+                  <button type="button" class="btn sm btn-primary" id="btn-ide-term-run">▶ Run</button>
+                </div>
+                <div class="ide-term-meta-row">
+                  <label class="ide-check-inline" title="Capture live command output and exit code back into RiSriGPT while running in Antigravity IDE's terminal">
+                    <input type="checkbox" id="ide-term-capture" checked />
+                    <span>Capture output</span>
+                  </label>
+                  <span class="muted ide-composer-hint">Runs in Antigravity IDE's Integrated Terminal · briefly focuses IDE</span>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -1278,6 +1352,7 @@
         </div>
         <div class="ide-head-actions">
           <button type="button" class="btn sm" id="btn-ide-files-refresh" title="Refresh changed files from Antigravity IDE">↻ Refresh</button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-files-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-files-close" aria-label="Close" title="Close">✕</button>
         </div>
       </header>

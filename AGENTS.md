@@ -3281,4 +3281,67 @@ Status: **done**.
 ### 2026-12-24 — Show dialog of changed files when clicking ide-sel-files
 > "show a dialog of list of the files changes made when "ide-sel-files" is clicked."
 
-Status: **in progress**.
+Status: **done**.
+- **Backend (`server/services/antigravityIdeLib.ps1`, `server/services/antigravityIde.js`, `server/routes/ide.js`)**:
+  - Added `Read-ChangedFiles` in `antigravityIdeLib.ps1` to extract each modified file (`name`, `path`, `added`, `removed`) directly from the UIA rows above `N Files With Changes` (included in `Read-AgentSnapshot` / `getIdeState()` and available via `GET /api/ide/instances/:hwnd/changes` with optional `?expand=1` fallback).
+  - Added `getIdeFileDiff(path)` and admin-only `GET /api/ide/file-diff?path=...` to inspect unstaged/staged `git diff` (or untracked file preview) for any changed file.
+- **Frontend (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Converted `#ide-sel-files` into a clickable button (`📄 N Files With Changes`) that opens `<dialog id="dlg-ide-files">` stacked cleanly over `#dlg-ide-control`.
+  - Shows total file count, aggregate `+added` / `-removed` line stats, live filter search, **↻ Refresh**, each changed file with its path & line diff stats, and an inline color-coded **Diff** viewer when clicking any row or its **Diff** button.
+- **Verified**:
+  - `node --check` clean on all modified files.
+  - `test/ide-control.mjs`: **13 passed, 0 failed** (including 403 non-admin, 400/404 validation, live read-only `/changes` parsing, and `/file-diff`).
+  - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
+  - Headless Chrome screenshots verified clicking `#ide-sel-files` opens `#dlg-ide-files` in dark & light themes (`1400×900`, 0 console errors) with populated file rows and color-coded inline git diff.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the page for the new `/changes` and `/file-diff` endpoints and dialog UI to take effect.
+
+### 2026-12-24 — Maximize and normalize IDE dialogs
+> "allow the dialog to be maximized and normalized."
+
+Status: **done**.
+- **UI (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added Maximize / Restore toggle buttons (`#btn-ide-maximize` in `#dlg-ide-control` and `#btn-ide-files-maximize` in `#dlg-ide-files`, switching `⛶` ↔ `❐` with `aria-pressed` and tooltip updates), plus double-clicking either dialog's `.ide-head` title bar to toggle maximize/normalize.
+  - Added `.is-maximized` CSS rules expanding either dialog cleanly to `100vw × 100dvh` (`inset: 0`, `border-radius: 0`, `border: 0`) and restoring to its normal centered dimensions when toggled off.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify-ide-maximize.mjs`): `#dlg-ide-control` `1240×860` → `1400×900 (0,0)` → `1240×860`; `#dlg-ide-files` `860×680` → `1400×900 (0,0)` → `860×680`; 0 console errors; screenshot verified.
+- **Action needed**: static-only change — just reload the browser page (no server restart needed if already running the latest backend).
+
+### 2026-12-24 — Add Terminal section to execute commands via Antigravity IDE
+> "add a terminal section to execute command via antigravity IDE.allow change folder in terminal in case of workspace."
+
+Status: **done**.
+- **Backend (`server/services/antigravityIdeLib.ps1`, `server/services/antigravityIde.js`, `server/routes/ide.js`)**:
+  - Added `Find-TerminalTextarea`, `Test-IdeWorkspaceTrustPrompt`, `Run-IdeCommandPalette`, and `Ensure-IdeTerminalFocused` in `antigravityIdeLib.ps1`: detects Restricted Mode (`Yes, I trust the authors`) cleanly instead of hanging, switches directly to an open Terminal tab (`xterm-helper-textarea` / `Terminal*` tab) or uses VS Code's `Terminal: Focus Terminal` / `Terminal: Create New Terminal` (handling multi-root folder Quick Pick when creating a new terminal).
+  - Added `runIdeTerminalCommand()`, `changeIdeTerminalFolder()`, `openNewIdeTerminal()`, `interruptIdeTerminal()`, `psSingleQuote()`, and `buildIdeTerminalRunnerScript()` in `antigravityIde.js`, exposed via admin-only routes `POST /api/ide/instances/:hwnd/terminal/{run,cd,new,interrupt}`.
+  - In **Capture output** mode (default), dot-sources a temp `.ps1` in Antigravity IDE's Integrated Terminal so `cd` / `Set-Location` changes persist, output prints live inside Antigravity IDE AND is captured back with exit code and updated `cwd`; unchecking **Capture output** sends the raw command verbatim.
+- **Frontend (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added **💬 Agent | 💻 Terminal** mode tabs inside `#dlg-ide-control`.
+  - Terminal section includes a **Folder** dropdown populated with all workspace folders of the selected IDE (for multi-root `.code-workspace` switching), an inline subfolder **📂 Browse** picker (`/api/fs/browse`), **`cd`** button, **＋ New** terminal button, **Ctrl+C** interrupt, **Clear**, per-window persistent output log & `cwd`, `↑`/`↓` command history, and **Capture output** toggle.
+- **Verified**:
+  - `node --check` clean on all modified JS/MJS files.
+  - Live end-to-end Integrated Terminal verification (`verify-ide-terminal-live.mjs`): opened a trusted scratch workspace with two folders (`folder_alpha`, `folder_beta`), executed a command inside Antigravity IDE's Integrated Terminal (`exitCode: 0`, captured `HELLO_ANTIGRAVITY_TERMINAL`), switched folder to `folder_beta` via `changeIdeTerminalFolder()`, confirmed `folder_beta` persisted on the next command without passing `cwd`, and cleanly closed the scratch IDE window back to 4.
+  - `test/ide-control.mjs`: **14 passed, 0 failed** (including runner script execution, CWD persistence, 403 non-admin, and 400/404 validation on all terminal endpoints).
+  - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
+  - Headless Chrome UI screenshots verified (0 console errors) in dark (`1400×900`), light (`1400×900`), and mobile (`390×844`) showing all 5 folders of a multi-root workspace in the folder switcher.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the page for the new `/terminal/*` routes and UI tab to take effect.
+
+### 2026-12-24 — Add Chat History section for old Antigravity IDE chats
+> "also a chat history section for old chats."
+
+Status: **done**.
+- **Backend (`server/services/antigravityIdeLib.ps1`, `server/services/antigravityIde.js`, `server/routes/ide.js`)**:
+  - Added `Read-HistoryList` and `Open-SearchConversations` (polls cleanly while a newly opened Agent panel renders its header buttons), parsing Antigravity IDE's **Search Conversations** `ListItem` rows into `{ index, title, project, time, active }` plus `hasMore` / `moreLabel` (`Show N more...`).
+  - Added `listIdeChatHistory(hwnd, { query, more })` and admin-only `GET /api/ide/instances/:hwnd/history?q=...&more=...` (opens Search Conversations, optionally pastes filter query and clicks `Show N more...`, closes overlay with `Esc`).
+  - Upgraded `selectIdeConversation()` to open **Search Conversations**, match from `Read-HistoryList` (with search-input filter fallback), click the matching row, wait for the active title to update, and return fresh state.
+  - **Bug fixed during live testing**: replaced all 4 non-existent `[RWin]::MouseClick(...)` calls across `antigravityIdeLib.ps1` and `antigravityIde.js` with a new `Click-AtPoint` helper built on `[RWin]::SetCursorPos` + `[RWin]::mouse_event`.
+- **Frontend (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added **🕘 History** tab (`#ide-tab-history`) alongside **💬 Agent** and **💻 Terminal** in `#dlg-ide-control`.
+  - Includes live filter/search input (`Enter` or **Search** button queries Antigravity IDE), **↻ Load** refresh button, **This workspace only** checkbox filter, project & relative-time badges, single-row `Active` highlight derived from `activeTitle`, click-to-switch-and-open-in-Agent, **Show N more…** pagination footer, and syncs loaded items into the Agent drawer conversation list.
+- **Verified**:
+  - `node --check` clean on all modified JS/MJS files; zero stale `MouseClick` references remain.
+  - `test/ide-control.mjs`: **14 passed, 0 failed** (including 403 non-admin, 400 invalid hwnd, and 404 stale hwnd on `/history`).
+  - Live `verify-ide-history-live.mjs`: opened a scratch Antigravity IDE window, loaded 30 real conversations with `title`/`project`/`time` + `Show 237 more...`, ran `more: 1` pagination and `query: 'Plan'` search cleanly, and closed the scratch window cleanly (user's 4 original IDE windows untouched). Note: if `Show N more...` is scrolled off-screen inside the IDE overlay, coordinate clicking may not advance the page; search filtering works across the full history regardless.
+  - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
+  - Headless Chrome UI screenshots verified (0 console errors) in dark desktop (`1400×900`), light desktop (`1400×900`), and mobile (`390×844`), confirming single `Active` highlight, workspace filter toggle, project/time chips, and pagination button.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the page for the new `/history` route, `Click-AtPoint` fix, and History tab to take effect.
