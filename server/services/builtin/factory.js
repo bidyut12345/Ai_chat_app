@@ -38,11 +38,11 @@ export function createBuiltinServer(name, version, tools) {
     }))
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const tool = tools.find((t) => t.name === req.params.name);
     if (!tool) throw new Error(`Unknown tool "${req.params.name}"`);
     try {
-      const out = await tool.handler(req.params.arguments || {});
+      const out = await tool.handler(req.params.arguments || {}, extra);
       const text = typeof out === 'string' ? clamp(out) : clamp(JSON.stringify(out, null, 2));
       return { content: [{ type: 'text', text }], isError: false };
     } catch (e) {

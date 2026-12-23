@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   PolicyError,
   fileRoot,
@@ -68,13 +69,30 @@ function modeLabel(mode, venvDir) {
   return mode === 'global' ? 'global (system Python)' : `venv (${venvDir})`;
 }
 
-async function runPythonProcess(exe, args, { cwd, env, timeoutMs, maxBytes = OUTPUT_CAP }) {
+async function runPythonProcess(exe, args, { cwd, env, timeoutMs, maxBytes = OUTPUT_CAP, signal }) {
+  if (signal?.aborted) {
+    const err = new Error('cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
   return await new Promise((resolve) => {
     const child = spawn(exe, args, { cwd, windowsHide: true, env });
     activeChildren.add(child);
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
+    let settled = false;
+
+    const onAbort = () => {
+      aborted = true;
+      killTree(child);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -83,36 +101,55 @@ async function runPythonProcess(exe, args, { cwd, env, timeoutMs, maxBytes = OUT
     timer.unref?.();
 
     child.stdout.on('data', (d) => {
-      stdout += d.toString('utf8');
-      if (stdout.length > maxBytes * 1.5) stdout = stdout.slice(-maxBytes);
+      stdout += outDec.write(d);
+      if (stdout.length > maxBytes * 1.5) {
+        stdoutTruncated = true;
+        stdout = stdout.slice(-maxBytes);
+      }
     });
     child.stderr.on('data', (d) => {
-      stderr += d.toString('utf8');
-      if (stderr.length > maxBytes * 1.5) stderr = stderr.slice(-maxBytes);
+      stderr += errDec.write(d);
+      if (stderr.length > maxBytes * 1.5) {
+        stderrTruncated = true;
+        stderr = stderr.slice(-maxBytes);
+      }
     });
 
-    const finish = (code, signal, spawnError) => {
+    const finish = (code, closeSignal, spawnError) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       activeChildren.delete(child);
+      stdout += outDec.end();
+      stderr += errDec.end();
+      if (stdout.length > maxBytes) stdoutTruncated = true;
+      if (stderr.length > maxBytes) stderrTruncated = true;
       resolve({
         code,
-        signal,
+        signal: closeSignal,
         spawnError,
         timedOut,
+        aborted,
         stdout,
         stderr,
-        stdoutTruncated: stdout.length > maxBytes,
-        stderrTruncated: stderr.length > maxBytes,
+        stdoutTruncated,
+        stderrTruncated,
         maxBytes
       });
     };
 
     child.on('error', (e) => finish(null, null, e));
-    child.on('close', (code, signal) => finish(code, signal, null));
+    child.on('close', (code, closeSignal) => finish(code, closeSignal, null));
   });
 }
 
 function formatRunResult(headerLines, res) {
+  if (res.aborted) {
+    const err = new Error('cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
   const lines = [...headerLines];
   if (res.timedOut) {
     lines.push(`Timed out (timed_out: true)`);
@@ -196,7 +233,7 @@ export const pythonTools = [
       },
       required: ['code']
     },
-    async handler(args) {
+    async handler(args, extra) {
       const code = str(args.code);
       if (!code.trim()) throw new PolicyError('code is required');
       const cliArgs = normalizeStringArray(args.args, 'args');
@@ -211,7 +248,7 @@ export const pythonTools = [
       const tempFile = path.join(os.tmpdir(), `risrigpt-py-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.py`);
       fs.writeFileSync(tempFile, code, 'utf8');
       try {
-        const res = await runPythonProcess(rt.exe, [tempFile, ...cliArgs], { cwd, env: rt.env, timeoutMs, maxBytes });
+        const res = await runPythonProcess(rt.exe, [tempFile, ...cliArgs], { cwd, env: rt.env, timeoutMs, maxBytes, signal: extra?.signal });
         return formatRunResult(
           [
             `python_env: ${modeLabel(rt.mode, rt.venvDir)}${rt.created ? ' [created]' : ''}`,
@@ -243,7 +280,7 @@ export const pythonTools = [
       },
       required: ['path']
     },
-    async handler(args) {
+    async handler(args, extra) {
       const scriptPath = resolvePath(args.path, { mustExist: true });
       if (!fs.statSync(scriptPath).isFile()) {
         throw new PolicyError(`Not a file: ${scriptPath}`);
@@ -257,7 +294,7 @@ export const pythonTools = [
       const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 3600) * 1000 : (shellTimeoutMs() || 120000);
       const maxBytes = Math.min(Math.max(Number(args.max_output_bytes) || OUTPUT_CAP, 1000), 5000000);
 
-      const res = await runPythonProcess(rt.exe, [scriptPath, ...cliArgs], { cwd, env: rt.env, timeoutMs, maxBytes });
+      const res = await runPythonProcess(rt.exe, [scriptPath, ...cliArgs], { cwd, env: rt.env, timeoutMs, maxBytes, signal: extra?.signal });
       return formatRunResult(
         [
           `python_env: ${modeLabel(rt.mode, rt.venvDir)}${rt.created ? ' [created]' : ''}`,
@@ -284,7 +321,7 @@ export const pythonTools = [
         timeout_seconds: { type: 'number', description: 'Timeout in seconds. Default 300.' }
       }
     },
-    async handler(args) {
+    async handler(args, extra) {
       const pkgs = normalizePackages(args.packages);
       const reqPath = str(args.requirements).trim() ? resolvePath(args.requirements, { mustExist: true }) : null;
       if (!pkgs.length && !reqPath) {
@@ -300,7 +337,7 @@ export const pythonTools = [
 
       const requested = Number(args.timeout_seconds);
       const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 3600) * 1000 : 300000;
-      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs });
+      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs, signal: extra?.signal });
       return formatRunResult(
         [
           `python_env: ${modeLabel(rt.mode, rt.venvDir)}${rt.created ? ' [created]' : ''}`,
@@ -324,7 +361,7 @@ export const pythonTools = [
       },
       required: ['packages']
     },
-    async handler(args) {
+    async handler(args, extra) {
       const pkgs = normalizePackages(args.packages);
       if (!pkgs.length) throw new PolicyError('Provide at least one package name to uninstall.');
       const root = fileRoot();
@@ -336,7 +373,7 @@ export const pythonTools = [
       const pipArgs = ['-m', 'pip', 'uninstall', '-y', ...pkgs];
       const requested = Number(args.timeout_seconds);
       const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 3600) * 1000 : 120000;
-      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs });
+      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs, signal: extra?.signal });
       return formatRunResult(
         [
           `python_env: ${modeLabel(rt.mode, rt.venvDir)}`,
@@ -358,7 +395,7 @@ export const pythonTools = [
         freeze: { type: 'boolean', description: 'Return requirements.txt-style `name==version` lines. Default false.' }
       }
     },
-    async handler(args) {
+    async handler(args, extra) {
       const root = fileRoot();
       const mode = pythonEnvMode();
       const rt = await resolvePythonRuntime(root, mode, { autoCreate: false });
@@ -366,7 +403,7 @@ export const pythonTools = [
         return `python_env: ${modeLabel(mode, rt.venvDir)}\nstatus: per-chat .venv not created yet (no packages installed).`;
       }
       const pipArgs = args.freeze ? ['-m', 'pip', 'freeze'] : ['-m', 'pip', 'list', '--format=columns'];
-      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs: 60000 });
+      const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs: 60000, signal: extra?.signal });
       return formatRunResult([`python_env: ${modeLabel(rt.mode, rt.venvDir)}`], res);
     }
   },
@@ -383,7 +420,7 @@ export const pythonTools = [
         packages: { type: 'array', items: { type: 'string' }, description: 'Optional packages to install right after creating the venv.' }
       }
     },
-    async handler(args) {
+    async handler(args, extra) {
       const mode = pythonEnvMode();
       if (mode === 'global') {
         throw new PolicyError(
@@ -401,7 +438,7 @@ export const pythonTools = [
       if (pkgs.length) {
         const rt = await resolvePythonRuntime(root, 'venv', { autoCreate: false });
         const pipArgs = ['-m', 'pip', 'install', ...pkgs];
-        const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs: 300000 });
+        const res = await runPythonProcess(rt.exe, pipArgs, { cwd: root, env: rt.env, timeoutMs: 300000, signal: extra?.signal });
         lines.push('', formatRunResult([`command: ${rt.exe} ${pipArgs.join(' ')}`], res));
       }
       return lines.join('\n');

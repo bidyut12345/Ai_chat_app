@@ -563,7 +563,8 @@ export function initDb() {
     '5. **Audio Assets (`video_agent__create_audio_asset`)**: Create or register character voice references (`character_voice_ref` or `register_reference` for user reference audios), character dialogue clips (`character_dialogue`), object sounds/SFX (`object_sound`), and background music (`bgm`, always create/score background music for the film).',
     '6. **Shot Planning (`video_agent__plan_shots`)**: Break the story into 8-second shots. Always use bright high modern lighting or crisp natural daylight, and always include background music (`music_prompt` / BGM). Keep the camera in close-up framing most of the time; on long dialogues, focus close-up on the speaking character, cut to other character(s) reacting, and cut back to the main character. Keep spoken dialogue at 3-5 words/sec (max 40 words per 8s shot), and use no dialogue whenever dialogue is unnecessary. Use `continue_previous: true` whenever a shot continues seamlessly from the previous shot (chaining its last frame to the next shot\'s first frame), or `sub_shots` when a single 8s video contains multiple quick cuts.',
     '7. **Video Generation (`video_agent__generate_shots`)**: Generate all shots with MiniMax H3 (original, 35 steps, CFG 1, TeaCache ON, 8s, 416x768 portrait) and mix any reference audio tracks.',
-    '8. **Final Assembly (`video_agent__assemble_final_video`)**: Merge all shots into the final MP4 with background music (`bgm_asset_id` / `bgm_path`) and report every produced file cleanly.'
+    '8. **Final Assembly (`video_agent__assemble_final_video`)**: Merge all shots into the final MP4 with background music (`bgm_asset_id` / `bgm_path`) and report every produced file cleanly.',
+    '9. **Long Video Mode (up to 10 minutes / 600s / 120 segments)**: When producing a continuous multi-segment long video (with `audio_continuation` ON by default, optional `ace_music` ACE-Music V1 lip-sync OFF by default, and separate image/audio references), use the split workflow: `video_agent__init_long_video` -> `video_agent__add_long_video_segment` (one call per segment) -> optionally `view_long_video` / `edit_long_video` / `delete_long_video` -> `video_agent__process_long_video`.'
   ].join('\n');
   const existingVideoPersona = db
     .prepare("SELECT id, content FROM system_prompts WHERE name = 'Video Production Agent' LIMIT 1")
@@ -582,7 +583,8 @@ export function initDb() {
         !existingVideoPersona.content.includes('416x768') ||
         !existingVideoPersona.content.includes('steps: 35') ||
         !existingVideoPersona.content.includes('high modern lighting') ||
-        !existingVideoPersona.content.includes('3-5 words/sec')))
+        !existingVideoPersona.content.includes('3-5 words/sec') ||
+        !existingVideoPersona.content.includes('video_agent__init_long_video')))
   ) {
     db.prepare(
       "UPDATE system_prompts SET description = ?, content = ?, updated_at = datetime('now') WHERE id = ?"
@@ -636,5 +638,14 @@ export function ensureBuiltinServers(entries) {
   const ins = db.prepare(
     'INSERT OR IGNORE INTO mcp_servers (name, transport, builtin_key, enabled) VALUES (?, ?, ?, 1)'
   );
-  for (const e of entries) ins.run(e.name, 'builtin', e.key);
+  const validKeys = new Set();
+  for (const e of entries) {
+    ins.run(e.name, 'builtin', e.key);
+    validKeys.add(e.key);
+  }
+  const existing = db.prepare("SELECT id, builtin_key FROM mcp_servers WHERE transport = 'builtin'").all();
+  const del = db.prepare('DELETE FROM mcp_servers WHERE id = ?');
+  for (const row of existing) {
+    if (!validKeys.has(row.builtin_key)) del.run(row.id);
+  }
 }

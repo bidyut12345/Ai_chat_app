@@ -765,8 +765,12 @@ export async function createProgressReporter(toolName, explicit = null) {
     },
     progress(info = {}) {
       if (closed) return;
-      Object.assign(lastState, info);
-      emitNow();
+      const { prompts, prompt_meta, ...rest } = info || {};
+      Object.assign(lastState, rest);
+      emitNow({
+        ...(prompts !== undefined ? { prompts } : {}),
+        ...(prompt_meta !== undefined ? { prompt_meta } : {})
+      });
     },
     flush() {
       if (timer) { clearTimeout(timer); timer = null; }

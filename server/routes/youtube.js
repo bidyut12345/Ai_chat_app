@@ -1,16 +1,16 @@
 /**
- * Per-chat YouTube video upload endpoints (uses the host's signed-in Chrome
- * profiles via DevToolsActivePort). Mounted behind `requireAuth` + `requireAdmin`
- * so non-admin users in multi-user mode cannot enumerate or control the host's
- * personal Chrome profiles.
+ * Per-chat YouTube video upload endpoints (always uses Google Chrome with the
+ * dedicated user-data-dir `C:\AI\ChromeProfile`, never existing user profiles).
+ * Mounted behind `requireAuth` + `requireAdmin`.
  */
 import { Router } from 'express';
 import { db } from '../db.js';
 import { isServerGloballyEnabled } from '../services/mcpManager.js';
 import { runWithPolicy, PolicyError } from '../services/builtin/policy.js';
 import {
-  getYoutubeProfilesStatus,
-  openChromeForYoutube,
+  getYoutubeChromeStatus,
+  openYoutubeChromeStudio,
+  resolveYoutubeChromeUserDataDir,
   uploadVideoToYoutube,
   validateVideoFile
 } from '../services/builtin/youtubeUpload.js';
@@ -38,15 +38,16 @@ function chromeAllowedForChat(conv) {
     }
   };
   const disabled = parseList(conv.mcp_disabled);
+  const enabled = parseList(conv.mcp_enabled);
   if (disabled.has('chrome')) return false;
   if (isServerGloballyEnabled('chrome')) return true;
-  return parseList(conv.mcp_enabled).has('chrome');
+  return enabled.has('chrome');
 }
 
 function ensureChromeAllowed(conv, res) {
   if (!chromeAllowedForChat(conv)) {
     res.status(403).json({
-      error: 'Chrome automation is switched off for this chat. Enable "chrome" in chat setup or Settings → MCP Servers.'
+      error: 'Chrome automation ("chrome") is switched off for this chat. Enable it in chat setup or Settings → MCP Servers.'
     });
     return false;
   }
@@ -60,12 +61,12 @@ function sendSse(res, event, data) {
   } catch { /* client disconnected */ }
 }
 
-// GET /api/conversations/:id/youtube/profiles
-router.get('/profiles', async (req, res) => {
+// GET /api/conversations/:id/youtube/status
+router.get('/status', async (req, res) => {
   const conv = loadOwnedConv(req, res);
   if (!conv) return undefined;
   try {
-    const status = await getYoutubeProfilesStatus();
+    const status = await getYoutubeChromeStatus();
     return res.json({
       ...status,
       chromeEnabled: chromeAllowedForChat(conv)
@@ -76,20 +77,13 @@ router.get('/profiles', async (req, res) => {
   }
 });
 
-// POST /api/conversations/:id/youtube/open-profile { profile, target?: 'debug' | 'studio' }
-router.post('/open-profile', (req, res) => {
+// POST /api/conversations/:id/youtube/open-studio
+router.post('/open-studio', async (req, res) => {
   const conv = loadOwnedConv(req, res);
   if (!conv || !ensureChromeAllowed(conv, res)) return undefined;
-  const profile = String(req.body?.profile || '').trim();
-  const target = req.body?.target === 'studio' ? 'studio' : 'debug';
-  if (!profile) return res.status(400).json({ error: 'Select a Chrome profile first.' });
   try {
-    const launched = openChromeForYoutube(profile, target);
-    return res.json({
-      ok: true,
-      profile: launched.profile,
-      url: launched.url
-    });
+    const launched = await openYoutubeChromeStudio();
+    return res.json(launched);
   } catch (e) {
     const code = e instanceof PolicyError ? 400 : 500;
     return res.status(code).json({ error: e.message || String(e) });
@@ -100,13 +94,15 @@ router.post('/open-profile', (req, res) => {
 // Streams SSE progress events: progress, done, cancelled, error.
 router.post('/upload', async (req, res) => {
   const conv = loadOwnedConv(req, res);
+  const b = req.body || {};
   if (!conv || !ensureChromeAllowed(conv, res)) return undefined;
 
-  const b = req.body || {};
-  const profile = String(b.profile || '').trim();
-  if (!profile) {
-    return res.status(400).json({ error: 'Select a Chrome profile before uploading.' });
+  if (String(b.profile || '').trim()) {
+    return res.status(400).json({
+      error: `Using an existing Chrome user profile is not allowed. YouTube uploads always use ${resolveYoutubeChromeUserDataDir()}.`
+    });
   }
+
   try {
     runWithPolicy(conv, () => validateVideoFile(b.path));
   } catch (e) {
@@ -126,7 +122,6 @@ router.post('/upload', async (req, res) => {
     const result = await runWithPolicy(conv, () =>
       uploadVideoToYoutube({
         videoPath: b.path,
-        profile,
         title: b.title,
         description: b.description,
         tags: b.tags,

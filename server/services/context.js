@@ -48,7 +48,14 @@ export function estimateTokens(messages) {
  */
 export function chooseCompressCutoff(conversationId, { summarizedUpto, keepTokens }) {
   const rows = db
-    .prepare('SELECT id, role, content, tool_calls, tool_call_id FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id')
+    .prepare(
+      `SELECT id, role, content,
+              (image_url IS NOT NULL AND image_url != '') AS has_image,
+              tool_calls, tool_call_id
+         FROM messages
+        WHERE conversation_id = ? AND id > ?
+        ORDER BY id`
+    )
     .all(conversationId, summarizedUpto || 0);
   if (rows.length < 4) return null; // nothing meaningful to compress yet
 
@@ -79,23 +86,50 @@ function clampToGroup(conversationId, summarizeUpTo) {
   const rows = db
     .prepare('SELECT id, role, tool_calls, tool_call_id FROM messages WHERE conversation_id = ? ORDER BY id')
     .all(conversationId);
-  const byId = new Map(rows.map((r) => [r.id, r]));
-  const kept = rows.filter((r) => r.id > summarizeUpTo);
-  // If the first kept row is a tool result, its assistant call is on the wrong
-  // side of the cut. Pull the cutoff back until the kept region starts clean.
-  let cut = summarizeUpTo;
-  let guard = 0;
-  while (kept.length && kept[0].role === 'tool' && guard++ < 100) {
-    // Find the assistant row that owns this tool_call_id and cut before it.
-    const owner = rows.find((r) => r.role === 'assistant' && r.tool_calls && r.id <= cut);
-    if (!owner) break;
-    cut = owner.id - 1;
-    kept.length = 0;
-    for (const r of rows) if (r.id > cut) kept.push(r);
+  if (!rows.length) return summarizeUpTo;
+
+  const byId = new Map();
+  const ownerByCallId = new Map();
+  for (const r of rows) {
+    byId.set(r.id, r);
+    if (r.role === 'assistant' && r.tool_calls) {
+      try {
+        const tcs = typeof r.tool_calls === 'string' ? JSON.parse(r.tool_calls) : r.tool_calls;
+        if (Array.isArray(tcs)) {
+          for (const tc of tcs) {
+            if (tc?.id) ownerByCallId.set(tc.id, r.id);
+          }
+        }
+      } catch { /* ignore malformed tool_calls */ }
+    }
   }
+
+  let cut = summarizeUpTo;
+  let firstKeptIdx = rows.findIndex((r) => r.id > cut);
+  let guard = 0;
+  // If the first kept row is a tool result, pull the cutoff back to right
+  // before the exact assistant row that issued that tool_call_id.
+  while (firstKeptIdx !== -1 && rows[firstKeptIdx].role === 'tool' && guard++ < 200) {
+    const callId = rows[firstKeptIdx].tool_call_id;
+    let ownerId = callId ? ownerByCallId.get(callId) : undefined;
+    if (ownerId == null || ownerId > cut) {
+      // Fallback: nearest preceding assistant tool_calls row (scanning backwards).
+      ownerId = undefined;
+      for (let i = firstKeptIdx - 1; i >= 0; i--) {
+        if (rows[i].id <= cut && rows[i].role === 'assistant' && rows[i].tool_calls) {
+          ownerId = rows[i].id;
+          break;
+        }
+      }
+    }
+    if (ownerId == null) break;
+    cut = ownerId - 1;
+    firstKeptIdx = rows.findIndex((r) => r.id > cut);
+  }
+
   // Also avoid leaving an assistant tool-call at the very end of the summarized
   // region with its results on the kept side. Step back over such a call.
-  while (guard++ < 200) {
+  while (guard++ < 400) {
     const lastSummarized = byId.get(cut);
     if (lastSummarized && lastSummarized.role === 'assistant' && lastSummarized.tool_calls) cut -= 1;
     else break;
@@ -119,9 +153,26 @@ export function pruneToolCallPayload(tc) {
       parsed.content = `/* Content elided from history: ${parsed.content.length} characters */`;
       changed = true;
     }
+    if (parsed && typeof parsed.target === 'string' && parsed.target.length > 200) {
+      parsed.target = `/* Target snippet elided from history: ${parsed.target.length} characters */`;
+      changed = true;
+    }
     if (parsed && typeof parsed.replacement === 'string' && parsed.replacement.length > 200) {
       parsed.replacement = `/* Replacement snippet elided from history: ${parsed.replacement.length} characters */`;
       changed = true;
+    }
+    if (parsed && Array.isArray(parsed.edits)) {
+      for (const e of parsed.edits) {
+        if (!e || typeof e !== 'object') continue;
+        if (typeof e.target === 'string' && e.target.length > 200) {
+          e.target = `/* Target snippet elided from history: ${e.target.length} characters */`;
+          changed = true;
+        }
+        if (typeof e.replacement === 'string' && e.replacement.length > 200) {
+          e.replacement = `/* Replacement snippet elided from history: ${e.replacement.length} characters */`;
+          changed = true;
+        }
+      }
     }
     if (changed) {
       return {
@@ -139,6 +190,7 @@ export function pruneToolCallPayload(tc) {
 function rowToMessage(r) {
   if (r.role === 'tool') return { role: 'tool', tool_call_id: r.tool_call_id, content: r.content || '' };
   const m = { role: r.role, content: r.content || '' };
+  if (r.has_image) m.image_url = '1';
   if (r.tool_calls) {
     try {
       const tcs = typeof r.tool_calls === 'string' ? JSON.parse(r.tool_calls) : r.tool_calls;
@@ -425,14 +477,23 @@ const TRIMMED_TOOL_NOTE = '[older tool result trimmed to fit the context window]
 export function trimMessagesInPlace(messages, keepTokens) {
   const budget = keepTokens || 0;
   if (!budget) return false;
-  if (estimateTokens(messages) <= budget) return false;
-  // Count tokens contributed by the messages we always keep verbatim (the most
-  // recent ones up to the budget). Anything older is a candidate for eliding.
-  let acc = 0;
+  const sizes = new Array(messages.length);
+  let total = 0;
+  let systemTokens = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const s = estimateTokens([messages[i]]);
+    sizes[i] = s;
+    total += s;
+    if (messages[i]?.role === 'system') systemTokens += s;
+  }
+  if (total <= budget) return false;
+  // Reserve space for system messages so recent history does not overshoot the budget.
+  let acc = Math.min(systemTokens, Math.floor(budget * 0.5));
   let changed = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    const size = estimateTokens([m]);
+    if (!m || m.role === 'system') continue;
+    const size = sizes[i];
     if (acc + size <= budget) {
       acc += size;
       continue;

@@ -17,6 +17,31 @@ const FRAME_RESTORE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta
 import { resolvePath, fileRoot, PolicyError } from './policy.js';
 import { db, getSetting } from '../../db.js';
 import { GUFO_EXE, withGpuExclusive, setActiveGpuChild, killChild, freePort, stamp, parseScriptVars, makeAbortError, spawnExecutable, pipeLines, abortableSleep, createProgressReporter } from './gpuMedia.js';
+import {
+  LONG_VIDEO_LIMITS,
+  LONG_VIDEO_ACE_MUSIC_SCHEMA,
+  estimateLongSegmentFrames,
+  normalizeLongVideoConfig,
+  normalizeLongVideoSegment,
+  validateLongVideoPlanTotals,
+  buildLongVideoPromptEntries,
+  buildLongVideoRequest,
+  executeLongVideoJob,
+  getLongVideoStatus,
+  createLongVideoTools
+} from './longVideo.js';
+
+export {
+  LONG_VIDEO_LIMITS,
+  LONG_VIDEO_ACE_MUSIC_SCHEMA,
+  estimateLongSegmentFrames,
+  normalizeLongVideoConfig,
+  normalizeLongVideoSegment,
+  validateLongVideoPlanTotals,
+  buildLongVideoPromptEntries,
+  buildLongVideoRequest,
+  getLongVideoStatus
+};
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -420,7 +445,7 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   addBool('save_latents');
 
   const negativePrompt = str(args.negative_prompt).trim();
-  const variant = str(args.variant).trim().toLowerCase() === 'original' ? 'original' : 's3';
+  const variant = str(args.variant).trim().toLowerCase() === 's3' ? 's3' : 'original';
   const { requestLoras, cliArgs } = resolveVideoLoras(args.loras);
 
   const files = [];
@@ -531,7 +556,7 @@ export function resolveGufoCwd(gufoExe) {
 }
 
 /** Start `gufo.exe serve video` one-shot and wait until /ready answers 200. */
-export async function startVideoServer({ variant = 's3', loraArgs = [], timeoutMs = 300000, reporter = null } = {}) {
+export async function startVideoServer({ variant = 'original', loraArgs = [], musicModelDir = null, timeoutMs = 300000, reporter = null } = {}) {
   const vcfg = resolveVideoConfig();
   if (!fs.existsSync(vcfg.gufoExe)) {
     throw new PolicyError(`gufo video server not found at "${vcfg.gufoExe}" (set RISRIGPT_VIDEO_EXE or Video model script in Settings).`);
@@ -539,7 +564,7 @@ export async function startVideoServer({ variant = 's3', loraArgs = [], timeoutM
   if (!fs.existsSync(path.join(vcfg.modelDir, 'model_index.json'))) {
     throw new PolicyError(`MiniMax H3 model not found at "${vcfg.modelDir}" (set RISRIGPT_VIDEO_MODEL_DIR or Video model script in Settings).`);
   }
-  const manifest = variant === 'original' ? vcfg.manifestOrig : vcfg.manifestS3;
+  const manifest = variant === 's3' ? vcfg.manifestS3 : vcfg.manifestOrig;
   if (!fs.existsSync(manifest)) {
     throw new PolicyError(`MiniMax H3 manifest not found at "${manifest}" (set RISRIGPT_VIDEO_MANIFEST or Video model script in Settings).`);
   }
@@ -559,10 +584,11 @@ export async function startVideoServer({ variant = 's3', loraArgs = [], timeoutM
     '--root', vcfg.jobsRoot,
     '--ttl', '3600'
   ];
+  if (musicModelDir) args.push('--music-model', musicModelDir);
   for (const entry of loraArgs) args.push('--lora', entry);
 
-  reporter?.progress({ phase: 'loading', progress: 5, status: 'Starting MiniMax H3 video server…' });
-  reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant})`);
+  reporter?.progress({ phase: 'loading', progress: 5, status: musicModelDir ? 'Starting MiniMax H3 + ACE-Music server…' : 'Starting MiniMax H3 video server…' });
+  reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant}${musicModelDir ? ', +ace-music' : ''})`);
 
   const gufoCwd = resolveGufoCwd(vcfg.gufoExe);
   const child = spawnExecutable(vcfg.gufoExe, args, {
@@ -999,6 +1025,24 @@ async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
     reporter
   };
   activeVideoRuns.set(ctrlKey, ctrl);
+  reporter.progress({
+    phase: 'starting',
+    progress: 2,
+    status: 'Preparing video job…',
+    prompts: [{
+      kind: 'single',
+      label: toolName === 'edit_video' ? 'Edit Video Prompt' : 'Video Prompt',
+      seconds: reqSpec.payload.seconds,
+      prompt: reqSpec.payload.prompt,
+      negative_prompt: reqSpec.payload.negative_prompt || ''
+    }],
+    prompt_meta: {
+      mode: toolName,
+      size: reqSpec.payload.size,
+      segment_count: 1,
+      total_seconds: reqSpec.payload.seconds
+    }
+  });
   const jobReporter = {
     signal: reporter.signal,
     log: (line) => reporter.log(line),
@@ -1823,7 +1867,7 @@ const SINGLE_BATCH_ITEM_PROPS = {
   lock_resolution: { type: 'boolean' },
   frames: { type: 'number' },
   restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames from previous/video inputs (default true).' },
-  variant: { type: 'string', enum: ['s3', 'original'] }
+  variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (FP8/INT8, default) or "s3" (Sulphur-3 INT8).' }
 };
 
 export function isVideoPath(raw) {
@@ -2183,7 +2227,8 @@ export function requestBatchPause({ conversationId = null, callId = null, scopeK
   });
   if (ctrl.port && ctrl.jobId && !ctrl.pauseSent) {
     ctrl.pauseSent = true;
-    httpPostEmpty(ctrl.port, `/v1/videos/${encodeURIComponent(ctrl.jobId)}/pause`)
+    const prefix = ctrl.apiPrefix || '/v1/videos';
+    httpPostEmpty(ctrl.port, `${prefix}/${encodeURIComponent(ctrl.jobId)}/pause`)
       .then((pr) => {
         if (pr.status < 200 || pr.status >= 300) {
           ctrl.pauseSent = false;
@@ -2299,7 +2344,7 @@ export const videoTools = [
         first_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Never sets last_frame.' },
         last_frame: { type: 'string', description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
         last_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Separate from first_frame_from_last_video; never sets first_frame.' },
-        variant: { type: 'string', enum: ['s3', 'original'], description: 'Ref2VA manifest variant: "s3" (Sulphur-3 INT8, default) or "original" (FP8/INT8).' },
+        variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (FP8/INT8, default) or "s3" (Sulphur-3 INT8).' },
         ...GUFO_VIDEO_EXTRA_PROPS,
         path: { type: 'string', description: 'Where to save the MP4, relative to the chat folder. Default: ai_videos/generated-video-<timestamp>.mp4.' }
       },
@@ -2344,7 +2389,7 @@ export const videoTools = [
         preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'], description: 'MiniMax H3 sampling preset (default: "exact").' },
         seed: { type: 'number', description: 'Non-negative integer RNG seed.' },
         decode_audio: { type: 'boolean', description: 'Whether to output audio (default true; pass false for silent).' },
-        variant: { type: 'string', enum: ['s3', 'original'], description: 'Ref2VA manifest variant: "s3" (default) or "original".' },
+        variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (default) or "s3".' },
         ...GUFO_VIDEO_EXTRA_PROPS,
         path: { type: 'string', description: 'Where to save the edited MP4, relative to the chat folder. Default: ai_videos/edited-video-<timestamp>.mp4.' }
       },
@@ -2629,7 +2674,7 @@ export const videoTools = [
         crf: { type: 'number', description: 'Optional CRF for final stitched MP4 compression (default 18).' },
         intermediate_codec: { type: 'string', enum: ['none', 'crf10', 'ffv1'], description: 'Optional FFmpeg near-lossless/lossless intermediate export setting before frame extraction and final stitch ("crf10" = -crf 10 MP4, "ffv1" = -c:v ffv1 MKV); final merged MP4 is compressed to -crf 18 only after stitching.' },
         reprocess_done: { type: 'boolean', description: 'If true, regenerate items already marked "done" instead of resuming only pending/failed items (default false).' },
-        variant: { type: 'string', enum: ['s3', 'original'], description: 'Ref2VA manifest variant: "s3" (default) or "original".' },
+        variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (default) or "s3".' },
         enable_teacache: { type: 'boolean', description: 'Default TeaCache toggle for queued items (default false).' },
         high_quality: { type: 'boolean', description: 'Default high_quality toggle (vae_fp32 + ref_token_upscale + dense_attention) for queued items (default false).' },
         vae_fp32: { type: 'boolean' },
@@ -2689,7 +2734,7 @@ export const videoTools = [
       const shouldMerge = args.merge !== false;
       const batchInterCodec = normalizeIntermediateCodec(args.intermediate_codec);
       const batchStamp = stamp();
-      const variant = str(args.variant || rows[0]?.item?.variant).trim().toLowerCase() === 'original' ? 'original' : 's3';
+      const variant = str(args.variant || rows[0]?.item?.variant).trim().toLowerCase() === 's3' ? 's3' : 'original';
 
       if (shouldUpscale) assertUpscalerReady();
 
@@ -2730,6 +2775,23 @@ export const videoTools = [
         reporter
       };
       activeVideoRuns.set(ctrlKey, ctrl);
+      reporter.progress({
+        phase: 'starting',
+        progress: 2,
+        status: `Preparing batch (${resolvedEntries.length} clip(s))…`,
+        prompts: resolvedEntries.map(({ row, merged }) => ({
+          kind: 'clip',
+          index: row.seq_index,
+          label: `Clip #${row.seq_index}${merged.id ? ` — ${merged.id}` : ''}`,
+          seconds: Number(merged.seconds) || 5,
+          prompt: str(merged.prompt),
+          negative_prompt: str(merged.negative_prompt)
+        })),
+        prompt_meta: {
+          mode: 'video_batch',
+          segment_count: resolvedEntries.length
+        }
+      });
 
       const clipBySeq = new Map();
       const chainMetaByClip = new Map();
@@ -3363,3 +3425,22 @@ export const videoTools = [
     }
   }
 ];
+
+const longVideoDeps = {
+  formatMiniMaxH3Prompt,
+  resolveVideoLoras,
+  startVideoServer,
+  recordLastVideo,
+  activeVideoRuns,
+  waitForResume,
+  currentScope: currentBatchScope,
+  loraSchema: LORA_SCHEMA,
+  promptRules: MINIMAX_H3_PROMPT_RULES
+};
+
+/** Execute a long-video plan (used by `video_agent__process_long_video`). */
+export function runLongVideoFromPlan({ config, segments, outRel, toolName = 'process_long_video' }) {
+  return executeLongVideoJob({ config, segments, outRel, toolName, deps: longVideoDeps });
+}
+
+videoTools.push(...createLongVideoTools(longVideoDeps));

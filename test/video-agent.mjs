@@ -290,9 +290,9 @@ async function test(label, fn) {
 
 try {
   console.log('\n== 1. Registration, defaults, persona & approval descriptions ==');
-  await test('video_agent registered in BUILTIN_SERVERS with 9 tools & transport works', () => {
+  await test('video_agent registered in BUILTIN_SERVERS with 15 tools & transport works', () => {
     assert.ok(BUILTIN_KEYS.includes('video_agent'));
-    assert.equal(BUILTIN_SERVERS.video_agent.tools.length, 9);
+    assert.equal(BUILTIN_SERVERS.video_agent.tools.length, 15);
     assert.ok(createBuiltinTransport('video_agent'));
   });
 

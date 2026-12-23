@@ -1,16 +1,13 @@
 /**
  * Built-in MCP servers: `chrome` and `edge` (browser automation).
  *
- * Both browsers expose the same DevTools protocol, so one implementation
- * serves both — the registry in index.js calls `browserTools('chrome')` and
- * `browserTools('edge')`.
+ * Each browser runs exclusively with its own dedicated non-default profile
+ * directory and debugging port (never existing Chrome/Edge user profiles).
+ * `chrome` additionally exposes `upload_youtube_video`, which always uses the
+ * dedicated Chrome profile at `C:\AI\ChromeProfile`.
  *
- * By default each browser runs with its own private profile and debugging port.
- * Chrome additionally supports discovering/opening the user's real signed-in
- * profiles (`list_profiles`, `open` with `profile`) and attaching CDP to the
- * running signed-in Chrome enabled via `chrome://inspect/#remote-debugging`
- * (`open` with `attach: true`). Nothing here returns pixels: `screenshot`
- * saves a PNG into the chat folder and returns the path.
+ * Nothing here returns pixels: `screenshot` saves a PNG into the chat folder
+ * and returns the path.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,31 +15,28 @@ import { resolvePath, PolicyError } from './policy.js';
 import {
   browserLabel,
   browserPort,
-  browserSupportsProfiles,
+  findRunningBrowserPort,
+  resolveBrowserProfileDir,
   ensureBrowser,
-  listBrowserProfiles,
-  openBrowserProfile,
-  checkRemoteDebuggingStatus,
-  getAttachedInfo,
-  detachBrowser,
   listTargets,
   newTab,
   closeTab,
   withPage,
   evaluate,
   waitForReady,
-  pageSummary,
-  devtoolsVersion
+  pageSummary
 } from './cdp.js';
 import {
   YOUTUBE_VISIBILITIES,
-  buildProfileQuestion,
-  extractProfileChoice,
+  resolveYoutubeChromeUserDataDir,
   formatYoutubeUploadResult,
   uploadVideoToYoutube,
   validateVideoFile
 } from './youtubeUpload.js';
-import { requestQuestion } from '../questions.js';
+import {
+  askGeminiInChrome,
+  formatGeminiResult
+} from './geminiWeb.js';
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -51,28 +45,22 @@ const PAGE_ARG = {
 };
 
 /** Add a scheme when the model gives a bare host. */
-function normalizeUrl(raw, { forOsLaunch = false } = {}) {
+function normalizeUrl(raw) {
   const url = str(raw).trim();
   if (!url) throw new PolicyError('url is required.');
-  let normalized = url;
   if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) {
-    normalized = /^(localhost|127\.|\[::1\])/i.test(url) ? `http://${url}` : `https://${url}`;
+    return /^(localhost|127\.|\[::1\])/i.test(url) ? `http://${url}` : `https://${url}`;
   }
-  if (forOsLaunch && /^(javascript|vbscript):/i.test(normalized)) {
-    throw new PolicyError('Refusing to launch a javascript: or vbscript: URL in a real browser profile.');
-  }
-  return normalized;
+  return url;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** Keys the model can press through Input.dispatchKeyEvent. */
 function stamp() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
+/** Keys the model can press through Input.dispatchKeyEvent. */
 const KEYMAP = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },
   Tab: { code: 'Tab', keyCode: 9 },
@@ -94,13 +82,13 @@ function hasPortArg(args) {
   return args?.port !== undefined && args?.port !== null && String(args.port).trim() !== '';
 }
 
-/** Resolve the active CDP target (attached real Chrome session or HTTP debug port). */
+/** Resolve the active private automation browser port. */
 async function ensureTarget(kind, args = {}) {
   const info = await ensureBrowser(kind, {
     port: hasPortArg(args) ? args.port : undefined,
     headless: args.headless === true
   });
-  return info.mode === 'attached' ? info : info.port;
+  return info.port;
 }
 
 function pageLines(pages, currentId) {
@@ -113,26 +101,23 @@ function pageLines(pages, currentId) {
 export function browserTools(kind) {
   const label = browserLabel(kind);
   const port = browserPort(kind);
-  const supportsProfiles = browserSupportsProfiles(kind);
+  const sharedProfile = resolveBrowserProfileDir(kind);
   const PORT_ARG = {
     port: {
       type: 'number',
-      description: supportsProfiles
-        ? `DevTools port for the private automation profile only (default ${port}). Omit when attached to a signed-in ${label} session.`
-        : `DevTools port. Default ${port}.`
+      description: `Optional DevTools port (default ${port}; automatically reuses the shared ${label} session when already running).`
     }
   };
 
   const tools = [];
 
-  if (supportsProfiles) {
+  if (kind === 'chrome') {
     tools.push({
       name: 'upload_youtube_video',
       destructive: true,
       description:
-        'Upload a local video file to YouTube Studio using one of the user\'s real signed-in Chrome profiles ' +
-        '(via chrome://inspect/#remote-debugging). IMPORTANT: omit "profile" unless the user explicitly named one — ' +
-        'when omitted, this tool interactively prompts the user to select their Chrome profile before uploading. ' +
+        'Upload a local video file to YouTube Studio using Google Chrome with the dedicated profile directory ' +
+        `${resolveYoutubeChromeUserDataDir()} (never uses existing Chrome user profiles and never prompts for a profile). ` +
         'Visibility defaults to "private" (never publishes publicly unless explicitly requested).',
       inputSchema: {
         type: 'object',
@@ -151,60 +136,23 @@ export function browserTools(kind) {
             description: 'YouTube visibility: "private" (default), "unlisted", or "public".'
           },
           made_for_kids: { type: 'boolean', description: 'Whether the video is made for kids. Default false.' },
-          save_as_draft: { type: 'boolean', description: 'If true, stop on the Visibility step without clicking Save/Publish. Default false.' },
-          profile: {
-            type: 'string',
-            description:
-              'Chrome profile directory or display name. Leave empty unless the user already told you which profile to use, ' +
-              'so the tool asks the user to select a profile.'
-          }
+          save_as_draft: { type: 'boolean', description: 'If true, stop on the Visibility step without clicking Save/Publish. Default false.' }
         },
         required: ['path']
       },
       async handler(args) {
+        if (str(args?.profile).trim()) {
+          throw new PolicyError(
+            `Selecting an existing Chrome user profile is not allowed. YouTube uploads always use ${resolveYoutubeChromeUserDataDir()}.`
+          );
+        }
         const video = validateVideoFile(args.path);
         const vis = str(args.visibility || 'private').trim().toLowerCase() || 'private';
-        let selectedProfile = str(args.profile).trim();
         const { currentTurnContext } = await import('../chatService.js');
         const turnCtx = currentTurnContext();
 
-        if (!selectedProfile) {
-          const info = listBrowserProfiles(kind);
-          if (!info.profiles.length) {
-            throw new PolicyError(`No ${label} profiles were found in ${info.userDataDir}.`);
-          }
-          if (!turnCtx) {
-            const avail = info.profiles.map((p) => `${p.name} (${p.dir})`).join(', ');
-            throw new PolicyError(
-              `No Chrome profile was specified. Available profiles: ${avail}. Pass "profile" when calling outside a chat turn.`
-            );
-          }
-          const qRes = await requestQuestion({
-            send: turnCtx.emit,
-            userId: turnCtx.conversation?.user_id,
-            conversationId: turnCtx.conversation?.id,
-            toolCallId: `${turnCtx.activeToolCallId || 'yt'}_profile`,
-            questions: buildProfileQuestion(info.profiles, { videoName: video.name, visibility: vis }),
-            signal: turnCtx.activeCallSignal || turnCtx.signal
-          });
-          if (qRes.cancelled) {
-            return 'YouTube upload cancelled: no Chrome profile was selected.';
-          }
-          const first = qRes.answers?.[0];
-          const rawPick = (Array.isArray(first?.selectedOptions) && first.selectedOptions[0])
-            || first?.customText
-            || first?.answer
-            || first?.value
-            || '';
-          selectedProfile = extractProfileChoice(rawPick, info.profiles);
-          if (!selectedProfile) {
-            return 'YouTube upload cancelled: no Chrome profile was selected.';
-          }
-        }
-
         const result = await uploadVideoToYoutube({
           videoPath: video.path,
-          profile: selectedProfile,
           title: args.title,
           description: args.description,
           tags: args.tags,
@@ -228,197 +176,100 @@ export function browserTools(kind) {
     });
 
     tools.push({
-      name: 'list_profiles',
-      readOnly: true,
+      name: 'ask_gemini',
+      destructive: true,
       description:
-        `List the user's real ${label} profiles (display name, directory, signed-in status, and last used) ` +
-        'and whether remote debugging is currently enabled at chrome://inspect/#remote-debugging. ' +
-        'Read-only: never launches the browser and never reads cookies, passwords, or email addresses.',
-      inputSchema: { type: 'object', properties: {} },
-      async handler() {
-        const info = listBrowserProfiles(kind);
-        const dbg = await checkRemoteDebuggingStatus(kind);
-        const lines = info.profiles.map((p) => {
-          const tags = [p.dir, p.signedIn ? 'signed in' : 'not signed in', p.lastUsed ? 'last used' : '']
-            .filter(Boolean)
-            .join(', ');
-          return `  - ${p.name} (${tags})`;
+        'Ask Google Gemini (https://gemini.google.com/app) in the shared Google Chrome session ' +
+        `(${resolveYoutubeChromeUserDataDir()}), automatically selecting the top available model ` +
+        '(e.g. Pro / Deep Think / Thinking over Fast / Flash), and return Gemini\'s full response. ' +
+        'Supports optional file/image attachments and reusing the current Gemini chat tab (`new_chat: false`).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'The question or prompt to send to Gemini.' },
+          files: {
+            description: 'Optional file or image path(s) to attach (relative to chat folder, or absolute with full file access).',
+            oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }]
+          },
+          model: {
+            type: 'string',
+            description: 'Optional Gemini model preference. Defaults to "top" (automatically picks the highest-tier available model, e.g. Pro).'
+          },
+          new_chat: {
+            type: 'boolean',
+            description: 'Open a fresh Gemini chat tab (default true). Set false to continue in an already-open Gemini tab.'
+          },
+          timeout_seconds: {
+            type: 'number',
+            description: 'Max seconds to wait for Gemini to finish responding (15-600, default 180).'
+          }
+        },
+        required: ['prompt']
+      },
+      async handler(args) {
+        if (str(args?.profile).trim()) {
+          throw new PolicyError(
+            `Selecting an existing Chrome user profile is not allowed. Chrome tools always use ${resolveYoutubeChromeUserDataDir()}.`
+          );
+        }
+        const { currentTurnContext } = await import('../chatService.js');
+        const turnCtx = currentTurnContext();
+        const result = await askGeminiInChrome({
+          prompt: args.prompt,
+          files: args.files,
+          model: args.model || 'top',
+          newChat: args.new_chat !== false,
+          timeoutSeconds: args.timeout_seconds,
+          signal: turnCtx?.activeCallSignal || turnCtx?.signal,
+          onProgress: (p) => {
+            if (turnCtx?.emit && turnCtx.activeToolCallId) {
+              turnCtx.emit('tool_progress', {
+                id: turnCtx.activeToolCallId,
+                name: 'chrome__ask_gemini',
+                ...p
+              });
+            }
+          }
         });
-        const status = info.attached
-          ? `Attached to running ${label} session on DevToolsActivePort ${info.attachedPort}.`
-          : dbg.active
-            ? `Remote debugging is enabled and listening (DevToolsActivePort ${dbg.port}). Call open with attach: true (without port) to connect.`
-            : dbg.stale
-              ? `DevToolsActivePort file exists (port ${dbg.port}), but nothing is listening on it (stale). Close all Chrome windows, reopen Chrome normally (without --remote-debugging-port on the default User Data dir), enable chrome://inspect/#remote-debugging, then call open with attach: true.`
-              : 'Remote debugging on the default profile is off (enable at chrome://inspect/#remote-debugging to attach CDP automation).';
-        return [
-          `${label} profiles in ${info.userDataDir} (${info.profiles.length}):`,
-          lines.length ? lines.join('\n') : '  (none found)',
-          status
-        ].join('\n');
+        return formatGeminiResult(result);
       }
     });
-  }
-
-  const openProps = {
-    url: { type: 'string', description: 'Page to open. Optional: with no URL the browser just starts.' },
-    headless: { type: 'boolean', description: 'Run without a visible window (private automation profile only). Default false.' },
-    ...PORT_ARG
-  };
-  if (supportsProfiles) {
-    openProps.profile = {
-      type: 'string',
-      description:
-        'Open one of the user\'s real signed-in Chrome profiles instead of the private automation profile. ' +
-        'Accepts a profile directory ("Default", "Profile 1"), display name (e.g. "Work"), or "last_used" / "signed_in". ' +
-        'Use list_profiles first to see available names.'
-    };
-    openProps.attach = {
-      type: 'boolean',
-      description:
-        'When true, attach CDP automation (navigate, click, fill, screenshot, etc.) to the user\'s running signed-in Chrome ' +
-        'via chrome://inspect/#remote-debugging (DevToolsActivePort). When false, detach and switch back to the private automation profile.'
-    };
   }
 
   tools.push(
     {
       name: 'open',
       destructive: true,
-      description: supportsProfiles
-        ? `Start ${label} with a private automation profile and open a URL (default), open one of the user's real signed-in profiles via "profile", ` +
-          'or attach CDP automation to the running signed-in Chrome via "attach: true" (requires chrome://inspect/#remote-debugging; do not pass "port" with "profile" or "attach"). ' +
-          'The browser stays open between calls; use list_profiles to discover profiles, list_pages to see tabs, and close_page to close one.'
-        : `Start ${label} with a private automation profile and open a URL in a new tab (or reuse the running instance). ` +
-          'The browser stays open between calls; use list_pages to see tabs and close_page to close one.',
-      inputSchema: { type: 'object', properties: openProps },
+      description:
+        `Start or reuse the shared ${label} session (${sharedProfile}) and open a URL in a new tab. ` +
+        'All chats share the same persistent login session (never uses existing personal browser profiles). ' +
+        'The browser stays open between calls; use list_pages to see tabs and close_page to close one.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: 'Page to open. Optional: with no URL the browser just starts.' },
+          headless: { type: 'boolean', description: 'Run without a visible window. Default false.' },
+          ...PORT_ARG
+        }
+      },
       async handler(args) {
-        const wantProfile = supportsProfiles ? str(args.profile).trim() : '';
-        const attachArg = supportsProfiles && typeof args.attach === 'boolean' ? args.attach : undefined;
+        if (str(args?.profile).trim() || args?.attach === true) {
+          throw new PolicyError(
+            `Using an existing ${label} user profile or attaching to a personal browser session is not allowed.`
+          );
+        }
         const explicitPort = hasPortArg(args);
         const headless = args.headless === true;
         const rawUrl = str(args.url).trim();
 
-        if (wantProfile) {
-          if (headless) {
-            throw new PolicyError('Signed-in Chrome profiles cannot run in headless mode. Omit headless to open the visible profile window.');
-          }
-          if (explicitPort) {
-            throw new PolicyError(
-              'Cannot combine profile with port: Chrome 136+ blocks --remote-debugging-port on the default User Data directory. ' +
-                'Enable remote debugging at chrome://inspect/#remote-debugging and use attach: true instead.'
-            );
-          }
-          const url = rawUrl ? normalizeUrl(rawUrl, { forOsLaunch: true }) : '';
-          const launched = openBrowserProfile(kind, wantProfile, url);
-          const head = [
-            `Opened ${launched.label} profile "${launched.profile.name}" (${launched.profile.dir}${launched.profile.signedIn ? ', signed in' : ''}).`,
-            launched.url ? `URL: ${launched.url}` : ''
-          ].filter(Boolean);
-
-          if (attachArg === true) {
-            const deadline = Date.now() + 5000;
-            let dbg = await checkRemoteDebuggingStatus(kind);
-            while (!dbg.active && Date.now() < deadline) {
-              await sleep(400);
-              dbg = await checkRemoteDebuggingStatus(kind);
-            }
-            try {
-              const info = await ensureBrowser(kind, { attach: true });
-              const pages = await pageSummary(info);
-              return [
-                ...head,
-                `${info.label} ${info.reused ? 'already attached' : 'attached'} via DevToolsActivePort ${info.port}.`,
-                'Omit "port" on subsequent tool calls (navigate, click, fill, evaluate_js, screenshot, etc.) to stay on this attached session.',
-                `${pages.length} tab(s):`,
-                pageLines(pages)
-              ].join('\n');
-            } catch (e) {
-              return [
-                ...head,
-                `Note: profile window was opened, but CDP automation did not attach: ${e.message}`
-              ].join('\n');
-            }
-          }
-
-          if (launched.attached) {
-            return [
-              ...head,
-              'CDP automation is currently attached to your running Chrome. Call list_pages to inspect tabs (omit "port" on subsequent calls).'
-            ].join('\n');
-          }
-          const dbg = await checkRemoteDebuggingStatus(kind);
-          if (dbg.active) {
-            return [
-              ...head,
-              `Remote debugging is enabled and listening (DevToolsActivePort ${dbg.port}). Call open with attach: true (without port) to inspect or automate tabs in this signed-in session.`
-            ].join('\n');
-          }
-          if (dbg.stale) {
-            return [
-              ...head,
-              `Note: DevToolsActivePort file exists (port ${dbg.port}), but nothing is listening on it (stale). ` +
-                'Do NOT launch Chrome with --remote-debugging-port on the default User Data dir (Chrome 136+ blocks it and suppresses chrome://inspect/#remote-debugging). ' +
-                'Close all Chrome windows, reopen Chrome normally, enable chrome://inspect/#remote-debugging, then call open with attach: true and click Allow.'
-            ].join('\n');
-          }
-          return [
-            ...head,
-            'Note: CDP automation is not attached (Chrome 136+ blocks --remote-debugging-port on the default User Data dir). ' +
-              'To inspect or control tabs in this signed-in session, enable remote debugging at chrome://inspect/#remote-debugging in Chrome, ' +
-              'then call open with attach: true and click Allow when Chrome prompts.'
-          ].join('\n');
-        }
-
-        if (attachArg === true) {
-          if (headless) {
-            throw new PolicyError('Cannot combine attach: true with headless: true — attach connects to your visible running Chrome instance.');
-          }
-          if (explicitPort) {
-            throw new PolicyError('Cannot combine attach: true with port — attach reads Chrome\'s DevToolsActivePort automatically.');
-          }
-          const info = await ensureBrowser(kind, { attach: true });
-          let opened = null;
-          if (rawUrl) opened = await newTab(info, normalizeUrl(rawUrl));
-          const pages = await pageSummary(info);
-          return [
-            `${info.label} ${info.reused ? 'already attached' : 'attached'} to your running signed-in session via DevToolsActivePort ${info.port}.`,
-            opened ? `Opened: ${opened.url || rawUrl}` : '',
-            'Omit "port" on subsequent tool calls (navigate, click, fill, evaluate_js, screenshot, etc.) to stay on this attached session.',
-            `${pages.length} tab(s):`,
-            pageLines(pages, opened?.id)
-          ]
-            .filter(Boolean)
-            .join('\n');
-        }
-
-        // Only detach when explicitly switching back to the private automation profile
-        // (attach: false, headless: true, or a different non-default port).
-        const curAttached = supportsProfiles ? getAttachedInfo(kind) : null;
-        const differentPort =
-          explicitPort && (!curAttached || (Number(args.port) !== curAttached.port && Number(args.port) !== port));
-        const detached = supportsProfiles && (attachArg === false || headless || differentPort) ? detachBrowser(kind) : false;
-
         const info = await ensureBrowser(kind, {
           port: explicitPort ? args.port : undefined,
-          headless,
-          attach: attachArg === false ? false : undefined
+          headless
         });
         let opened = null;
-        if (rawUrl) opened = await newTab(info.mode === 'attached' ? info : info.port, normalizeUrl(rawUrl));
-        const pages = await pageSummary(info.mode === 'attached' ? info : info.port);
-        if (info.mode === 'attached') {
-          return [
-            `${info.label} already attached to your running signed-in session via DevToolsActivePort ${info.port}.`,
-            opened ? `Opened: ${opened.url || rawUrl}` : '',
-            `${pages.length} tab(s):`,
-            pageLines(pages, opened?.id)
-          ]
-            .filter(Boolean)
-            .join('\n');
-        }
+        if (rawUrl) opened = await newTab(info.port, normalizeUrl(rawUrl));
+        const pages = await pageSummary(info.port);
         return [
-          detached ? `Detached from signed-in ${info.label} session.` : '',
           `${info.label} ${info.reused ? 'already running' : 'started'} on DevTools port ${info.port}.`,
           info.profile ? `Profile: ${info.profile}` : '',
           opened ? `Opened: ${opened.url || rawUrl}` : '',
@@ -436,30 +287,19 @@ export function browserTools(kind) {
       description: `List the open ${label} tabs with their ids, titles and URLs. Read-only: it never starts the browser.`,
       inputSchema: { type: 'object', properties: {} },
       async handler() {
-        const attached = supportsProfiles ? getAttachedInfo(kind) : null;
-        if (attached) {
-          const pages = await pageSummary({ kind, mode: 'attached', port: attached.port });
-          return `${label} (attached signed-in session, port ${attached.port}) — ${pages.length} tab(s):\n${pageLines(pages)}`;
+        const live = await findRunningBrowserPort(kind);
+        if (!live) {
+          return `${label} is not running for automation. Call open (or navigate) first.`;
         }
-        const version = await devtoolsVersion(port);
-        if (!version) {
-          const dbg = supportsProfiles ? await checkRemoteDebuggingStatus(kind) : null;
-          const hint = dbg?.active
-            ? ` Your running ${label} has remote debugging enabled and listening (DevToolsActivePort ${dbg.port}); call open with attach: true (without port) to inspect its tabs.`
-            : dbg?.stale
-              ? ` Note: DevToolsActivePort (${dbg.port}) exists on disk, but nothing is listening on it (stale). Close and reopen Chrome normally (without --remote-debugging-port on the default User Data dir), enable chrome://inspect/#remote-debugging, then call open with attach: true.`
-              : '';
-          return `${label} is not running for automation. Call open (or navigate) first.${hint}`;
-        }
-        const pages = await pageSummary(port);
-        return `${label} on port ${port} — ${pages.length} tab(s):\n${pageLines(pages)}`;
+        const pages = await pageSummary(live.port);
+        return `${label} on port ${live.port} — ${pages.length} tab(s):\n${pageLines(pages)}`;
       }
     },
 
     {
       name: 'navigate',
       destructive: true,
-      description: `Go to a URL in the current tab (or a new one) and wait for the page to load. Returns the page title and URL.`,
+      description: 'Go to a URL in the current tab (or a new one) and wait for the page to load. Returns the page title and URL.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -520,8 +360,7 @@ export function browserTools(kind) {
     {
       name: 'evaluate_js',
       destructive: true,
-      description:
-        'Run a JavaScript expression in the page and return its value (objects come back as JSON).',
+      description: 'Run a JavaScript expression in the page and return its value (objects come back as JSON).',
       inputSchema: {
         type: 'object',
         properties: {

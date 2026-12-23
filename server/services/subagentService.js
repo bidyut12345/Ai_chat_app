@@ -17,6 +17,8 @@ import { runWithPolicy, normalizePolicy, fileRoot, resolvePath, toolNeedsApprova
 import { buildMemorySystemBlock } from './memory.js';
 import { runWithFileChanges } from './fileChanges.js';
 import { isPreApproved, requestApproval } from './approvals.js';
+import { pruneToolCallPayload, trimMessagesInPlace } from './context.js';
+import { clampText, extractRawToolCalls, normalizeToolCall } from './chatService.js';
 
 const MAX_SUBAGENT_ROUNDS = 12;
 
@@ -43,7 +45,7 @@ const SERVER_ALIASES = {
   win: 'windows',
   win32: 'windows',
   chrome: 'chrome',
-  browser: 'chrome',
+  gemini: 'chrome',
   youtube: 'chrome',
   yt: 'chrome',
   edge: 'edge',
@@ -148,8 +150,10 @@ export async function executeSubagentTask({
   emit = () => {},
   signal,
   callSignal,
-  runObj
+  runObj,
+  turnMessageId
 }) {
+  const effectiveTurnMessageId = turnMessageId ?? runObj?.turnMessageId ?? null;
   const startedAt = Date.now();
   const subagentTitle = String(title || task?.slice(0, 40) || 'Sub-agent task').trim();
 
@@ -220,7 +224,9 @@ export async function executeSubagentTask({
     sharedMemoryBlock,
     `Guidelines:`,
     `- Execute the task diligently and step-by-step using your available tools.`,
+    `- Search before reading (\`files__search_files\` / \`files__search_text\`), read targeted line ranges, and prefer \`files__edit_file\` (with \`edits\` array for multi-hunk changes) over rewriting whole files.`,
     `- All file and command operations must remain inside or relevant to: ${targetWorkdir}.`,
+    `- Verify code changes with checks/tests when applicable.`,
     `- Respond ONLY to the assigned task.`,
     `- When finished, you MUST provide a detailed commentary and summary of what was accomplished: include specific actions taken, files modified/created, tests run, and final outcomes. Do not finish with an empty summary!`,
     `- Keep the summary structured and easy for the main agent to interpret.`
@@ -245,7 +251,8 @@ export async function executeSubagentTask({
   const isAborted = () => signal?.aborted || callSignal?.aborted;
 
   return runWithPolicy(effectivePolicy, async () => {
-    return runWithFileChanges({ conversationId: conversation.id, messageId: runObj?.turnMessageId }, async () => {
+    return runWithFileChanges({ conversationId: conversation.id, messageId: effectiveTurnMessageId }, async () => {
+      const cacheKey = `sub-${conversation.id}-${callId || startedAt}`;
       try {
         for (let round = 0; round < maxRounds; round++) {
           if (isAborted()) {
@@ -266,12 +273,19 @@ export async function executeSubagentTask({
             }
           }
 
+          // Keep sub-agent context within budget across multi-round coding tasks.
+          trimMessagesInPlace(messages, cfg.contextKeep);
+
           const reqBody = {
             messages,
             stream: true,
-            temperature: cfg.temperature ?? 0.2
+            temperature: cfg.temperature ?? 0.2,
+            user: cacheKey,
+            prompt_cache_key: cacheKey
           };
           if (toolSchemas) reqBody.tools = toolSchemas;
+          if (cfg.reasoningEffort && cfg.reasoningEffort !== 'auto') reqBody.reasoning_effort = cfg.reasoningEffort;
+          if (cfg.maxTokens != null) reqBody.max_tokens = cfg.maxTokens;
 
           const roundSignal = callSignal || signal;
 
@@ -286,6 +300,8 @@ export async function executeSubagentTask({
 
           let roundText = '';
           let roundReasoning = '';
+          let lastGenEmitAt = 0;
+          const genChars = new Map();
           const assistant = await consumeChatStream(
             upstream,
             (chunk) => {
@@ -297,13 +313,41 @@ export async function executeSubagentTask({
               emit('subagent_thought', { call_id: callId, text: chunk });
             },
             ({ id, name, argsDelta }) => {
-              emit('subagent_tool_generating', { call_id: callId, tool_call_id: id, name, argsDelta });
+              const prev = genChars.get(id) || { chars: 0, emitted: false };
+              prev.chars += (argsDelta || '').length;
+              genChars.set(id, prev);
+              const now = Date.now();
+              if (argsDelta && now - lastGenEmitAt < 350 && prev.emitted) return;
+              lastGenEmitAt = now;
+              prev.emitted = true;
+              emit('subagent_tool_generating', { call_id: callId, tool_call_id: id, name, args_chars: prev.chars });
             }
           );
 
-          const hasTools = Array.isArray(assistant.tool_calls) && assistant.tool_calls.length > 0;
+          let hasTools = Array.isArray(assistant.tool_calls) && assistant.tool_calls.length > 0;
+          if (!hasTools && assistant.content) {
+            const extracted = extractRawToolCalls(assistant.content);
+            if (extracted) {
+              assistant.tool_calls = extracted.toolCalls;
+              assistant.content = extracted.cleanedContent;
+              hasTools = true;
+            }
+          }
 
           if (!hasTools) {
+            finalSummary = assistant.content || roundText || '';
+            break;
+          }
+
+          const invalidArgIds = new Set();
+          for (const tc of assistant.tool_calls) {
+            const raw = tc.function?.arguments;
+            if (typeof raw === 'string' && raw) {
+              try { JSON.parse(raw); } catch { invalidArgIds.add(tc.id); }
+            }
+          }
+          assistant.tool_calls = assistant.tool_calls.map(normalizeToolCall).filter(Boolean);
+          if (!assistant.tool_calls.length) {
             finalSummary = assistant.content || roundText || '';
             break;
           }
@@ -321,9 +365,16 @@ export async function executeSubagentTask({
 
             const name = tc.function.name;
             let args = {};
+            let parseErr = null;
             try {
               args = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-            } catch {}
+            } catch (e) {
+              parseErr = e;
+            }
+            if (!parseErr && invalidArgIds.has(tc.id)) {
+              parseErr = new Error('arguments were not valid JSON');
+              args = {};
+            }
 
             const toolStart = Date.now();
             emit('subagent_tool_call', {
@@ -337,7 +388,10 @@ export async function executeSubagentTask({
             let toolFailed = false;
 
             try {
-              if (!toolIndex.has(name)) {
+              if (parseErr) {
+                resultText = `Tool error: invalid JSON arguments (${parseErr.message})`;
+                toolFailed = true;
+              } else if (!toolIndex.has(name)) {
                 resultText = `Tool error: Tool "${name}" is not granted to this sub-agent.`;
                 toolFailed = true;
               } else {
@@ -366,7 +420,7 @@ export async function executeSubagentTask({
                     'files__write_file',
                     'files__edit_file',
                     'files__append_file',
-                    'files__delete',
+                    'files__delete_path',
                     'files__copy_path',
                     'files__move_path',
                     'files__create_directory',
@@ -384,6 +438,7 @@ export async function executeSubagentTask({
               resultText = `Tool error: ${err.message || err}`;
             }
 
+            resultText = clampText(String(resultText || ''));
             const toolDuration = Date.now() - toolStart;
             emit('subagent_tool_result', {
               call_id: callId,
@@ -396,8 +451,15 @@ export async function executeSubagentTask({
             messages.push({
               role: 'tool',
               tool_call_id: tc.id,
-              content: String(resultText || '')
+              content: resultText
             });
+          }
+
+          // Prune bulky write/edit bodies from completed sub-agent tool calls.
+          for (const m of messages) {
+            if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+              m.tool_calls = m.tool_calls.map(pruneToolCallPayload);
+            }
           }
         }
       } catch (err) {
@@ -409,9 +471,9 @@ export async function executeSubagentTask({
       }
 
       // Check DB file_changes for any edits recorded during this turn
-      if (runObj?.turnMessageId) {
+      if (effectiveTurnMessageId) {
         try {
-          const rows = db.prepare('SELECT path, rel_path FROM file_changes WHERE message_id = ?').all(runObj.turnMessageId);
+          const rows = db.prepare('SELECT path, rel_path FROM file_changes WHERE message_id = ?').all(effectiveTurnMessageId);
           for (const r of rows) {
             if (r.rel_path) filesModified.push(r.rel_path);
             else if (r.path) filesModified.push(r.path);

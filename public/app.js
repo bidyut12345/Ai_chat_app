@@ -92,9 +92,13 @@ let authPollTimer = null;
 
 /* ───────────────────────── API helpers ───────────────────────── */
 async function api(path, opts = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(opts.headers || {})
+  };
   const res = await fetch(`/api${path}`, {
-    headers: { 'Content-Type': 'application/json' },
     ...opts,
+    headers,
     body: opts.body != null ? JSON.stringify(opts.body) : undefined
   });
   const text = await res.text();
@@ -741,7 +745,9 @@ function initSystemMetricsCard() {
     if (!collapsed) refreshSystemMetrics();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.currentUser) refreshSystemMetrics();
+    if (!document.hidden && state.currentUser) {
+      refreshSystemMetrics();
+    }
   });
 }
 
@@ -2002,13 +2008,13 @@ function videoChip(f) {
   );
 }
 
-/** Button to open the YouTube upload dialog (asks the user to pick a Chrome profile). */
+/** Button to open the YouTube upload dialog (uses Chrome with C:\AI\ChromeProfile). */
 function youtubeUploadBtn(f) {
   const admin = !!state.currentUser?.is_admin;
   return el('button', {
     type: 'button',
     class: `img-upscale-btn yt-upload-btn${admin ? '' : ' hidden'}`,
-    title: 'Upload this video to YouTube using a Chrome profile',
+    title: 'Upload this video to YouTube using Chrome (C:\\AI\\ChromeProfile)',
     onclick: (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
@@ -3146,7 +3152,7 @@ function applyChatQuestionState(widget, o) {
 }
 
 const VIDEO_PROGRESS_TOOLS = new Set([
-  'generate_video', 'edit_video', 'upscale_video', 'process_video_batch',
+  'generate_video', 'edit_video', 'upscale_video', 'process_video_batch', 'process_long_video',
   'generate_image', 'edit_image', 'upscale_image', 'generate_images_batch',
   'create_character_sheet', 'create_object_sheet', 'create_location_sheet',
   'create_audio_asset', 'generate_shots', 'assemble_final_video'
@@ -3171,7 +3177,13 @@ function isBatchVideoTool(name) {
 function isPausableVideoTool(name) {
   const s = String(name || '');
   const base = s.includes('__') ? s.split('__').pop() : s;
-  return base === 'process_video_batch' || base === 'generate_video' || base === 'edit_video';
+  return base === 'process_video_batch' || base === 'process_long_video' || base === 'generate_video' || base === 'edit_video';
+}
+
+function isLongOrBatchPromptTool(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  return base === 'process_long_video' || base === 'process_video_batch' || base === 'generate_shots';
 }
 
 function formatVideoToolTitle(name) {
@@ -3191,6 +3203,7 @@ function formatVideoToolTitle(name) {
   if (base === 'upscale_video') return 'Upscale Video (SeedVR2)';
   if (base === 'generate_video') return 'Generate Video';
   if (base === 'process_video_batch') return 'Process Video Batch';
+  if (base === 'process_long_video') return 'Process Long Video';
   if (base === 'merge_videos') return 'Merge Videos';
   if (base === 'generate_image') return 'Generate Image';
   if (base === 'edit_image') return 'Edit Image';
@@ -3242,13 +3255,216 @@ function ensureVideoJob(callId, toolName) {
       paused: false,
       pauseMode: null,
       pauseState: 'running',
-      userHidden: false
+      userHidden: false,
+      prompts: [],
+      promptMeta: null,
+      activeTab: 'logs',
+      promptsFetched: false,
+      promptsRenderKey: ''
     };
     videoJobs.set(callId, job);
   } else if (toolName && !job.tool) {
     job.tool = toolName;
   }
   return job;
+}
+
+function extractPromptsFromArgsText(toolName, argsText) {
+  if (!argsText || typeof argsText !== 'string') return { prompts: [], promptMeta: null };
+  let parsed;
+  try { parsed = JSON.parse(argsText); } catch { return { prompts: [], promptMeta: null }; }
+  if (!parsed || typeof parsed !== 'object') return { prompts: [], promptMeta: null };
+
+  const title = formatVideoToolTitle(toolName);
+  const prompts = [];
+  if (Array.isArray(parsed.items) && parsed.items.length) {
+    parsed.items.forEach((it, idx) => {
+      const p = String(it?.prompt || it?.style || it?.text || it?.description || '').trim();
+      if (!p && !it?.lyrics) return;
+      prompts.push({
+        kind: 'item',
+        index: idx + 1,
+        label: `Item #${idx + 1}${it?.id ? ` — ${it.id}` : ''}`,
+        seconds: it?.seconds ?? it?.duration ?? null,
+        prompt: p,
+        negative_prompt: String(it?.negative_prompt || parsed.negative_prompt || '').trim(),
+        lyrics: String(it?.lyrics || '').trim()
+      });
+    });
+  } else {
+    const mainPrompt = String(parsed.prompt || parsed.style || parsed.instructions || parsed.description || parsed.text || '').trim();
+    const lyrics = String(parsed.lyrics || '').trim();
+    if (mainPrompt || lyrics) {
+      prompts.push({
+        kind: 'single',
+        label: title,
+        seconds: parsed.seconds ?? parsed.duration ?? null,
+        prompt: mainPrompt,
+        negative_prompt: String(parsed.negative_prompt || '').trim(),
+        lyrics,
+        reference_images: Array.isArray(parsed.reference_images) ? parsed.reference_images : [],
+        reference_audios: Array.isArray(parsed.reference_audios) ? parsed.reference_audios : [],
+        first_frame: String(parsed.first_frame || '').trim(),
+        last_frame: String(parsed.last_frame || '').trim()
+      });
+    }
+  }
+  const promptMeta = prompts.length ? {
+    mode: toolName,
+    size: parsed.size || '',
+    segment_count: prompts.length,
+    total_seconds: parsed.seconds ?? parsed.duration ?? null
+  } : null;
+  return { prompts, promptMeta };
+}
+
+function formatPromptsForCopy(job) {
+  if (!job || !Array.isArray(job.prompts) || !job.prompts.length) return '';
+  const blocks = [];
+  if (job.promptMeta) {
+    const m = job.promptMeta;
+    const bits = [];
+    if (m.title) bits.push(m.title);
+    if (m.size) bits.push(`size=${m.size}`);
+    if (m.segment_count) bits.push(`${m.segment_count} item(s)`);
+    if (m.total_seconds != null) bits.push(`${m.total_seconds}s`);
+    if (typeof m.audio_continuation === 'boolean') {
+      bits.push(`audio_continuation=${m.audio_continuation ? `ON(${m.overlap_frames ?? 17}f)` : 'OFF'}`);
+    }
+    if (typeof m.ace_music_enabled === 'boolean') {
+      bits.push(`ace_music=${m.ace_music_enabled ? 'ON' : 'OFF'}`);
+    }
+    if (bits.length) blocks.push(`=== ${bits.join(' · ')} ===`);
+  }
+  for (const p of job.prompts) {
+    const headBits = [p.label || 'Prompt'];
+    if (p.seconds != null) headBits.push(`${p.seconds}s`);
+    if (p.cut_transition) headBits.push('cut_transition');
+    if (p.seed != null) headBits.push(`seed=${p.seed}`);
+    const lines = [`--- ${headBits.join(' · ')} ---`];
+    if (p.prompt) lines.push(p.prompt);
+    if (p.lyrics) lines.push(`\nLyrics:\n${p.lyrics}`);
+    if (p.negative_prompt) lines.push(`\nNegative prompt:\n${p.negative_prompt}`);
+    if (Array.isArray(p.reference_images) && p.reference_images.length) {
+      lines.push(`\nReference images: ${p.reference_images.join(', ')}`);
+    }
+    if (Array.isArray(p.reference_audios) && p.reference_audios.length) {
+      lines.push(`Reference audios: ${p.reference_audios.join(', ')}`);
+    }
+    blocks.push(lines.join('\n'));
+  }
+  return blocks.join('\n\n');
+}
+
+function renderVideoPromptsPane(job) {
+  const pane = $('#vp-prompts');
+  if (!pane) return;
+  const key = JSON.stringify({ m: job.promptMeta || null, p: job.prompts || [] });
+  if (pane.dataset.renderKey === key) return;
+  pane.dataset.renderKey = key;
+  pane.innerHTML = '';
+
+  const prompts = Array.isArray(job.prompts) ? job.prompts : [];
+  if (!prompts.length) {
+    pane.append(el('div', { class: 'vp-prompts-empty' }, 'No prompts recorded for this tool call yet.'));
+    return;
+  }
+
+  if (job.promptMeta) {
+    const m = job.promptMeta;
+    const pills = [];
+    if (m.size) pills.push(`Size: ${m.size}`);
+    if (m.segment_count) pills.push(`${m.segment_count} ${m.mode === 'long_video' ? 'segment' : 'prompt'}${m.segment_count === 1 ? '' : 's'}`);
+    if (m.total_seconds != null && m.total_seconds !== '') pills.push(`Total: ${m.total_seconds}s`);
+    if (typeof m.audio_continuation === 'boolean') {
+      pills.push(`Audio cont: ${m.audio_continuation ? `ON (${m.overlap_frames ?? 17}f)` : 'OFF'}`);
+    }
+    if (typeof m.ace_music_enabled === 'boolean') {
+      pills.push(`ACE-Music V1: ${m.ace_music_enabled ? 'ON' : 'OFF'}`);
+    }
+    if (m.driving_audio) pills.push(`Driving audio: ${m.driving_audio}`);
+    if (pills.length) {
+      const metaRow = el('div', { class: 'vp-prompts-meta' }, ...pills.map((txt) => el('span', { class: 'vp-meta-pill' }, txt)));
+      pane.append(metaRow);
+    }
+  }
+
+  for (const p of prompts) {
+    const badges = [];
+    if (p.seconds != null && p.seconds !== '') badges.push(el('span', { class: 'vp-prompt-badge' }, `${p.seconds}s`));
+    if (p.cut_transition) badges.push(el('span', { class: 'vp-prompt-badge is-cut' }, 'Cut'));
+    if (p.seed != null) badges.push(el('span', { class: 'vp-prompt-badge' }, `Seed ${p.seed}`));
+    if (p.language) badges.push(el('span', { class: 'vp-prompt-badge' }, p.language));
+
+    const copyBtn = el('button', {
+      type: 'button',
+      class: 'btn sm vp-prompt-copy',
+      onclick: async () => {
+        const text = [p.prompt, p.lyrics ? `Lyrics:\n${p.lyrics}` : '', p.negative_prompt ? `Negative prompt:\n${p.negative_prompt}` : ''].filter(Boolean).join('\n\n');
+        toast((await copyText(text)) ? 'Prompt copied' : 'Copy failed');
+      }
+    }, 'Copy');
+
+    const head = el('div', { class: 'vp-prompt-head' },
+      el('div', { class: 'vp-prompt-title' },
+        el('strong', {}, p.label || 'Prompt'),
+        el('span', { class: 'vp-prompt-badges' }, ...badges)
+      ),
+      copyBtn
+    );
+
+    const card = el('div', { class: `vp-prompt-card${p.kind === 'audio' ? ' is-audio' : ''}` }, head);
+    if (p.prompt) {
+      card.append(el('pre', { class: 'vp-prompt-text' }, p.prompt));
+    }
+    if (p.lyrics) {
+      card.append(el('div', { class: 'vp-prompt-sub' },
+        el('span', { class: 'vp-prompt-sub-label' }, 'Lyrics'),
+        el('pre', { class: 'vp-prompt-text' }, p.lyrics)
+      ));
+    }
+    if (p.negative_prompt) {
+      card.append(el('div', { class: 'vp-prompt-sub is-neg' },
+        el('span', { class: 'vp-prompt-sub-label' }, p.has_custom_negative ? 'Segment Negative Prompt' : 'Negative Prompt'),
+        el('pre', { class: 'vp-prompt-text' }, p.negative_prompt)
+      ));
+    }
+
+    const refPills = [];
+    if (p.first_frame) refPills.push(el('span', { class: 'vp-ref-pill' }, `▶ First: ${p.first_frame}`));
+    if (p.last_frame) refPills.push(el('span', { class: 'vp-ref-pill' }, `⏹ Last: ${p.last_frame}`));
+    if (Array.isArray(p.reference_images)) {
+      for (const r of p.reference_images) refPills.push(el('span', { class: 'vp-ref-pill is-img' }, `🖼 ${r}`));
+    }
+    if (Array.isArray(p.reference_audios)) {
+      for (const r of p.reference_audios) refPills.push(el('span', { class: 'vp-ref-pill is-aud' }, `🔊 ${r}`));
+    }
+    if (refPills.length) {
+      card.append(el('div', { class: 'vp-prompt-refs' }, ...refPills));
+    }
+    pane.append(card);
+  }
+}
+
+async function fetchLongVideoPromptsForJob(job) {
+  if (!job || job.promptsFetched || !state.currentId) return;
+  const s = String(job.tool || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  if (base !== 'process_long_video' && base !== 'generate_shots') return;
+  job.promptsFetched = true;
+  const source = base === 'generate_shots'
+    ? 'video_agent_shots'
+    : (s.startsWith('video_agent__') ? 'video_agent' : 'minimax_video');
+  try {
+    const res = await api(`/chat/${state.currentId}/long-video?source=${encodeURIComponent(source)}`);
+    if (res?.ok && Array.isArray(res.prompts) && res.prompts.length && !job.prompts.length) {
+      job.prompts = res.prompts;
+      if (res.prompt_meta) job.promptMeta = res.prompt_meta;
+      if (activeVideoModalId === job.id && $('#dlg-video-progress')?.open) {
+        renderVideoProgressModal();
+      }
+    }
+  } catch { /* best-effort */ }
 }
 
 function appendVideoJobLogs(job, lines) {
@@ -3505,15 +3721,47 @@ function renderVideoProgressModal() {
   $('#vp-meta').textContent = formatVideoMeta(job);
 
   const term = $('#vp-terminal');
-  const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
-  const nextText = job.logs.length
-    ? job.logs.join('\n')
-    : (job.isLlmTerminal
-      ? '(No integrated LLM server logs yet. Logs appear here when the server starts or restarts the LLM.)'
-      : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…'));
-  if (term.textContent !== nextText) {
-    term.textContent = nextText;
-    if (nearBottom) term.scrollTop = term.scrollHeight;
+  const promptsPane = $('#vp-prompts');
+  const tabLogs = $('#btn-vp-tab-logs');
+  const tabPrompts = $('#btn-vp-tab-prompts');
+  const copyBtn = $('#btn-vp-copy');
+
+  const promptCount = Array.isArray(job.prompts) ? job.prompts.length : 0;
+  const showPromptsTab = !job.isLlmTerminal && (promptCount > 0 || isLongOrBatchPromptTool(job.tool));
+  if (!showPromptsTab && job.activeTab === 'prompts') job.activeTab = 'logs';
+  const showingPrompts = showPromptsTab && job.activeTab === 'prompts';
+
+  if (tabPrompts) {
+    tabPrompts.classList.toggle('hidden', !showPromptsTab);
+    tabPrompts.textContent = promptCount > 0 ? `Prompts (${promptCount})` : 'Prompts';
+    tabPrompts.classList.toggle('is-active', showingPrompts);
+    tabPrompts.setAttribute('aria-selected', showingPrompts ? 'true' : 'false');
+  }
+  if (tabLogs) {
+    tabLogs.textContent = job.isLlmTerminal ? 'Live Terminal Output' : 'Terminal Output';
+    tabLogs.classList.toggle('is-active', !showingPrompts);
+    tabLogs.setAttribute('aria-selected', !showingPrompts ? 'true' : 'false');
+  }
+  if (copyBtn) {
+    copyBtn.textContent = showingPrompts ? 'Copy prompts' : 'Copy logs';
+  }
+
+  term.classList.toggle('hidden', showingPrompts);
+  if (promptsPane) promptsPane.classList.toggle('hidden', !showingPrompts);
+
+  if (showingPrompts) {
+    renderVideoPromptsPane(job);
+  } else {
+    const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
+    const nextText = job.logs.length
+      ? job.logs.join('\n')
+      : (job.isLlmTerminal
+        ? '(No integrated LLM server logs yet. Logs appear here when the server starts or restarts the LLM.)'
+        : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…'));
+    if (term.textContent !== nextText) {
+      term.textContent = nextText;
+      if (nearBottom) term.scrollTop = term.scrollHeight;
+    }
   }
 
   const cancelBtn = $('#btn-vp-cancel');
@@ -3573,8 +3821,8 @@ function openVideoProgressModal(callId, opts = {}) {
   const dlg = $('#dlg-video-progress');
   if (!dlg || !callId) return;
   let job = videoJobs.get(callId);
+  const chip = opts.chip || document.querySelector(`.tool-chip[data-call-id="${CSS.escape(callId)}"]`);
   if (!job) {
-    const chip = opts.chip || document.querySelector(`.tool-chip[data-call-id="${CSS.escape(callId)}"]`);
     const toolName = chip?.querySelector('.tool-name')?.textContent || 'generate_video';
     job = ensureVideoJob(callId, toolName);
     const outPre = chip?.querySelector('.tool-out pre')?.textContent || '';
@@ -3590,6 +3838,17 @@ function openVideoProgressModal(callId, opts = {}) {
       if (outPre) appendVideoJobLogs(job, outPre.split(/\r?\n/));
     }
   }
+  if (!job.isLlmTerminal && (!job.prompts || !job.prompts.length)) {
+    const argsPre = chip?.querySelector('.tool-args pre')?.textContent || '';
+    const extracted = extractPromptsFromArgsText(job.tool, argsPre);
+    if (extracted.prompts.length) {
+      job.prompts = extracted.prompts;
+      if (!job.promptMeta && extracted.promptMeta) job.promptMeta = extracted.promptMeta;
+    } else {
+      fetchLongVideoPromptsForJob(job);
+    }
+  }
+  if (opts.tab) job.activeTab = opts.tab;
   if (opts.userInitiated) job.userHidden = false;
   if (job.userHidden && !opts.userInitiated) return;
   activeVideoModalId = callId;
@@ -3597,7 +3856,7 @@ function openVideoProgressModal(callId, opts = {}) {
   if (!dlg.open) {
     dlg.showModal();
     const term = $('#vp-terminal');
-    if (term) term.scrollTop = term.scrollHeight;
+    if (term && job.activeTab !== 'prompts') term.scrollTop = term.scrollHeight;
   }
 }
 
@@ -6069,6 +6328,13 @@ function handleRunEvent(r, event, d) {
       job.pauseState = 'running';
       if (Number(d.started_at)) job.startedAt = Number(d.started_at);
       else if (!job.startedAt) job.startedAt = Date.now();
+      if (!job.prompts.length && argsText) {
+        const extracted = extractPromptsFromArgsText(d.name, argsText);
+        if (extracted.prompts.length) {
+          job.prompts = extracted.prompts;
+          if (!job.promptMeta && extracted.promptMeta) job.promptMeta = extracted.promptMeta;
+        }
+      }
       updateToolChipVideoBtn(d.id, chip);
       if (!job.userHidden) openVideoProgressModal(d.id);
     }
@@ -6077,6 +6343,8 @@ function handleRunEvent(r, event, d) {
     const job = ensureVideoJob(d.id, d.tool);
     if (job) {
       if (d.tool && (!job.tool || !job.tool.includes('__') || d.tool.includes('__'))) job.tool = d.tool;
+      if (Array.isArray(d.prompts) && d.prompts.length) job.prompts = d.prompts;
+      if (d.prompt_meta) job.promptMeta = d.prompt_meta;
       if (d.phase) job.phase = d.phase;
       if (d.phase === 'paused') job.paused = true;
       else if (d.phase && d.phase !== 'pausing') job.paused = false;
@@ -7202,7 +7470,10 @@ function paletteEntries() {
     { group: 'Actions', icon: '⚙', title: 'Open settings', run: () => $('#btn-open-settings').click() },
     { group: 'Actions', icon: '🔄', title: 'Restart AI server', run: () => restartAiServer() },
     ...(state.currentUser?.is_admin
-      ? [{ group: 'Actions', icon: '🔁', title: 'Restart RiSriGPT app', run: () => restartSelfApp() }]
+      ? [
+          { group: 'Actions', icon: '🚀', title: 'Antigravity IDE Control', run: () => openIdeControlModal() },
+          { group: 'Actions', icon: '🔁', title: 'Restart RiSriGPT app', run: () => restartSelfApp() }
+        ]
       : []),
     { group: 'Actions', icon: '🎭', title: 'Open personas', run: () => { renderPromptList(); openModal('#dlg-prompts'); } },
     { group: 'Actions', icon: '🔌', title: 'Open MCP servers', run: () => { loadSettings(); loadMcp(); openModal('#dlg-settings'); scrollToSection('#mcp-section'); } },
@@ -8424,7 +8695,9 @@ function adminOnly() {
 /* ───────────────────────── YouTube upload dialog ───────────────────────── */
 let ytUploadState = {
   file: null,
-  selectedProfile: '',
+  userDataDir: 'C:\\AI\\ChromeProfile',
+  chromeEnabled: true,
+  chromeInstalled: true,
   abort: null,
   uploading: false,
   wired: false
@@ -8438,11 +8711,11 @@ function updateYtTitleCount() {
 
 function updateYtSubmitState() {
   const submit = $('#yt-submit-btn');
-  const openDbg = $('#yt-open-debug');
-  const hasProfile = !!ytUploadState.selectedProfile;
-  if (openDbg) openDbg.disabled = !hasProfile || ytUploadState.uploading;
+  const openStudio = $('#yt-open-studio');
+  const ready = ytUploadState.chromeEnabled !== false && ytUploadState.chromeInstalled !== false;
+  if (openStudio) openStudio.disabled = !ready || ytUploadState.uploading;
   if (submit) {
-    submit.disabled = !hasProfile || !ytUploadState.file?.path || ytUploadState.uploading;
+    submit.disabled = !ready || !ytUploadState.file?.path || ytUploadState.uploading;
     submit.textContent = ytUploadState.uploading ? 'Uploading…' : ($('#yt-draft')?.checked ? 'Prepare draft' : 'Upload to YouTube');
   }
 }
@@ -8455,72 +8728,35 @@ function renderYtResult(kind, htmlContent) {
   box.classList.remove('hidden');
 }
 
-async function loadYoutubeProfiles() {
+async function loadYoutubeChromeStatus() {
   const convId = state.currentId;
-  const list = $('#yt-profile-list');
   const dbgBar = $('#yt-debug-status');
-  if (!list || !dbgBar || !convId) return;
-  list.innerHTML = '';
+  if (!dbgBar || !convId) return;
   dbgBar.className = 'yt-debug-bar muted';
-  dbgBar.textContent = 'Checking Chrome profiles…';
+  dbgBar.textContent = 'Checking Chrome status…';
   try {
-    const data = await api(`/conversations/${convId}/youtube/profiles`);
+    const data = await api(`/conversations/${convId}/youtube/status`);
+    ytUploadState.userDataDir = data.userDataDir || 'C:\\AI\\ChromeProfile';
+    ytUploadState.chromeEnabled = data.chromeEnabled !== false;
+    ytUploadState.chromeInstalled = data.chromeInstalled !== false;
+    const heading = $('#yt-profile-heading');
+    if (heading) heading.textContent = `Chrome profile: ${ytUploadState.userDataDir}`;
     if (data.chromeEnabled === false) {
       dbgBar.className = 'yt-debug-bar is-warn';
-      dbgBar.textContent = 'Chrome automation is switched off for this chat. Enable "chrome" in chat setup or Settings → MCP Servers.';
-    } else if (data.attached || data.remoteDebugging) {
+      dbgBar.textContent = 'Chrome automation ("chrome") is switched off for this chat. Enable it in chat setup or Settings → MCP Servers.';
+    } else if (data.chromeInstalled === false) {
+      dbgBar.className = 'yt-debug-bar is-err';
+      dbgBar.textContent = 'Google Chrome was not found on this machine.';
+    } else if (data.running) {
       dbgBar.className = 'yt-debug-bar is-ok';
-      dbgBar.textContent = data.attached
-        ? `Attached to running Chrome session (port ${data.attachedPort}). Select the profile below.`
-        : `Chrome remote debugging is active (port ${data.remoteDebuggingPort}). Select a profile below — click Allow if Chrome prompts.`;
-    } else if (data.remoteDebuggingStale) {
-      dbgBar.className = 'yt-debug-bar is-warn';
-      dbgBar.textContent = `Stale DevToolsActivePort (${data.remoteDebuggingPort}): nothing is listening. Close and reopen Chrome normally, enable chrome://inspect/#remote-debugging, then refresh.`;
+      dbgBar.textContent = `Chrome is running with ${ytUploadState.userDataDir} (port ${data.port}). Ready to upload.`;
     } else {
-      dbgBar.className = 'yt-debug-bar is-warn';
-      dbgBar.textContent = 'Remote debugging is off. Pick a profile below, click "Open debug page", enable chrome://inspect/#remote-debugging, then Refresh.';
-    }
-
-    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
-    if (!profiles.length) {
-      list.append(el('div', { class: 'muted yt-empty' }, 'No Chrome profiles found on this machine.'));
-      ytUploadState.selectedProfile = '';
-      updateYtSubmitState();
-      return;
-    }
-
-    // Keep previous selection only if it still exists; never auto-pick so the user explicitly chooses.
-    if (ytUploadState.selectedProfile && !profiles.some((p) => p.dir === ytUploadState.selectedProfile)) {
-      ytUploadState.selectedProfile = '';
-    }
-
-    for (const p of profiles) {
-      const checked = ytUploadState.selectedProfile === p.dir;
-      const radio = el('input', { type: 'radio', name: 'yt_profile', value: p.dir });
-      radio.checked = checked;
-      radio.onchange = () => {
-        ytUploadState.selectedProfile = p.dir;
-        for (const card of list.querySelectorAll('.yt-profile-card')) {
-          card.classList.toggle('is-selected', card.dataset.dir === p.dir);
-        }
-        updateYtSubmitState();
-      };
-      const meta = [p.dir, p.signedIn ? 'Signed in' : 'Not signed in', p.lastUsed ? 'last used' : '']
-        .filter(Boolean)
-        .join(' · ');
-      const card = el('label', { class: `yt-profile-card${checked ? ' is-selected' : ''}`, 'data-dir': p.dir },
-        radio,
-        el('div', { class: 'yt-profile-info' },
-          el('div', { class: 'yt-profile-name' }, p.name),
-          el('div', { class: 'yt-profile-meta' }, meta)
-        )
-      );
-      list.append(card);
+      dbgBar.className = 'yt-debug-bar is-ok';
+      dbgBar.textContent = `Ready — Chrome will launch with ${ytUploadState.userDataDir}. Click "Open YouTube Studio" first if you need to sign in.`;
     }
   } catch (e) {
     dbgBar.className = 'yt-debug-bar is-err';
-    dbgBar.textContent = e.message || 'Could not load Chrome profiles.';
-    ytUploadState.selectedProfile = '';
+    dbgBar.textContent = e.message || 'Could not check Chrome status.';
   }
   updateYtSubmitState();
 }
@@ -8540,18 +8776,19 @@ function wireYoutubeUploadDialog() {
   };
   $('#yt-close-x')?.addEventListener('click', closeOrCancel);
   $('#yt-cancel-btn')?.addEventListener('click', closeOrCancel);
-  $('#yt-refresh-profiles')?.addEventListener('click', () => loadYoutubeProfiles());
+  $('#yt-refresh-status')?.addEventListener('click', () => loadYoutubeChromeStatus());
   $('#yt-title')?.addEventListener('input', updateYtTitleCount);
   $('#yt-draft')?.addEventListener('change', updateYtSubmitState);
-  $('#yt-open-debug')?.addEventListener('click', async () => {
+  $('#yt-open-studio')?.addEventListener('click', async () => {
     const convId = state.currentId;
-    if (!convId || !ytUploadState.selectedProfile) return;
+    if (!convId) return;
     try {
-      await api(`/conversations/${convId}/youtube/open-profile`, {
+      const res = await api(`/conversations/${convId}/youtube/open-studio`, {
         method: 'POST',
-        body: { profile: ytUploadState.selectedProfile, target: 'debug' }
+        body: {}
       });
-      toast('Opened chrome://inspect/#remote-debugging in selected Chrome profile.');
+      toast(`Opened YouTube Studio in Chrome (${res.userDataDir || ytUploadState.userDataDir}).`);
+      await loadYoutubeChromeStatus();
     } catch (e) {
       toast(e.message, true);
     }
@@ -8567,14 +8804,13 @@ function wireYoutubeUploadDialog() {
     ev.preventDefault();
     if (ytUploadState.uploading) return;
     const convId = state.currentId;
-    if (!convId || !ytUploadState.file?.path || !ytUploadState.selectedProfile) {
-      toast('Select a Chrome profile first.', true);
+    if (!convId || !ytUploadState.file?.path) {
+      toast('Video path is missing.', true);
       return;
     }
 
     const body = {
       path: ytUploadState.file.path,
-      profile: ytUploadState.selectedProfile,
       title: $('#yt-title')?.value?.trim() || '',
       description: $('#yt-desc')?.value?.trim() || '',
       tags: $('#yt-tags')?.value?.trim() || '',
@@ -8642,7 +8878,7 @@ function wireYoutubeUploadDialog() {
             }
             renderYtResult(
               'ok',
-              `<strong>${payload.status === 'draft' ? 'Draft prepared' : 'Upload submitted'}</strong> via <em>${escapeHtml(payload.profile?.name || '')} (${escapeHtml(payload.profile?.dir || '')})</em> · Visibility: <strong>${escapeHtml(payload.visibility || 'private')}</strong>` +
+              `<strong>${payload.status === 'draft' ? 'Draft prepared' : 'Upload submitted'}</strong> via Chrome (<code>${escapeHtml(payload.userDataDir || ytUploadState.userDataDir)}</code>) · Visibility: <strong>${escapeHtml(payload.visibility || 'private')}</strong>` +
                 (urlParts.length ? `<div class="yt-result-links">${urlParts.join(' · ')}</div>` : '')
             );
           } else if (event === 'cancelled') {
@@ -8654,7 +8890,7 @@ function wireYoutubeUploadDialog() {
       }
     } catch (e) {
       if (e?.name === 'AbortError' || ac.signal.aborted) {
-        renderYtResult('warn', 'Upload cancelled. Your Chrome browser was left open.');
+        renderYtResult('warn', 'Upload cancelled. Chrome was left open.');
       } else {
         renderYtResult('err', escapeHtml(e.message || 'Upload failed.'));
       }
@@ -8676,7 +8912,6 @@ async function openYoutubeUploadDialog(file) {
   if (!dlg) return;
 
   ytUploadState.file = file;
-  ytUploadState.selectedProfile = '';
   ytUploadState.uploading = false;
 
   const baseName = String(file.name || '').replace(/\.[^.]+$/, '');
@@ -8700,7 +8935,7 @@ async function openYoutubeUploadDialog(file) {
   updateYtSubmitState();
 
   if (!dlg.open) dlg.showModal();
-  await loadYoutubeProfiles();
+  await loadYoutubeChromeStatus();
 }
 
 function applyAdminUi() {
@@ -8712,6 +8947,7 @@ function applyAdminUi() {
   $('#settings-admin-hint')?.classList.toggle('hidden', admin);
   $('#settings-users-card')?.classList.toggle('hidden', !admin);
   $('#btn-restart-app')?.classList.toggle('hidden', !admin);
+  $('#btn-header-ide')?.classList.toggle('hidden', !admin);
   for (const btn of document.querySelectorAll('.yt-upload-btn')) {
     btn.classList.toggle('hidden', !admin);
   }
@@ -8730,6 +8966,11 @@ async function doLogout() {
   // Drop the live streams/pollers tied to the old session before the overlay.
   disconnectApprovalStream();
   disconnectQuestionStream();
+  stopIdeAutoSync();
+  const ideDlg = $('#dlg-ide-control');
+  if (ideDlg?.open) ideDlg.close();
+  const ideFilesDlg = $('#dlg-ide-files');
+  if (ideFilesDlg?.open) ideFilesDlg.close();
   if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
   stopSystemMetricsPolling();
   state.currentUser = null;
@@ -8886,6 +9127,8 @@ function wire() {
   $('#btn-mem-clear-all')?.addEventListener('click', () => clearMemoryStore('all'));
   const tasksBtn = $('#btn-header-tasks');
   if (tasksBtn) tasksBtn.onclick = () => { openModal('#dlg-tasks'); loadBackgroundTasks(); };
+  $('#btn-header-ide')?.addEventListener('click', () => openIdeControlModal());
+  initIdeControlEvents();
   $('#btn-filter-active-tasks')?.addEventListener('click', () => loadBackgroundTasks('active'));
   $('#btn-filter-all-tasks')?.addEventListener('click', () => loadBackgroundTasks('all'));
   $('#btn-refresh-tasks')?.addEventListener('click', () => loadBackgroundTasks());
@@ -9482,8 +9725,26 @@ function wire() {
     e.preventDefault();
     hideVideoProgressModal();
   });
+  $('#btn-vp-tab-logs').addEventListener('click', () => {
+    const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
+    if (!job) return;
+    job.activeTab = 'logs';
+    renderVideoProgressModal();
+  });
+  $('#btn-vp-tab-prompts').addEventListener('click', () => {
+    const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
+    if (!job) return;
+    job.activeTab = 'prompts';
+    if (!job.prompts.length) fetchLongVideoPromptsForJob(job);
+    renderVideoProgressModal();
+  });
   $('#btn-vp-copy').addEventListener('click', async () => {
     const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
+    if (job?.activeTab === 'prompts') {
+      const text = formatPromptsForCopy(job);
+      toast((await copyText(text)) ? 'Prompts copied' : 'Copy failed');
+      return;
+    }
     const text = job?.logs?.length ? job.logs.join('\n') : ($('#vp-terminal')?.textContent || '');
     toast((await copyText(text)) ? 'Terminal logs copied' : 'Copy failed');
   });
@@ -10294,4 +10555,963 @@ async function clearMemoryStore(store) {
   } catch (e) {
     toast(e.message, true);
   }
+}
+
+
+/* ───────────────────────── Antigravity IDE Control (Admin, Windows) ───────────────────────── */
+const ideUi = {
+  supported: true,
+  cliAvailable: true,
+  instances: [],
+  recentWorkspaces: [],
+  selectedHwnd: null,
+  detail: null,
+  conversations: [],
+  changedFiles: [],
+  selectedDiffPath: '',
+  busy: false,
+  syncTimer: null,
+  browserPath: '',
+  browserParent: null,
+  browserHome: ''
+};
+
+function stopIdeAutoSync() {
+  if (ideUi.syncTimer) {
+    clearInterval(ideUi.syncTimer);
+    ideUi.syncTimer = null;
+  }
+}
+
+function startIdeAutoSync() {
+  stopIdeAutoSync();
+  ideUi.syncTimer = setInterval(() => {
+    const dlg = $('#dlg-ide-control');
+    const autoChk = $('#ide-auto-refresh');
+    if (!dlg?.open || !autoChk?.checked || ideUi.busy || !ideUi.selectedHwnd) return;
+    loadIdeDetail(ideUi.selectedHwnd, { silent: true });
+  }, 3500);
+}
+
+function setIdeBanner(message = '', kind = 'info') {
+  const elBanner = $('#ide-banner');
+  if (!elBanner) return;
+  if (!message) {
+    elBanner.textContent = '';
+    elBanner.className = 'ide-banner hidden';
+    return;
+  }
+  elBanner.textContent = message;
+  elBanner.className = `ide-banner${kind === 'error' ? ' is-error' : kind === 'ok' ? ' is-ok' : ''}`;
+}
+
+function updateIdeBadges() {
+  const count = ideUi.instances.length;
+  const pill = $('#ide-count-pill');
+  if (pill) pill.textContent = `${count} open`;
+  const badge = $('#ide-badge');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count <= 0);
+  }
+}
+
+function setIdeControlsDisabled(disabled) {
+  ideUi.busy = !!disabled;
+  const ids = [
+    '#btn-ide-open-submit', '#btn-ide-focus', '#btn-ide-cancel', '#btn-ide-close-window',
+    '#btn-ide-new-conv', '#btn-ide-switch-by-title', '#btn-ide-expand-convs',
+    '#btn-ide-send', '#btn-ide-new-and-send'
+  ];
+  for (const sel of ids) {
+    const btn = $(sel);
+    if (btn) btn.disabled = !!disabled;
+  }
+}
+
+function renderIdeRecent() {
+  const wrap = $('#ide-recent-wrap');
+  const list = $('#ide-recent-list');
+  if (!wrap || !list) return;
+  list.innerHTML = '';
+  const recents = Array.isArray(ideUi.recentWorkspaces) ? ideUi.recentWorkspaces : [];
+  if (!recents.length) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  wrap.classList.remove('hidden');
+  for (const r of recents.slice(0, 8)) {
+    const chip = el(
+      'button',
+      {
+        type: 'button',
+        class: 'ide-recent-chip',
+        title: `Open ${r.path}`,
+        onclick: () => {
+          const inp = $('#ide-open-path');
+          if (inp) inp.value = r.path;
+          openIdeFromForm();
+        }
+      },
+      `${r.kind === 'workspace' ? '🧩 ' : '📁 '}${r.name || r.path}`
+    );
+    list.append(chip);
+  }
+}
+
+function ideStatusBadgeInfo(item) {
+  if (!item?.agentOpen) return { text: 'Agent Closed', cls: 'is-closed' };
+  if (item.running) return { text: 'Running…', cls: 'is-running' };
+  return { text: 'Idle', cls: 'is-idle' };
+}
+
+function renderIdeInstances() {
+  const list = $('#ide-instances-list');
+  if (!list) return;
+  list.innerHTML = '';
+  updateIdeBadges();
+
+  if (!ideUi.supported) {
+    list.append(el('div', { class: 'muted', style: 'padding: 12px; font-size: 12.5px;' }, 'Antigravity IDE control requires Windows.'));
+    return;
+  }
+
+  if (!ideUi.instances.length) {
+    list.append(
+      el(
+        'div',
+        { class: 'muted', style: 'padding: 12px; font-size: 12.5px; line-height: 1.5;' },
+        'No Antigravity IDE windows are currently open. Click "＋ Open Folder / Workspace" above to launch one.'
+      )
+    );
+    return;
+  }
+
+  for (const inst of ideUi.instances) {
+    const active = Number(ideUi.selectedHwnd) === Number(inst.hwnd);
+    const badge = ideStatusBadgeInfo(inst);
+    const folderLine = inst.folders?.length
+      ? inst.folders.join(' · ')
+      : inst.title;
+    const card = el(
+      'div',
+      {
+        class: `ide-card${active ? ' active' : ''}`,
+        tabindex: '0',
+        role: 'button',
+        onclick: () => selectIdeInstance(inst.hwnd),
+        onkeydown: (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectIdeInstance(inst.hwnd);
+          }
+        }
+      },
+      el(
+        'div',
+        { class: 'ide-card-top' },
+        el('span', { class: 'ide-card-name', title: inst.title }, `${inst.isWorkspaceFile ? '🧩 ' : '📁 '}${inst.workspaceName || inst.title}`),
+        el(
+          'span',
+          { class: 'ide-card-right' },
+          el('span', { class: `ide-status-badge ${badge.cls}` }, badge.text),
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'ide-card-close',
+              title: `Close "${inst.workspaceName || inst.title}" IDE window`,
+              'aria-label': `Close ${inst.workspaceName || inst.title}`,
+              onclick: (e) => {
+                e.stopPropagation();
+                closeIdeInstance(inst.hwnd, inst.workspaceName || inst.title);
+              }
+            },
+            '✕'
+          )
+        )
+      ),
+      el('div', { class: 'ide-card-folders', title: folderLine }, folderLine),
+      el('div', { class: 'ide-card-conv', title: inst.activeConversation || '' }, inst.activeConversation ? `💬 ${inst.activeConversation}` : '💬 No active conversation')
+    );
+    list.append(card);
+  }
+}
+
+function renderIdeDetail() {
+  const emptyEl = $('#ide-empty-detail');
+  const detailEl = $('#ide-detail');
+  if (!emptyEl || !detailEl) return;
+
+  const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+  if (!inst) {
+    emptyEl.classList.remove('hidden');
+    detailEl.classList.add('hidden');
+    return;
+  }
+  emptyEl.classList.add('hidden');
+  detailEl.classList.remove('hidden');
+
+  const d = ideUi.detail && Number(ideUi.detail.hwnd) === Number(inst.hwnd) ? ideUi.detail : inst;
+  const badge = ideStatusBadgeInfo(d);
+
+  $('#ide-sel-workspace').textContent = `${inst.isWorkspaceFile ? '🧩 ' : '📁 '}${inst.workspaceName || inst.title}`;
+  const stBadge = $('#ide-sel-status-badge');
+  stBadge.textContent = badge.text;
+  stBadge.className = `ide-status-badge ${badge.cls}`;
+
+  const modelEl = $('#ide-sel-model');
+  modelEl.textContent = d.model || '';
+  modelEl.classList.toggle('hidden', !d.model);
+
+  const permEl = $('#ide-sel-perm');
+  permEl.textContent = d.permissionPreset ? `Mode: ${d.permissionPreset}` : '';
+  permEl.classList.toggle('hidden', !d.permissionPreset);
+
+  const filesEl = $('#ide-sel-files');
+  filesEl.textContent = d.filesChanged ? `📄 ${d.filesChanged}` : '';
+  filesEl.classList.toggle('hidden', !d.filesChanged);
+  if (Array.isArray(d.changedFiles)) {
+    ideUi.changedFiles = d.changedFiles;
+  }
+
+  const foldersEl = $('#ide-sel-folders');
+  foldersEl.textContent = inst.folders?.length ? inst.folders.join('  •  ') : inst.title;
+  foldersEl.title = foldersEl.textContent;
+
+  $('#btn-ide-cancel')?.classList.toggle('hidden', !d.running);
+
+  const activeTitle = d.activeConversation || 'New / Untitled conversation';
+  $('#ide-active-conv').textContent = activeTitle;
+  $('#ide-active-conv').title = activeTitle;
+  $('#ide-composer-target').textContent = d.activeConversation
+    ? `Continuing: "${d.activeConversation}"`
+    : 'Sending to active Agent window';
+
+  renderIdeTranscript(d);
+  renderIdeConversationsList();
+}
+
+function renderIdeTranscript(d) {
+  const box = $('#ide-transcript');
+  if (!box) return;
+  const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.innerHTML = '';
+
+  if (!d?.agentOpen) {
+    box.append(
+      el(
+        'div',
+        { class: 'muted', style: 'font-size: 12.5px; padding: 8px;' },
+        'The Antigravity Agent panel is currently closed in this IDE window. Sending a message or clicking "＋ New Conversation" will open it automatically.'
+      )
+    );
+    return;
+  }
+
+  const msgs = Array.isArray(d.messages) ? d.messages : [];
+  if (!msgs.length) {
+    box.append(
+      el(
+        'div',
+        { class: 'muted', style: 'font-size: 12.5px; padding: 8px;' },
+        d.running
+          ? 'Agent is currently working…'
+          : 'No messages visible in this conversation yet. Type a prompt below to start or continue.'
+      )
+    );
+    return;
+  }
+
+  for (const m of msgs) {
+    const role = m.role === 'user' ? 'user' : 'assistant';
+    const bodyEl = role === 'assistant' && typeof renderMarkdown === 'function'
+      ? el('div', { class: 'ide-turn-body msg-content', html: renderMarkdown(m.text || '') })
+      : el('div', { class: 'ide-turn-body ide-turn-plain' }, m.text || '');
+    box.append(
+      el(
+        'div',
+        { class: `ide-turn ${role}` },
+        el('div', { class: 'ide-turn-role' }, role === 'user' ? 'You' : 'Antigravity Agent'),
+        bodyEl
+      )
+    );
+  }
+  if (wasNearBottom) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function renderIdeConversationsList() {
+  const list = $('#ide-conv-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const q = ($('#ide-conv-search')?.value || '').trim().toLowerCase();
+  const rows = (ideUi.conversations || []).filter((c) => !q || String(c.title || '').toLowerCase().includes(q));
+
+  if (!rows.length) {
+    list.append(
+      el(
+        'div',
+        { class: 'muted', style: 'font-size: 12px; padding: 6px;' },
+        q
+          ? `No loaded conversation matches "${q}". Click "Switch" to search inside Antigravity IDE directly.`
+          : 'Click "↻ Discover All" to expand the IDE Agent sidebar and list conversations.'
+      )
+    );
+    return;
+  }
+
+  for (const c of rows) {
+    list.append(
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `ide-conv-row${c.active ? ' active' : ''}`,
+          title: c.title,
+          onclick: () => switchIdeConversation({ title: c.title, index: c.index })
+        },
+        el('span', { class: 'ide-conv-row-title' }, `💬 ${c.title}`),
+        c.active ? el('span', { class: 'ide-meta-tag' }, 'Active') : null
+      )
+    );
+  }
+}
+
+async function openIdeControlModal() {
+  if (!state.currentUser?.is_admin) {
+    return toast('Only an admin can control Antigravity IDE.', true);
+  }
+  const dlg = $('#dlg-ide-control');
+  if (!dlg) return;
+  setIdeBanner('');
+  if (!dlg.open) dlg.showModal();
+  startIdeAutoSync();
+  try {
+    const st = await api('/ide/status');
+    ideUi.supported = !!st.supported;
+    ideUi.cliAvailable = !!st.cliAvailable;
+    ideUi.recentWorkspaces = st.recentWorkspaces || [];
+    renderIdeRecent();
+    if (!st.supported) {
+      setIdeBanner('Antigravity IDE control is only supported on Windows.', 'error');
+    } else if (!st.cliAvailable && st.reason) {
+      setIdeBanner(st.reason, 'error');
+    }
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  }
+  await loadIdeInstances({ refresh: true });
+}
+
+function closeIdeControlModal() {
+  stopIdeAutoSync();
+  const dlg = $('#dlg-ide-control');
+  if (dlg?.open) dlg.close();
+}
+
+async function loadIdeInstances({ refresh = false, silent = false } = {}) {
+  const hint = $('#ide-sidebar-hint');
+  if (hint && !silent) hint.textContent = 'Refreshing…';
+  try {
+    const data = await api(`/ide/instances${refresh ? '?refresh=1' : ''}`);
+    ideUi.supported = data.supported !== false;
+    ideUi.instances = Array.isArray(data.instances) ? data.instances : [];
+    if (Array.isArray(data.recentWorkspaces)) {
+      ideUi.recentWorkspaces = data.recentWorkspaces;
+      renderIdeRecent();
+    }
+
+    const stillExists = ideUi.instances.some((i) => Number(i.hwnd) === Number(ideUi.selectedHwnd));
+    if (!stillExists) {
+      ideUi.selectedHwnd = ideUi.instances[0]?.hwnd ?? null;
+      ideUi.detail = null;
+      ideUi.conversations = [];
+    }
+
+    if (!ideUi.instances.length) {
+      $('#ide-open-panel')?.classList.remove('hidden');
+    }
+
+    renderIdeInstances();
+    renderIdeDetail();
+
+    if (ideUi.selectedHwnd) {
+      await loadIdeDetail(ideUi.selectedHwnd, { silent: true });
+    }
+  } catch (e) {
+    if (!silent) setIdeBanner(e.message, 'error');
+  } finally {
+    if (hint && !silent) hint.textContent = '';
+  }
+}
+
+async function selectIdeInstance(hwnd) {
+  ideUi.selectedHwnd = Number(hwnd);
+  ideUi.conversations = [];
+  renderIdeInstances();
+  renderIdeDetail();
+  await loadIdeDetail(hwnd, { silent: false });
+  await loadIdeConversations(false);
+}
+
+async function loadIdeDetail(hwnd, { silent = false } = {}) {
+  if (!hwnd) return;
+  try {
+    const stateData = await api(`/ide/instances/${encodeURIComponent(hwnd)}/state`);
+    if (Number(ideUi.selectedHwnd) !== Number(hwnd)) return;
+    ideUi.detail = stateData;
+    const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(hwnd));
+    if (inst && stateData) {
+      inst.agentOpen = stateData.agentOpen;
+      inst.activeConversation = stateData.activeConversation;
+      inst.running = stateData.running;
+      inst.model = stateData.model;
+      inst.permissionPreset = stateData.permissionPreset;
+      inst.filesChanged = stateData.filesChanged;
+      renderIdeInstances();
+    }
+    renderIdeDetail();
+  } catch (e) {
+    if (!silent) setIdeBanner(e.message, 'error');
+  }
+}
+
+async function loadIdeConversations(expand = false) {
+  if (!ideUi.selectedHwnd) return;
+  const drawer = $('#ide-conv-drawer');
+  if (expand) setIdeControlsDisabled(true);
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/conversations${expand ? '?expand=1' : ''}`);
+    ideUi.conversations = Array.isArray(res.conversations) ? res.conversations : [];
+    if (expand && drawer) drawer.classList.remove('hidden');
+    renderIdeConversationsList();
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    if (expand) setIdeControlsDisabled(false);
+  }
+}
+
+async function openIdeFromForm() {
+  const inp = $('#ide-open-path');
+  const targetPath = (inp?.value || '').trim();
+  if (!targetPath) return setIdeBanner('Enter or browse to a folder or .code-workspace file first.', 'error');
+  const newWindow = !!$('#ide-open-new-window')?.checked;
+  setIdeControlsDisabled(true);
+  setIdeBanner(`Opening Antigravity IDE for "${targetPath}"…`);
+  try {
+    const res = await api('/ide/open', { method: 'POST', body: { path: targetPath, newWindow } });
+    if (Array.isArray(res.instances)) ideUi.instances = res.instances;
+    if (Array.isArray(res.recentWorkspaces)) {
+      ideUi.recentWorkspaces = res.recentWorkspaces;
+      renderIdeRecent();
+    }
+    $('#ide-browser')?.classList.add('hidden');
+    if (res.instance?.hwnd) {
+      ideUi.selectedHwnd = res.instance.hwnd;
+      renderIdeInstances();
+      await loadIdeDetail(res.instance.hwnd, { silent: true });
+      await loadIdeConversations(false);
+    } else {
+      await loadIdeInstances({ refresh: true, silent: true });
+    }
+    setIdeBanner(`Opened Antigravity IDE: ${res.opened?.path || targetPath}`, 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function browseIdePath(targetPath = '') {
+  const browser = $('#ide-browser');
+  const listEl = $('#ide-browser-list');
+  const pathEl = $('#ide-browser-path');
+  if (!browser || !listEl) return;
+  browser.classList.remove('hidden');
+  listEl.innerHTML = '<div class="muted" style="padding:8px;font-size:12px;">Loading…</div>';
+  try {
+    const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
+    const data = await api(`/fs/browse${qs}`);
+    ideUi.browserPath = data.path || '';
+    ideUi.browserParent = data.parent ?? null;
+    ideUi.browserHome = data.home || '';
+    if (pathEl) pathEl.textContent = ideUi.browserPath || 'Drives';
+    const selDirBtn = $('#btn-ide-browse-select-dir');
+    if (selDirBtn) selDirBtn.disabled = !ideUi.browserPath;
+
+    listEl.innerHTML = '';
+    const entries = (data.entries || []).filter(
+      (e) => e.dir || /\.code-workspace$/i.test(e.name || '')
+    );
+    if (!entries.length) {
+      listEl.append(el('div', { class: 'muted', style: 'padding:8px;font-size:12px;' }, 'No subfolders or .code-workspace files here.'));
+      return;
+    }
+    for (const entry of entries) {
+      const isWs = !entry.dir && /\.code-workspace$/i.test(entry.name || '');
+      listEl.append(
+        el(
+          'button',
+          {
+            type: 'button',
+            class: `ide-browser-item${isWs ? ' is-ws' : ''}`,
+            onclick: () => {
+              if (entry.dir) {
+                browseIdePath(entry.path);
+              } else {
+                const inp = $('#ide-open-path');
+                if (inp) inp.value = entry.path;
+                browser.classList.add('hidden');
+                setIdeBanner(`Selected workspace file: ${entry.path}`);
+              }
+            }
+          },
+          el('span', {}, isWs ? '🧩' : '📁'),
+          el('span', {}, entry.name)
+        )
+      );
+    }
+  } catch (e) {
+    listEl.innerHTML = '';
+    listEl.append(el('div', { class: 'muted', style: 'padding:8px;font-size:12px;' }, e.message));
+  }
+}
+
+async function switchIdeConversation({ title = '', index = null } = {}) {
+  if (!ideUi.selectedHwnd) return;
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle && index == null) return setIdeBanner('Type or pick a conversation to switch to.', 'error');
+  setIdeControlsDisabled(true);
+  setIdeBanner(`Switching conversation to "${cleanTitle || `#${index}`}"…`);
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/conversations/select`, {
+      method: 'POST',
+      body: { title: cleanTitle, ...(index != null ? { index } : {}) }
+    });
+    if (res.state) {
+      ideUi.detail = { ...res.state, hwnd: ideUi.selectedHwnd };
+      const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+      if (inst) {
+        inst.activeConversation = res.state.activeConversation;
+        inst.running = res.state.running;
+        inst.agentOpen = res.state.agentOpen;
+      }
+      renderIdeInstances();
+      renderIdeDetail();
+    }
+    await loadIdeConversations(false);
+    setIdeBanner(`Active conversation: ${res.state?.activeConversation || cleanTitle}`, 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function createNewIdeConversation({ initialMessage = '' } = {}) {
+  if (!ideUi.selectedHwnd) return;
+  setIdeControlsDisabled(true);
+  setIdeBanner(initialMessage ? 'Creating new conversation and sending message…' : 'Creating new conversation in Antigravity IDE…');
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/conversations/new`, {
+      method: 'POST',
+      body: { initialMessage }
+    });
+    if (res.state) {
+      ideUi.detail = { ...res.state, hwnd: ideUi.selectedHwnd };
+      const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+      if (inst) {
+        inst.activeConversation = res.state.activeConversation;
+        inst.running = res.state.running;
+        inst.agentOpen = res.state.agentOpen;
+      }
+      renderIdeInstances();
+      renderIdeDetail();
+    }
+    if (initialMessage) {
+      const ta = $('#ide-msg-input');
+      if (ta) ta.value = '';
+    }
+    await loadIdeConversations(false);
+    setIdeBanner(initialMessage ? 'Created new conversation and sent message.' : 'Created new conversation in Antigravity IDE.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function sendIdeMessageFromComposer({ newConversation = false } = {}) {
+  if (!ideUi.selectedHwnd) return;
+  const ta = $('#ide-msg-input');
+  const message = (ta?.value || '').trim();
+  if (!message) {
+    setIdeBanner('Type a message to send to Antigravity IDE.', 'error');
+    ta?.focus();
+    return;
+  }
+  if (newConversation) {
+    return createNewIdeConversation({ initialMessage: message });
+  }
+  setIdeControlsDisabled(true);
+  setIdeBanner('Sending message to Antigravity IDE Agent window…');
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/send`, {
+      method: 'POST',
+      body: { message, submit: true }
+    });
+    if (ta) ta.value = '';
+    if (res.state) {
+      ideUi.detail = { ...res.state, hwnd: ideUi.selectedHwnd };
+      const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+      if (inst) {
+        inst.activeConversation = res.state.activeConversation;
+        inst.running = res.state.running;
+        inst.agentOpen = res.state.agentOpen;
+      }
+      renderIdeInstances();
+      renderIdeDetail();
+    }
+    setIdeBanner('Message sent to Antigravity IDE.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function focusIdeFromModal() {
+  if (!ideUi.selectedHwnd) return;
+  setIdeControlsDisabled(true);
+  try {
+    await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/focus`, { method: 'POST' });
+    setIdeBanner('Brought Antigravity IDE window to the front.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function cancelIdeTurnFromModal() {
+  if (!ideUi.selectedHwnd) return;
+  setIdeControlsDisabled(true);
+  setIdeBanner('Stopping current Agent turn…');
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/cancel`, { method: 'POST' });
+    if (res.state) {
+      ideUi.detail = { ...res.state, hwnd: ideUi.selectedHwnd };
+      renderIdeDetail();
+    }
+    setIdeBanner(res.cancelled ? 'Cancelled Agent turn.' : 'Agent was not running.', 'ok');
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+async function closeIdeInstance(hwnd, label = '') {
+  const targetHwnd = Number(hwnd || ideUi.selectedHwnd);
+  if (!targetHwnd) return;
+  const inst = ideUi.instances.find((x) => Number(x.hwnd) === targetHwnd);
+  const name = label || inst?.workspaceName || inst?.title || `IDE #${targetHwnd}`;
+  if (!confirm(`Close Antigravity IDE window "${name}"?\n\nOther open IDE windows will stay open.`)) return;
+
+  setIdeControlsDisabled(true);
+  setIdeBanner(`Closing Antigravity IDE "${name}"…`);
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(targetHwnd)}/close`, { method: 'POST' });
+    if (Array.isArray(res.instances)) {
+      ideUi.instances = res.instances;
+    } else if (res.closed) {
+      ideUi.instances = ideUi.instances.filter((x) => Number(x.hwnd) !== targetHwnd);
+    }
+
+    const stillExists = ideUi.instances.some((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+    if (!stillExists) {
+      ideUi.selectedHwnd = ideUi.instances[0]?.hwnd ?? null;
+      ideUi.detail = null;
+      ideUi.conversations = [];
+    }
+    if (!ideUi.instances.length) {
+      $('#ide-open-panel')?.classList.remove('hidden');
+    }
+
+    renderIdeInstances();
+    renderIdeDetail();
+    if (ideUi.selectedHwnd) {
+      await loadIdeDetail(ideUi.selectedHwnd, { silent: true });
+      await loadIdeConversations(false);
+    }
+
+    if (res.closed) {
+      setIdeBanner(`Closed Antigravity IDE: ${name}`, 'ok');
+    } else {
+      setIdeBanner(`Close request sent to "${name}" — check the IDE window in case it is prompting to save unsaved files.`);
+    }
+  } catch (e) {
+    setIdeBanner(e.message, 'error');
+  } finally {
+    setIdeControlsDisabled(false);
+  }
+}
+
+function initIdeControlEvents() {
+  const dlg = $('#dlg-ide-control');
+  if (!dlg) return;
+
+  $('#btn-ide-close')?.addEventListener('click', () => closeIdeControlModal());
+  dlg.addEventListener('close', () => stopIdeAutoSync());
+  dlg.addEventListener('click', (e) => {
+    if (e.target === dlg) closeIdeControlModal();
+  });
+
+  $('#btn-ide-refresh')?.addEventListener('click', () => loadIdeInstances({ refresh: true }));
+  $('#btn-ide-toggle-open')?.addEventListener('click', () => {
+    const panel = $('#ide-open-panel');
+    if (!panel) return;
+    panel.classList.toggle('hidden');
+    if (!panel.classList.contains('hidden')) $('#ide-open-path')?.focus();
+  });
+
+  $('#btn-ide-open-submit')?.addEventListener('click', () => openIdeFromForm());
+  $('#ide-open-path')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      openIdeFromForm();
+    }
+  });
+
+  $('#btn-ide-browse')?.addEventListener('click', () => {
+    const cur = ($('#ide-open-path')?.value || '').trim();
+    browseIdePath(cur || '');
+  });
+  $('#btn-ide-browse-up')?.addEventListener('click', () => browseIdePath(ideUi.browserParent || ''));
+  $('#btn-ide-browse-home')?.addEventListener('click', () => browseIdePath(ideUi.browserHome || ''));
+  $('#btn-ide-browse-close')?.addEventListener('click', () => $('#ide-browser')?.classList.add('hidden'));
+  $('#btn-ide-browse-select-dir')?.addEventListener('click', () => {
+    if (!ideUi.browserPath) return;
+    const inp = $('#ide-open-path');
+    if (inp) inp.value = ideUi.browserPath;
+    $('#ide-browser')?.classList.add('hidden');
+    setIdeBanner(`Selected folder: ${ideUi.browserPath}`);
+  });
+
+  $('#btn-ide-focus')?.addEventListener('click', () => focusIdeFromModal());
+  $('#btn-ide-refresh-state')?.addEventListener('click', () => loadIdeDetail(ideUi.selectedHwnd, { silent: false }));
+  $('#btn-ide-cancel')?.addEventListener('click', () => cancelIdeTurnFromModal());
+  $('#btn-ide-close-window')?.addEventListener('click', () => closeIdeInstance(ideUi.selectedHwnd));
+  $('#ide-sel-files')?.addEventListener('click', () => openIdeFilesDialog());
+
+  const filesDlg = $('#dlg-ide-files');
+  $('#btn-ide-files-close')?.addEventListener('click', () => { if (filesDlg?.open) filesDlg.close(); });
+  filesDlg?.addEventListener('click', (e) => { if (e.target === filesDlg) filesDlg.close(); });
+  $('#btn-ide-files-refresh')?.addEventListener('click', () => refreshIdeChangedFiles({ expand: true }));
+  $('#ide-files-filter')?.addEventListener('input', () => renderIdeChangedFilesList());
+  $('#btn-ide-files-diff-close')?.addEventListener('click', () => {
+    ideUi.selectedDiffPath = '';
+    $('#ide-files-diff-wrap')?.classList.add('hidden');
+    renderIdeChangedFilesList();
+  });
+
+  $('#btn-ide-load-convs')?.addEventListener('click', () => {
+    const drawer = $('#ide-conv-drawer');
+    if (!drawer) return;
+    const willOpen = drawer.classList.contains('hidden');
+    drawer.classList.toggle('hidden', !willOpen);
+    if (willOpen) loadIdeConversations(false);
+  });
+  $('#btn-ide-expand-convs')?.addEventListener('click', () => loadIdeConversations(true));
+  $('#ide-conv-search')?.addEventListener('input', () => renderIdeConversationsList());
+  $('#ide-conv-search')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = ($('#ide-conv-search')?.value || '').trim();
+      if (q) switchIdeConversation({ title: q });
+    }
+  });
+  $('#btn-ide-switch-by-title')?.addEventListener('click', () => {
+    const q = ($('#ide-conv-search')?.value || '').trim();
+    if (q) switchIdeConversation({ title: q });
+    else setIdeBanner('Type a conversation title to switch to.', 'error');
+  });
+
+  $('#btn-ide-new-conv')?.addEventListener('click', () => createNewIdeConversation({ initialMessage: '' }));
+  $('#btn-ide-send')?.addEventListener('click', () => sendIdeMessageFromComposer({ newConversation: false }));
+  $('#btn-ide-new-and-send')?.addEventListener('click', () => sendIdeMessageFromComposer({ newConversation: true }));
+  $('#ide-msg-input')?.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      sendIdeMessageFromComposer({ newConversation: false });
+    }
+  });
+}
+
+
+function renderIdeChangedFilesList() {
+  const list = $('#ide-files-list');
+  const countEl = $('#ide-files-count');
+  const totalsEl = $('#ide-files-totals');
+  if (!list) return;
+
+  const all = Array.isArray(ideUi.changedFiles) ? ideUi.changedFiles : [];
+  const totalAdd = all.reduce((s, f) => s + (Number(f.added) || 0), 0);
+  const totalDel = all.reduce((s, f) => s + (Number(f.removed) || 0), 0);
+  if (countEl) countEl.textContent = `${all.length} file${all.length === 1 ? '' : 's'}`;
+  if (totalsEl) {
+    totalsEl.innerHTML = all.length
+      ? `<span class="ide-stat-add">+${totalAdd}</span> <span class="ide-stat-del">-${totalDel}</span>`
+      : '';
+  }
+
+  const q = ($('#ide-files-filter')?.value || '').trim().toLowerCase();
+  const filtered = q
+    ? all.filter((f) => String(f.name || '').toLowerCase().includes(q) || String(f.path || '').toLowerCase().includes(q))
+    : all;
+
+  list.innerHTML = '';
+  if (!filtered.length) {
+    list.append(
+      el(
+        'div',
+        { class: 'muted', style: 'padding: 14px; font-size: 12.5px;' },
+        all.length
+          ? `No changed files match "${q}".`
+          : 'No file entries are currently expanded in the IDE Agent panel. Click "↻ Refresh" to expand and read them.'
+      )
+    );
+    return;
+  }
+
+  for (const f of filtered) {
+    const active = ideUi.selectedDiffPath && f.path && ideUi.selectedDiffPath === f.path;
+    const row = el(
+      'div',
+      {
+        class: `ide-file-row${active ? ' active' : ''}`,
+        onclick: () => {
+          if (f.path) loadIdeFileDiff(f);
+        }
+      },
+      el(
+        'div',
+        { class: 'ide-file-main' },
+        el('div', { class: 'ide-file-name', title: f.path || f.name }, `📄 ${f.name}`),
+        f.path ? el('div', { class: 'ide-file-path', title: f.path }, f.path) : null
+      ),
+      el(
+        'div',
+        { class: 'ide-file-right' },
+        el('span', { class: 'ide-stat-add' }, `+${Number(f.added) || 0}`),
+        el('span', { class: 'ide-stat-del' }, `-${Number(f.removed) || 0}`),
+        f.path
+          ? el(
+              'button',
+              {
+                type: 'button',
+                class: 'btn sm',
+                title: 'View git diff for this file',
+                onclick: (e) => {
+                  e.stopPropagation();
+                  loadIdeFileDiff(f);
+                }
+              },
+              'Diff'
+            )
+          : null
+      )
+    );
+    list.append(row);
+  }
+}
+
+async function loadIdeFileDiff(fileItem) {
+  const wrap = $('#ide-files-diff-wrap');
+  const titleEl = $('#ide-files-diff-title');
+  const codeEl = $('#ide-files-diff-code');
+  if (!wrap || !codeEl || !fileItem?.path) return;
+  ideUi.selectedDiffPath = fileItem.path;
+  renderIdeChangedFilesList();
+  wrap.classList.remove('hidden');
+  if (titleEl) titleEl.textContent = `${fileItem.name} — ${fileItem.path}`;
+  codeEl.textContent = 'Loading diff…';
+  try {
+    const res = await api(`/ide/file-diff?path=${encodeURIComponent(fileItem.path)}`);
+    codeEl.innerHTML = '';
+    const text = (res.diff || '').trim();
+    if (!text) {
+      codeEl.textContent = res.exists
+        ? 'No unstaged/staged git diff found for this file.'
+        : 'File does not exist on disk.';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const line of text.split(/\r?\n/)) {
+      let cls = 'ide-diff-ctx';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) cls = 'ide-diff-meta';
+      else if (line.startsWith('@@')) cls = 'ide-diff-hunk';
+      else if (line.startsWith('+')) cls = 'ide-diff-add';
+      else if (line.startsWith('-')) cls = 'ide-diff-del';
+      const div = document.createElement('div');
+      div.className = cls;
+      div.textContent = line;
+      frag.append(div);
+    }
+    codeEl.append(frag);
+  } catch (e) {
+    codeEl.textContent = e.message || 'Could not load diff.';
+  }
+}
+
+async function refreshIdeChangedFiles({ expand = false } = {}) {
+  if (!ideUi.selectedHwnd) return;
+  const list = $('#ide-files-list');
+  const btn = $('#btn-ide-files-refresh');
+  if (btn) btn.disabled = true;
+  if (list && !ideUi.changedFiles.length) {
+    list.innerHTML = '<div class="muted" style="padding:14px;font-size:12.5px;">Loading changed files…</div>';
+  }
+  try {
+    const res = await api(`/ide/instances/${encodeURIComponent(ideUi.selectedHwnd)}/changes${expand ? '?expand=1' : ''}`);
+    ideUi.changedFiles = Array.isArray(res.files) ? res.files : [];
+    if (ideUi.detail && Number(ideUi.detail.hwnd) === Number(ideUi.selectedHwnd)) {
+      ideUi.detail.changedFiles = ideUi.changedFiles;
+      if (res.filesChanged !== undefined) ideUi.detail.filesChanged = res.filesChanged;
+    }
+    renderIdeChangedFilesList();
+  } catch (e) {
+    if (list) list.innerHTML = `<div class="muted" style="padding:14px;font-size:12.5px;">${escapeHtml(e.message)}</div>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function openIdeFilesDialog() {
+  if (!ideUi.selectedHwnd) return;
+  const dlg = $('#dlg-ide-files');
+  if (!dlg) return;
+  const inst = ideUi.instances.find((x) => Number(x.hwnd) === Number(ideUi.selectedHwnd));
+  const d = ideUi.detail && Number(ideUi.detail.hwnd) === Number(ideUi.selectedHwnd) ? ideUi.detail : inst;
+
+  const ctx = $('#ide-files-context');
+  if (ctx) {
+    const ws = inst?.workspaceName || inst?.title || '';
+    const conv = d?.activeConversation || '';
+    ctx.textContent = conv ? `${ws} · ${conv}` : ws;
+  }
+  const flt = $('#ide-files-filter');
+  if (flt) flt.value = '';
+  ideUi.selectedDiffPath = '';
+  $('#ide-files-diff-wrap')?.classList.add('hidden');
+
+  ideUi.changedFiles = Array.isArray(d?.changedFiles) ? d.changedFiles : [];
+  renderIdeChangedFilesList();
+  if (!dlg.open) dlg.showModal();
+
+  // Always fetch fresh list (and auto-expand only if none were already visible)
+  await refreshIdeChangedFiles({ expand: ideUi.changedFiles.length === 0 });
 }

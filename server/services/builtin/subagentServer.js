@@ -101,7 +101,8 @@ export const subagentTools = [
         emit,
         signal,
         callSignal,
-        runObj
+        runObj,
+        turnMessageId: ctx?.turnMessageId
       });
 
       return summary;

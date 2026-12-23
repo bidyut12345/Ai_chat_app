@@ -54,13 +54,13 @@ export const BUILTIN_SERVERS = {
   chrome: {
     label: 'Built-in Chrome automation',
     version: '1.0.0',
-    description: 'Drive Google Chrome with its own automation profile, or open your signed-in Chrome profiles (and attach via chrome://inspect/#remote-debugging): list profiles, upload videos to YouTube (asks which profile to use), open pages, read text, click, fill forms, run JS and take screenshots.',
+    description: 'Drive Google Chrome using the single shared profile C:\\AI\\ChromeProfile across every chat: upload videos to YouTube (Chrome-only), ask Gemini using its top available model, open pages, read text, click, fill forms, run JS, and take screenshots.',
     tools: browserTools('chrome')
   },
   edge: {
     label: 'Built-in Edge automation',
     version: '1.0.0',
-    description: 'Drive Microsoft Edge with its own profile: open pages, read text, click, fill forms, run JS and take screenshots.',
+    description: 'Drive Microsoft Edge using a single shared automation profile across every chat: open pages, read text, click, fill forms, run JS and take screenshots.',
     tools: browserTools('edge')
   },
   subagent: {
@@ -84,13 +84,13 @@ export const BUILTIN_SERVERS = {
   minimax_video: {
     label: 'Built-in MiniMax H3 video generation',
     version: '1.0.0',
-    description: 'Generate and edit MP4 videos (with LoRAs, CFG, reference images, first/last frames) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
+    description: 'Generate and edit MP4 videos (single, batch, or split multi-segment long videos up to 10 min with continuous audio / optional ACE-Music V1 lip-sync) using MiniMax H3 Ref2VA, and upscale videos with SeedVR2. Closes the LLM server during generation and restarts it afterwards.',
     tools: videoTools
   },
   video_agent: {
     label: 'Built-in Video Generation Agent',
     version: '1.0.0',
-    description: 'End-to-end video production pipeline: 1280x960 character/object/location sheets, voice/SFX/BGM & reference audio, 5-words/sec shot planning, 8s MiniMax H3 (original, 30 steps, CFG 1, TeaCache ON, 384x704 portrait) with last-frame continuation, and final assembly.',
+    description: 'End-to-end video production pipeline: 1280x960 character/object/location sheets, voice/SFX/BGM & reference audio, 5-words/sec shot planning, 8s MiniMax H3 shots, split multi-segment long videos (up to 10 min with continuous audio / optional ACE-Music V1), and final assembly.',
     tools: videoAgentTools
   },
   qwen3_tts: {

@@ -8,11 +8,12 @@
  * focusing) are skipped when nothing has the focus, e.g. on a locked screen.
  *
  * Nothing here touches your own browser profile or your own documents: the
- * browsers run headless with a private profile, and the desktop checks only
- * read (window list, clipboard, screenshots) or open and close our own window.
+ * browsers run headless with a private profile, and existing user profiles /
+ * the removed `browser` server are explicitly verified absent/rejected.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,28 +29,9 @@ const IS_WINDOWS = process.platform === 'win32';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'automation-check-'));
 const dbPath = path.join(tmp, 'test.db');
 const workDir = path.join(tmp, 'workspace');
-const fakeChromeUserData = path.join(tmp, 'fake-chrome-user-data');
+const testChromeProfile = path.join(tmp, 'chrome-shared-profile');
+const testEdgeProfile = path.join(tmp, 'edge-shared-profile');
 fs.mkdirSync(workDir, { recursive: true });
-fs.mkdirSync(path.join(fakeChromeUserData, 'Default'), { recursive: true });
-fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 1'), { recursive: true });
-fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 2'), { recursive: true });
-fs.mkdirSync(path.join(fakeChromeUserData, 'Profile 3'), { recursive: true });
-// Note: Profile 99 intentionally does NOT exist on disk (ghost entry check).
-fs.writeFileSync(
-  path.join(fakeChromeUserData, 'Local State'),
-  JSON.stringify({
-    profile: {
-      last_used: 'Profile 1',
-      info_cache: {
-        Default: { name: 'Personal', gaia_name: 'Alice', user_name: 'alice@secret.example', active_time: 100 },
-        'Profile 1': { name: 'Work Main', gaia_name: 'Alice W', user_name: 'work@secret.example', active_time: 300 },
-        'Profile 2': { name: 'Work Dev', gaia_name: 'Alice D', user_name: 'dev@secret.example', active_time: 200 },
-        'Profile 3': { name: 'Guest Local', active_time: 50 },
-        'Profile 99': { name: 'Deleted Ghost', gaia_name: 'Ghost', user_name: 'ghost@secret.example', active_time: 400 }
-      }
-    }
-  })
-);
 
 const children = [];
 function start(name, args, env = {}) {
@@ -132,7 +114,9 @@ async function main() {
     AUTH_DISABLED: '1',
     OPENAI_BASE_URL: `${MOCK}/v1`,
     OPENAI_MODEL: 'mock-gpt',
-    RISPRIGPT_CHROME_USER_DATA_DIR: fakeChromeUserData
+    RISRIGPT_CHROME_PROFILE_DIR: testChromeProfile,
+    RISRIGPT_CHROME_PORT: '9451',
+    RISRIGPT_EDGE_PROFILE_DIR: testEdgeProfile
   });
 
   const up = await waitFor(async () => (await fetch(`${BASE}/api/health`)).ok);
@@ -142,6 +126,10 @@ async function main() {
   const byName = Object.fromEntries(servers.map((s) => [s.name, s]));
 
   console.log('\nBuilt-in automation servers are registered');
+  check('removed browser MCP server is not registered', !byName.browser, JSON.stringify(byName.browser));
+  const removedApi = await api('/browser/current');
+  check('removed /api/browser endpoint returns 404', removedApi.status === 404, String(removedApi.status));
+
   for (const [name, count] of [
     ['windows', 13],
     ['chrome', 13],
@@ -151,8 +139,15 @@ async function main() {
     check(`${name} is listed with ${count} tools`, !!entry && entry.builtin && entry.tools?.length === count, JSON.stringify(entry?.tools?.length ?? entry));
   }
   check(
+    'no list_profiles tool exists on chrome or edge, and youtube/gemini tools are Chrome-only',
+    !byName.chrome?.tools?.some((t) => t.name === 'list_profiles') &&
+      !byName.edge?.tools?.some((t) => t.name === 'list_profiles') &&
+      !byName.edge?.tools?.some((t) => t.name === 'upload_youtube_video') &&
+      !byName.edge?.tools?.some((t) => t.name === 'ask_gemini')
+  );
+  check(
     'the automation tools are namespaced like any other server',
-    ['windows__list_windows', 'chrome__navigate', 'edge__page_text'].every((t) =>
+    ['windows__list_windows', 'chrome__navigate', 'chrome__upload_youtube_video', 'chrome__ask_gemini', 'edge__page_text'].every((t) =>
       servers.some((s) => (s.tools || []).some((tool) => `${s.name}__${tool.name}` === t))
     )
   );
@@ -161,13 +156,31 @@ async function main() {
   const destructive = byName.windows?.tools?.find((t) => t.name === 'type_text');
   check('state-changing tools are annotated destructive', destructive?.annotations?.destructiveHint === true, JSON.stringify(destructive));
 
+  console.log('\nExisting user profiles are strictly disallowed');
+  {
+    const chrome = byName.chrome;
+    const edge = byName.edge;
+    const ytSchema = chrome?.tools?.find((t) => t.name === 'upload_youtube_video')?.inputSchema?.properties || {};
+    const openSchema = chrome?.tools?.find((t) => t.name === 'open')?.inputSchema?.properties || {};
+    check('chrome upload_youtube_video schema has no profile parameter', !('profile' in ytSchema), JSON.stringify(Object.keys(ytSchema)));
+    check('chrome open schema has no profile or attach parameters', !('profile' in openSchema) && !('attach' in openSchema), JSON.stringify(Object.keys(openSchema)));
+
+    const rejProfile = await callTool(chrome, 'open', { profile: 'Default' });
+    check('chrome open rejects profile argument', /not allowed/i.test(textOf(rejProfile)), textOf(rejProfile));
+    const rejAttach = await callTool(chrome, 'open', { attach: true });
+    check('chrome open rejects attach argument', /not allowed/i.test(textOf(rejAttach)), textOf(rejAttach));
+    const rejEdgeProfile = await callTool(edge, 'open', { profile: 'Default' });
+    check('edge open rejects profile argument', /not allowed/i.test(textOf(rejEdgeProfile)), textOf(rejEdgeProfile));
+    const rejYtProfile = await callTool(chrome, 'upload_youtube_video', { path: 'a.mp4', profile: 'Default' });
+    check('chrome upload_youtube_video rejects profile argument', /not allowed/i.test(textOf(rejYtProfile)), textOf(rejYtProfile));
+  }
+
   console.log('\nPer-chat switches cover the new servers');
   const conv = await api('/conversations', { method: 'POST', body: { title: 'automation test', workdir: workDir } });
   const convId = conv.data.id;
   let patched = await api(`/conversations/${convId}`, { method: 'PATCH', body: { mcp_disabled: ['chrome', 'edge'] } });
   check('a chat can switch chrome and edge off', patched.ok, JSON.stringify(patched.data));
   let fetched = await api(`/conversations/${convId}`);
-  // Stored as JSON text on the row, like the other list-valued chat columns.
   const stored = typeof fetched.data.mcp_disabled === 'string' ? JSON.parse(fetched.data.mcp_disabled) : fetched.data.mcp_disabled;
   check('the switches are stored', JSON.stringify(stored) === JSON.stringify(['chrome', 'edge']), JSON.stringify(fetched.data.mcp_disabled));
   patched = await api(`/conversations/${convId}`, { method: 'PATCH', body: { mcp_disabled: ['not-a-server'] } });
@@ -191,8 +204,8 @@ async function main() {
   const offered = (lastRequest.tools || []).map((t) => t.function?.name || t.name || '');
   check(
     'a switched-off server offers no tools to the model',
-    !offered.some((n) => n.startsWith('chrome__') || n.startsWith('edge__') || n.startsWith('windows__')),
-    offered.filter((n) => /^(chrome|edge|windows)__/.test(n)).join(', ')
+    !offered.some((n) => n.startsWith('chrome__') || n.startsWith('edge__') || n.startsWith('windows__') || n.startsWith('browser__')),
+    offered.filter((n) => /^(browser|chrome|edge|windows)__/.test(n)).join(', ')
   );
   check('the other built-ins are still offered', offered.some((n) => n.startsWith('files__')), offered.join(', '));
 
@@ -241,8 +254,6 @@ async function main() {
     const badAction = await callTool(windows, 'window_action', { action: 'explode', handle: 1 });
     check('an unknown action is rejected', /action must be one of/.test(textOf(badAction)), textOf(badAction));
 
-    // Typing needs a real foreground window. On a locked screen nothing can be
-    // focused, and the tools must refuse rather than type into the void.
     const probe = await callTool(windows, 'focus_window', { title: 'no such window 12345' });
     check('an unknown window title is rejected', /No window matching/.test(textOf(probe)), textOf(probe));
 
@@ -313,139 +324,54 @@ async function main() {
     check(`${label} close_page`, /Closed tab/.test(textOf(closedPage)), textOf(closedPage));
   }
 
-  console.log('\nChrome signed-in profiles & DevToolsActivePort attach');
+  console.log('\nShared Chrome login session persists across chats & stale port args');
   {
-    const chrome = byName.chrome;
-    const listTool = chrome?.tools?.find((t) => t.name === 'list_profiles');
-    check('chrome list_profiles is read-only', listTool?.annotations?.readOnlyHint === true, JSON.stringify(listTool));
-
-    const profilesRes = await callTool(chrome, 'list_profiles');
-    const pText = textOf(profilesRes);
-    check(
-      'chrome list_profiles lists existing profiles and marks signed-in/last-used',
-      /Work Main \(Profile 1, signed in, last used\)/.test(pText) &&
-        /Work Dev \(Profile 2, signed in\)/.test(pText) &&
-        /Personal \(Default, signed in\)/.test(pText) &&
-        /Guest Local \(Profile 3, not signed in\)/.test(pText),
-      pText
-    );
-    check('chrome list_profiles skips deleted profile dirs', !pText.includes('Deleted Ghost') && !pText.includes('Profile 99'), pText);
-    check('chrome list_profiles does not leak emails', !pText.includes('@secret.example'), pText);
-    check('chrome list_profiles reports remote debugging off without DevToolsActivePort', /remote debugging on the default profile is off/i.test(pText), pText);
-
-    const noHeadless = await callTool(chrome, 'open', { profile: 'Work Main', headless: true });
-    check('open rejects profile + headless', /cannot run in headless/i.test(textOf(noHeadless)), textOf(noHeadless));
-
-    const noPort = await callTool(chrome, 'open', { profile: 'Work Main', port: 9333 });
-    check('open rejects profile + port', /Cannot combine profile with port/i.test(textOf(noPort)), textOf(noPort));
-
-    const noAttachHeadless = await callTool(chrome, 'open', { attach: true, headless: true });
-    check('open rejects attach + headless', /Cannot combine attach: true with headless/i.test(textOf(noAttachHeadless)), textOf(noAttachHeadless));
-
-    const noAttachPort = await callTool(chrome, 'open', { attach: true, port: 9333 });
-    check('open rejects attach + port', /Cannot combine attach: true with port/i.test(textOf(noAttachPort)), textOf(noAttachPort));
-
-    const noActivePort = await callTool(chrome, 'open', { attach: true });
-    check('open attach fails clearly without DevToolsActivePort', /chrome:\/\/inspect\/#remote-debugging/i.test(textOf(noActivePort)), textOf(noActivePort));
-
-    const ambig = await callTool(chrome, 'open', { profile: 'Work' });
-    check('open rejects ambiguous profile substring', /Multiple Google Chrome profiles match "Work"/i.test(textOf(ambig)), textOf(ambig));
-
-    const missing = await callTool(chrome, 'open', { profile: 'NoSuchProfile' });
-    check('open rejects unknown profile name', /No Google Chrome profile matches "NoSuchProfile"/i.test(textOf(missing)), textOf(missing));
-
-    const badScheme = await callTool(chrome, 'open', { profile: 'Work Main', url: 'javascript:alert(1)' });
-    check('open rejects javascript: URL for real profile', /Refusing to launch a javascript:/i.test(textOf(badScheme)), textOf(badScheme));
-
-    // Real Chrome DevToolsActivePort WebSocket attach test (isolated temp user-data-dir).
-    const { findBrowserExe } = await import('../server/services/builtin/cdp.js');
-    const chromeExe = findBrowserExe('chrome');
-    if (!chromeExe) {
-      skip('Chrome DevToolsActivePort attach', 'chrome not installed');
-    } else {
-      const attachDir = path.join(tmp, 'chrome-attach-dir');
-      fs.mkdirSync(attachDir, { recursive: true });
-      const attachChrome = spawn(
-        chromeExe,
-        [
-          '--headless=new',
-          '--remote-debugging-port=0',
-          `--user-data-dir=${attachDir}`,
-          '--no-first-run',
-          '--no-default-browser-check',
-          '--remote-allow-origins=*',
-          'about:blank'
-        ],
-        { stdio: 'ignore' }
-      );
-      children.push(attachChrome);
-      const activePortSrc = path.join(attachDir, 'DevToolsActivePort');
-      const ready = await waitFor(async () => {
-        if (!fs.existsSync(activePortSrc)) return false;
-        const lines = fs.readFileSync(activePortSrc, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        return lines.length >= 2 && Number(lines[0]) > 0 && lines[1].startsWith('/devtools/browser/');
-      }, 15000);
-      if (!ready) {
-        skip('Chrome DevToolsActivePort attach', 'headless Chrome did not write DevToolsActivePort');
-      } else {
-        const activePortDst = path.join(fakeChromeUserData, 'DevToolsActivePort');
-        fs.copyFileSync(activePortSrc, activePortDst);
-        const attachPort = Number(fs.readFileSync(activePortSrc, 'utf8').split(/\r?\n/)[0].trim());
-
-        const profilesWithDebug = await callTool(chrome, 'list_profiles');
-        check(
-          'list_profiles detects DevToolsActivePort',
-          new RegExp(`DevToolsActivePort ${attachPort}`).test(textOf(profilesWithDebug)),
-          textOf(profilesWithDebug)
-        );
-
-        const attachedRes = await callTool(chrome, 'open', { attach: true });
-        check('open attach connects over DevToolsActivePort WebSocket', /attached to your running signed-in session/i.test(textOf(attachedRes)), textOf(attachedRes));
-
-        const attachedList = await callTool(chrome, 'list_pages');
-        check('list_pages uses attached session', /attached signed-in session/i.test(textOf(attachedList)), textOf(attachedList));
-
-        const nav = await callTool(chrome, 'navigate', {
-          new_tab: true,
-          url: 'data:text/html,<title>Attached</title><h1>SignedIn</h1><button id="go">Go</button><input id="q"><p id="r"></p><script>go.onclick=()=>{r.textContent="ok"}</script>'
+    const sessionSrv = http.createServer((req, res) => {
+      if (req.url === '/login') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html',
+          'Set-Cookie': 'risri_session=logged_in_user; Path=/'
         });
-        const navText = textOf(nav);
-        const tabMatch = /Opened a new tab \(([^)]+)\)/.exec(navText);
-        check('navigate (new_tab) works on attached session', /Attached/.test(navText) && !!tabMatch, navText);
-
-        const pageId = tabMatch?.[1];
-        const pt = await callTool(chrome, 'page_text', { page_id: pageId });
-        check('page_text works on attached session', /SignedIn/.test(textOf(pt)), textOf(pt));
-
-        const clk = await callTool(chrome, 'click', { page_id: pageId, selector: '#go' });
-        check('click works on attached session', /Clicked <button>/.test(textOf(clk)), textOf(clk));
-
-        const fl = await callTool(chrome, 'fill', { page_id: pageId, selector: '#q', text: 'attach-ok' });
-        check('fill works on attached session', /Filled <input>/.test(textOf(fl)), textOf(fl));
-
-        const ev = await callTool(chrome, 'evaluate_js', {
-          page_id: pageId,
-          expression: '({ r: r.textContent, q: q.value })'
-        });
-        check('evaluate_js works on attached session', /"r": "ok"/.test(textOf(ev)) && /"q": "attach-ok"/.test(textOf(ev)), textOf(ev));
-
-        const sh = await callTool(chrome, 'screenshot', { page_id: pageId, path: 'chrome-attached.png' });
-        check(
-          'screenshot works on attached session',
-          /Saved .*screenshot/.test(textOf(sh)) && fs.existsSync(path.join(workDir, 'chrome-attached.png')),
-          textOf(sh)
-        );
-
-        const cp = await callTool(chrome, 'close_page', { page_id: pageId });
-        check('close_page works on attached session', /Closed tab/.test(textOf(cp)), textOf(cp));
-
-        const detached = await callTool(chrome, 'open', { attach: false, headless: true });
-        check('open attach:false detaches cleanly', /Detached from signed-in Google Chrome session/i.test(textOf(detached)), textOf(detached));
-        check('detaching does not kill the attached Chrome process', attachChrome.exitCode === null, String(attachChrome.exitCode));
-        try { fs.unlinkSync(activePortDst); } catch { /* ignore */ }
+        res.end('<title>Login</title><script>localStorage.setItem("acct","alice@example.com");</script><h1>Signed in</h1>');
+        return;
       }
-      try { attachChrome.kill(); } catch { /* ignore */ }
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<title>Check</title><div id="state"></div><script>document.getElementById("state").textContent=document.cookie+"|"+localStorage.getItem("acct");</script>');
+    });
+    await new Promise((r) => sessionSrv.listen(0, '127.0.0.1', r));
+    const sPort = sessionSrv.address().port;
+    const chrome = byName.chrome;
+    const conv2 = await api('/conversations', { method: 'POST', body: { title: 'second chat', workdir: workDir } });
+    const workDir2 = path.join(tmp, 'workspace2');
+    fs.mkdirSync(workDir2, { recursive: true });
+    const callInChat2 = (tool, args = {}) =>
+      api(`/mcp/${chrome.id}/call`, {
+        method: 'POST',
+        body: {
+          tool,
+          arguments: args,
+          policy: { workdir: workDir2, file_access: 'restricted', shell_access: 'restricted', approval_mode: 'auto' }
+        }
+      });
+
+    const loginRes = await callTool(chrome, 'open', { headless: true, url: `http://127.0.0.1:${sPort}/login` });
+    const loginTxt = textOf(loginRes);
+    if (/is not installed/.test(loginTxt)) {
+      skip('Shared Chrome session across chats', 'chrome not installed');
+    } else {
+      check('Chat 1 opens Chrome with the shared profile dir', loginTxt.includes(testChromeProfile) || /already running/i.test(loginTxt), loginTxt);
+      // Chat 2 calls navigate even with a different stale port (9224) — must reuse the exact same Chrome session!
+      const nav2 = await callInChat2('navigate', { url: `http://127.0.0.1:${sPort}/check`, port: 9224 });
+      const check2 = await callInChat2('page_text', { port: 9224 });
+      check(
+        'Chat 2 sees the exact same cookies & localStorage login from Chat 1',
+        /risri_session=logged_in_user/.test(textOf(check2)) && /alice@example\.com/.test(textOf(check2)),
+        `${textOf(nav2)}\n${textOf(check2)}`
+      );
+      await callInChat2('close_page');
     }
+    sessionSrv.closeAllConnections?.();
+    await new Promise((r) => sessionSrv.close(r));
   }
 
   console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped`);

@@ -288,6 +288,7 @@ async function main() {
     RISRIGPT_VIDEO_EXE: mockGufoExe,
     RISRIGPT_VIDEO_MODEL_DIR: modelDir,
     RISRIGPT_VIDEO_MANIFEST: manifestPath,
+    RISRIGPT_VIDEO_MANIFEST_ORIG: manifestPath,
     RISRIGPT_VIDEO_JOBS_ROOT: jobsDir
   });
 

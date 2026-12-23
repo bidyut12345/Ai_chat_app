@@ -6,6 +6,7 @@
 import { db, syncDefaultChatWorkdir } from '../db.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { chatCompletion, consumeChatStream, mcpToolsToOpenAi, unavailableToolResult, formatRetryDelay } from './openai.js';
 import { allTools, callTool, ensureChatServersConnected } from './mcpManager.js';
@@ -17,7 +18,40 @@ import { runWithFileChanges } from './fileChanges.js';
 import { maybeCompress, trimMessagesInPlace, generateTitle, pruneToolCallPayload } from './context.js';
 import { MINIMAX_H3_PROMPT_RULES } from './builtin/videoServer.js';
 
-const MAX_TOOL_RESULT_CHARS = 8000;
+const MAX_TOOL_RESULT_CHARS = 12500;
+const PROJECT_INSTRUCTIONS_MAX_CHARS = 8000;
+const PROJECT_INSTRUCTION_FILES = ['AGENTS.md', 'RISRIGPT.md', '.risrigpt.md'];
+const PARALLEL_READONLY_TOOLS = new Set([
+  'files__read_file',
+  'files__list_directory',
+  'files__file_info',
+  'files__search_files',
+  'files__search_text'
+]);
+const FILE_MUTATING_TOOLS = new Set([
+  'files__write_file',
+  'files__edit_file',
+  'files__delete_path',
+  'files__move_path',
+  'files__copy_path',
+  'files__unzip'
+]);
+const LOOP_EXEMPT_TOOLS = new Set([
+  'ask_question',
+  'AskUserQuestion',
+  'ask_user_question',
+  'background__wait_timer',
+  'background__list_tasks',
+  'shell__job_output',
+  'shell__list_jobs',
+  'video_agent__get_project_state',
+  'video_agent__view_long_video',
+  'minimax_video__view_video_batch',
+  'minimax_video__view_long_video'
+]);
+const RAW_STRING_PARAMS = new Set([
+  'content', 'target', 'replacement', 'code', 'command', 'query', 'path', 'from', 'to', 'text', 'description', 'prompt'
+]);
 // A model that keeps asking for tools we do not have (llama.cpp wrappers inject
 // their own) would otherwise loop forever, since the default round cap is
 // unlimited. Stop after this many consecutive "unavailable tool" rounds.
@@ -44,16 +78,40 @@ const PRODUCING_TOOLS = {
   'files__share_workspace': 'path'
 };
 
-function clampText(s) {
+export function clampText(s, maxChars = MAX_TOOL_RESULT_CHARS) {
   if (typeof s !== 'string') return '';
-  return s.length > MAX_TOOL_RESULT_CHARS ? `${s.slice(0, MAX_TOOL_RESULT_CHARS)}\n…[truncated]` : s;
+  if (s.length <= maxChars) return s;
+  let cut = maxChars;
+  // Prefer stopping at a clean line boundary so code/output isn't split mid-line.
+  const nl = s.lastIndexOf('\n', maxChars);
+  if (nl >= Math.floor(maxChars * 0.8)) cut = nl;
+  const omitted = s.length - cut;
+  return `${s.slice(0, cut)}\n…[truncated ${omitted} chars]`;
+}
+
+function parseRawParamValue(paramName, rawVal) {
+  if (RAW_STRING_PARAMS.has(paramName.toLowerCase())) return rawVal;
+  const trimmed = rawVal.trim();
+  if (
+    trimmed === 'true' || trimmed === 'false' || trimmed === 'null' ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return rawVal;
+    }
+  }
+  return rawVal;
 }
 
 /**
  * Fallback parser for models that emit <tool_call> tags in assistant content
  * (e.g. Qwen, DeepSeek or local templates running without native tool streaming).
  */
-function extractRawToolCalls(content) {
+export function extractRawToolCalls(content) {
   if (typeof content !== 'string' || !content.includes('<tool_call>')) return null;
   const toolCalls = [];
   let remaining = content;
@@ -65,19 +123,18 @@ function extractRawToolCalls(content) {
     let fnName = '';
     let argsObj = {};
 
-    // Pattern A: <function=Name>\n(?:<parameter=paramName>)?(body)(?:</parameter>)?\n</function>
+    // Pattern A: <function=Name>\n<parameter=p1>...</parameter>\n<parameter=p2>...</parameter>\n</function>
     const fnMatch = /<function=([^>]+)>([\s\S]*?)<\/function>/i.exec(inner);
     if (fnMatch) {
       fnName = fnMatch[1].trim();
       const fnBody = fnMatch[2].trim();
-      const paramMatch = /<parameter=([^>]+)>([\s\S]*?)<\/parameter>/i.exec(fnBody);
-      if (paramMatch) {
-        const paramName = paramMatch[1].trim();
-        const paramVal = paramMatch[2].trim();
-        try {
-          argsObj[paramName] = JSON.parse(paramVal);
-        } catch {
-          argsObj[paramName] = paramVal;
+      const paramMatches = [...fnBody.matchAll(/<parameter=([^>]+)>([\s\S]*?)<\/parameter>/gi)];
+      if (paramMatches.length) {
+        for (const pm of paramMatches) {
+          const paramName = pm[1].trim();
+          // Trim a single leading/trailing newline added by XML formatting without corrupting code indentation.
+          const paramVal = pm[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+          argsObj[paramName] = parseRawParamValue(paramName, paramVal);
         }
       } else {
         try {
@@ -455,7 +512,7 @@ function setToolExtras(id, durationMs, cancelled) {
  * broken arguments with `{}` so replay never sends invalid JSON upstream.
  * Returns null when the call is beyond repair (no id or no function name).
  */
-function normalizeToolCall(tc) {
+export function normalizeToolCall(tc) {
   const id = tc && typeof tc.id === 'string' ? tc.id : '';
   const name = tc?.function?.name;
   if (!id || typeof name !== 'string' || !name) return null;
@@ -612,7 +669,9 @@ export function buildMessages(conversationId, { systemPrompt, extraSystem, summa
     if (r.role === 'assistant' && r.tool_calls) {
       const tcs = parseStoredToolCalls(r.tool_calls);
       if (tcs) {
-        m.tool_calls = tcs;
+        // Prune bulky historical write_file / edit_file arguments so cross-turn
+        // prompts stay compact, match contextStatus(), and reuse the KV prefix.
+        m.tool_calls = tcs.map(pruneToolCallPayload);
         for (const tc of tcs) liveIds.add(tc.id);
       }
     }
@@ -670,12 +729,19 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     || t.qualifiedName === 'minimax_video__add_to_video_batch'
     || t.qualifiedName === 'minimax_video__insert_to_video_batch'
     || t.qualifiedName === 'minimax_video__process_video_batch'
+    || t.qualifiedName === 'minimax_video__init_long_video'
+    || t.qualifiedName === 'minimax_video__add_long_video_segment'
+    || t.qualifiedName === 'minimax_video__process_long_video'
   );
   const videoSystemGuide =
-    `When calling minimax_video__generate_video, minimax_video__edit_video, minimax_video__add_to_video_batch, minimax_video__insert_to_video_batch, or minimax_video__process_video_batch:\n` +
-    `- The running video model is MiniMax-H3 Ref2VA. ALWAYS put ALL 6 Ref2VA sections in exact order ("subject_definitions:", "summary:", "retention_analysis:", "detailed_description:", "overall_soundscape:", "non_diegetic_music:") inside the single "prompt" parameter as plain text (never create separate tool fields for those sections, and NEVER use Base-mode lines like "For the target video, at 0.00 seconds..." or "integrated_multimodal_description:").\n` +
+    `When calling minimax_video__generate_video, minimax_video__edit_video, minimax_video__add_to_video_batch, minimax_video__insert_to_video_batch, minimax_video__process_video_batch, or the long-video tools:\n` +
+    `- The running video model is MiniMax-H3 Ref2VA (default \`variant: "original"\` FP8/INT8; pass \`variant: "s3"\` only if Sulphur-3 INT8 is requested). ALWAYS put ALL 6 Ref2VA sections in exact order ("subject_definitions:", "summary:", "retention_analysis:", "detailed_description:", "overall_soundscape:", "non_diegetic_music:") inside the single "prompt" parameter as plain text (never create separate tool fields for those sections, and NEVER use Base-mode lines like "For the target video, at 0.00 seconds..." or "integrated_multimodal_description:").\n` +
     `- ALWAYS pass user-requested duration ("seconds"), denoising steps ("steps"), CFG ("cfg" or "cfg_scale"), and resolution/orientation ("size" as WIDTHxHEIGHT multiples of 32 between 32 and 4096, e.g. "320x576" for 320p vertical, "480x864" for 480p vertical, "768x1344" for 720p vertical).\n` +
     `- TeaCache, FP32 3D VAE Decoder (vae_fp32), Preserve High-Res Reference Latents (ref_token_upscale), and Force Dense Attention (dense_attention) are ALL disabled by default. Set enable_teacache=true only when faster speed is desired; set high_quality=true (or enable vae_fp32, ref_token_upscale, dense_attention) whenever higher visual quality is needed.\n` +
+    `- Split multi-segment Long Video workflow (up to 10 minutes / 600s / 120 segments via dedicated \`/v1/long-videos\`; NEVER a single monolithic call):\n` +
+    `  1) Call \`minimax_video__init_long_video\` with shared settings (\`size\`, \`steps\`, \`cfg_scale\`, \`negative_prompt\`, \`audio_continuation\` ON by default with \`overlap_frames\` 0|17|34 default 17, optional \`ace_music: { enabled, caption, lyrics, language, seed }\` OFF by default, optional \`driving_audio\`, and separate shared \`reference_images\` <=9 & \`reference_audios\` <=3).\n` +
+    `  2) Call \`minimax_video__add_long_video_segment\` ONCE PER SEGMENT with its own Ref2VA \`prompt\`, \`seconds\` (5..14.375), optional \`negative_prompt\`, \`cut_transition\`, \`first_frame\`/\`last_frame\`, and additional separate \`reference_images\` & \`reference_audios\`. Inspect/edit/delete anytime with \`view_long_video\`, \`edit_long_video\`, and \`delete_long_video\`.\n` +
+    `  3) Call \`minimax_video__process_long_video\` to batch-encode all segment prompts in one pass and render/stitch the final MP4 with continuous audio (or ACE-Music V1 lip-sync).\n` +
     `- Two-step per-chat video batch workflow (each chat has its own isolated queue; there is no single-call generate_videos_batch):\n` +
     `  1) Queue clips ONE BY ONE using \`minimax_video__add_to_video_batch\` (appends next 1-based serial index #1, #2, ...) or \`minimax_video__insert_to_video_batch\` (inserts 1 item at 1-based \`index\`). Inspect/manage the queue anytime with \`minimax_video__view_video_batch\` and \`minimax_video__remove_from_video_batch\`.\n` +
     `  2) Run the queued items on one gufo session with \`minimax_video__process_video_batch\`, passing \`upscale\` (false by default; plus optional \`upscale_model\`: "3b"|"7b", \`upscale_scale\`: 2|4, \`upscale_target_height\`, \`upscale_steps\`) and \`merge\` (true by default; plus \`merged_path\`, \`intermediate_codec\`), plus any batch-wide defaults (\`seconds\`, \`size\`, \`steps\`, \`cfg\`, \`negative_prompt\`, \`reference_images\`, \`enable_teacache\`, \`high_quality\`).\n` +
@@ -691,17 +757,49 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     `- Defaults: MiniMax H3 \`variant: "original"\`, \`steps: 35\`, \`cfg_scale: 1\`, \`enable_teacache: true\`, \`shot_seconds: 8\`, \`video_size: "416x768"\` (portrait), \`image_size: "1280x960"\` for sheets, and dialogue pacing \`3-5 words/sec\` (\`min_words_per_second: 3\`, \`words_per_second: 5\`, max 40 words per 8s shot; omit dialogue whenever unnecessary).\n` +
     `- Visuals, audio & camera rules: ALWAYS use bright high modern lighting or crisp natural daylight, and ALWAYS include background music (per-shot \`music_prompt\` + BGM track in assembly). Keep the camera in close-up framing most of the time; on long dialogues, focus close-up on the speaking character, cut to other character(s) reacting, and cut back to the main character.\n` +
     `- Character sheet rules: ALWAYS pass a unique mandatory \`filename\` (and a unique \`filename\` on every item in \`sheets[]\` when generating multiple variants) so character sheets never overwrite each other; pass \`overwrite: true\` only when intentionally replacing an existing sheet. EVERY character sheet uses a solid neutral studio grey background. Pass \`role\` ("main" | "supporting", default "main"), \`gender\` ("male" | "female" | "other"), and optional \`race\` (defaults to European / White descent when omitted and not stated in description) in \`create_character_sheet\`. Main male characters are ALWAYS muscular, sexy-looking, and handsome. Main female characters are ALWAYS supermodel goddess-like, very beautiful, with very large breasts and wide curvy hips, showing flattering cleavage when not nude.\n` +
-    `- Standard pipeline: \`video_agent__init_project\` -> \`create_character_sheet\` (1 sheet image per lighting/outfit variant containing 1 close-up + 3 full body sides) -> \`create_object_sheet\` (1 sheet image containing 1 close-up + 2 side views) -> \`create_location_sheet\` (4-quadrant 2x2 image covering exterior/interior, day/night, multiple weather) -> \`create_audio_asset\` (character voice refs/dialogue, object SFX, BGM, or \`register_reference\` for reference audios) -> \`plan_shots\` (8s shots, 5 words/sec dialogue check, \`continue_previous: true\` to chain previous shot's last frame to new shot's \`first_frame\`, or \`sub_shots\` for multi-cut 8s shots) -> \`generate_shots\` -> \`assemble_final_video\`.`;
+    `- Standard pipeline: \`video_agent__init_project\` -> \`create_character_sheet\` (1 sheet image per lighting/outfit variant containing 1 close-up + 3 full body sides) -> \`create_object_sheet\` (1 sheet image containing 1 close-up + 2 side views) -> \`create_location_sheet\` (4-quadrant 2x2 image covering exterior/interior, day/night, multiple weather) -> \`create_audio_asset\` (character voice refs/dialogue, object SFX, BGM, or \`register_reference\` for reference audios) -> \`plan_shots\` (8s shots, 5 words/sec dialogue check, \`continue_previous: true\` to chain previous shot's last frame to new shot's \`first_frame\`, or \`sub_shots\` for multi-cut 8s shots) -> \`generate_shots\` -> \`assemble_final_video\`.\n` +
+    `- Long-video pipeline (up to 10 min / 600s / 120 segments via dedicated MiniMax H3 \`/v1/long-videos\` with continuous audio ON by default and optional ACE-Music V1 OFF by default): \`video_agent__init_long_video\` -> \`video_agent__add_long_video_segment\` (called ONCE PER SEGMENT with its own character/object/location/audio refs, negative_prompt, and dialogue/action) -> inspect/modify with \`view_long_video\` / \`edit_long_video\` / \`delete_long_video\` -> \`video_agent__process_long_video\`.`;
+  const hasFileTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('files__'));
   const hasMemoryTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('memory__'));
   const hasPythonTools = mcpToolList.some((t) => t.qualifiedName && t.qualifiedName.startsWith('python__'));
   const pythonMode = conversation.python_env_mode === 'global' ? 'global' : 'venv';
-  const pythonWorkdir = conversation.workdir && String(conversation.workdir).trim()
+  const workspaceDir = conversation.workdir && String(conversation.workdir).trim()
     ? path.resolve(String(conversation.workdir).trim())
     : fileRoot();
+  let projectInstructionsBlock = '';
+  if (hasFileTools) {
+    for (const fname of PROJECT_INSTRUCTION_FILES) {
+      try {
+        const abs = resolvePath(fname, { mustExist: true });
+        const st = fs.statSync(abs);
+        if (!st.isFile() || st.size === 0) continue;
+        if (st.size <= PROJECT_INSTRUCTIONS_MAX_CHARS) {
+          const text = fs.readFileSync(abs, 'utf8').trim();
+          if (text) {
+            projectInstructionsBlock = `[Project Instructions (${fname})]\n${text}`;
+            break;
+          }
+        } else {
+          projectInstructionsBlock = `[Project Instructions]\nThis workspace contains \`${fname}\` (${Math.round(st.size / 1024)} KB, too large to auto-inline). Read relevant sections with \`files__read_file\` before making architectural changes.`;
+          break;
+        }
+      } catch { /* missing or outside policy */ }
+    }
+  }
+  const codingSystemGuide = hasFileTools
+    ? [
+        `Working folder: \`${workspaceDir}\``,
+        `Coding workflow:`,
+        `- Locate code with \`files__search_files\` / \`files__search_text\` first; read targeted line ranges with \`files__read_file\` (\`offset\`/\`limit\`).`,
+        `- Prefer \`files__edit_file\` (use \`edits\` array for multiple changes in one file) over rewriting whole files with \`files__write_file\`.`,
+        `- You may batch independent read-only file calls (\`read_file\`, \`list_directory\`, \`search_files\`, \`search_text\`, \`file_info\`) in parallel.`,
+        `- Never write elided placeholders (\`/* Content elided from history... */\`). Verify code changes with tests/checks when available.`
+      ].join('\n')
+    : '';
   const pythonSystemGuide = hasPythonTools
     ? pythonMode === 'global'
       ? `Python environment for this chat: **Global (system Python)**. \`python__*\` and Python commands in \`shell__run_command\` execute against the global Python interpreter (not a per-chat \`.venv\`).`
-      : `Python environment for this chat: **Per-chat isolated venv** at \`${path.join(pythonWorkdir, '.venv')}\` (created automatically on first use). Prefer \`python__run_python\`, \`python__run_python_file\`, and \`python__install_packages\` (or \`python\` in \`shell__run_command\`). Do not try to bypass the venv; if global Python is truly needed, ask the user to switch Python mode to "Global" in chat settings.`
+      : `Python environment for this chat: **Per-chat isolated venv** at \`${path.join(workspaceDir, '.venv')}\` (created automatically on first use). Prefer \`python__run_python\`, \`python__run_python_file\`, and \`python__install_packages\` (or \`python\` in \`shell__run_command\`). Do not try to bypass the venv; if global Python is truly needed, ask the user to switch Python mode to "Global" in chat settings.`
     : '';
   let memoryDisabledForChat = false;
   try {
@@ -715,6 +813,8 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   const effectiveExtraSystem = [
     extraSystem,
     memorySystemBlock,
+    codingSystemGuide,
+    projectInstructionsBlock,
     pythonSystemGuide,
     hasMinimaxVideo ? videoSystemGuide : '',
     hasVideoAgent ? videoAgentGuide : ''
@@ -781,6 +881,8 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
   let roundThink = '';
   let partialThink = '';
   let unavailableRounds = 0;
+  const recentCallCounts = new Map();
+  let loopStopError = null;
 
   try {
   for (let round = 0; round < maxRounds; round++) {
@@ -955,8 +1057,11 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     messages.push({ role: 'assistant', content: assistant.content || '', tool_calls: assistant.tool_calls });
 
     let firedSubagent = false;
+    let roundRanNonReadOnly = false;
     let lastRoundMsgId = toolCallRow.lastInsertRowid;
-    for (const tc of assistant.tool_calls) {
+
+    // Pre-parse tool calls so contiguous pure read-only file calls can run in parallel.
+    const parsedCalls = assistant.tool_calls.map((tc) => {
       const name = tc.function.name;
       let args = {};
       let parseErr = null;
@@ -969,7 +1074,128 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
         parseErr = new Error('arguments were not valid JSON');
         args = {};
       }
+      const tool = toolIndex.get(name);
+      const canParallel = !parseErr &&
+        !!tool &&
+        PARALLEL_READONLY_TOOLS.has(name) &&
+        (!toolNeedsApproval(tool) || isPreApproved(conversation.user_id, conversation.id, name));
+      return { tc, name, args, parseErr, tool, canParallel };
+    });
 
+    const finalizeToolResult = (item, outcome) => {
+      const { tc, name, args } = item;
+      let { resultText, denied = null, cancelled = false, produced = null, toolMs = 0 } = outcome;
+      resultText = clampText(resultText);
+      const toolImg = extractToolImage(name, args, resultText);
+      if (!produced && toolImg) {
+        try {
+          const st = fs.statSync(toolImg.path);
+          const prod = {
+            path: toolImg.path,
+            name: path.basename(toolImg.path),
+            dir: false,
+            size: st.size,
+            mtime: st.mtime.toISOString()
+          };
+          producedFiles.push(prod);
+          roundFiles.push(prod);
+          addSeg({ t: 'f', i: roundFiles.length - 1 });
+          emit('file_created', { id: tc.id, ...prod });
+        } catch {}
+      }
+      for (const aud of extractToolAudioFiles(name, resultText)) {
+        if (!roundFiles.some((f) => f.path === aud.path)) {
+          producedFiles.push(aud);
+          roundFiles.push(aud);
+          addSeg({ t: 'f', i: roundFiles.length - 1 });
+          emit('file_created', { id: tc.id, ...aud });
+        }
+      }
+
+      // Reset stuck-loop tracking after a successful file mutation; otherwise detect identical repeats.
+      if (!denied && !cancelled && FILE_MUTATING_TOOLS.has(name) && !/^(Tool error|Error|Access denied):/i.test(resultText)) {
+        recentCallCounts.clear();
+      } else if (!denied && !cancelled && !LOOP_EXEMPT_TOOLS.has(name)) {
+        const resHash = crypto.createHash('sha1').update(resultText).digest('hex').slice(0, 12);
+        const sig = `${name}::${tc.function.arguments || '{}'}::${resHash}`;
+        const count = (recentCallCounts.get(sig) || 0) + 1;
+        recentCallCounts.set(sig, count);
+        if (count === 3) {
+          resultText += '\n\n[Loop warning: this exact tool call returned the same result 3 times. Try a different approach or explain the blocker instead of repeating it.]';
+        } else if (count >= 5) {
+          loopStopError = `Stopped: "${name}" repeated the exact same call and result ${count} times without progress.`;
+        }
+      }
+
+      const toolRow = msgInserter(db).run(conversation.id, 'tool', resultText, toolImg?.dataUrl || null, null, tc.id);
+      lastRoundMsgId = toolRow.lastInsertRowid;
+      setToolExtras(toolRow.lastInsertRowid, toolMs, cancelled);
+      messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
+      if (toolImg?.dataUrl) {
+        messages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: `[Screenshot from ${name}]` },
+            { type: 'image_url', image_url: { url: toolImg.dataUrl } }
+          ]
+        });
+      }
+      if (cancelled) emit('tool_cancelled', { id: tc.id, name, duration_ms: toolMs });
+      emit('tool_result', { id: tc.id, name, result: resultText, duration_ms: toolMs, cancelled });
+    };
+
+    for (let idx = 0; idx < parsedCalls.length; idx++) {
+      const item = parsedCalls[idx];
+      if (item.canParallel && idx + 1 < parsedCalls.length && parsedCalls[idx + 1].canParallel) {
+        const batch = [item];
+        while (idx + 1 < parsedCalls.length && parsedCalls[idx + 1].canParallel) {
+          idx++;
+          batch.push(parsedCalls[idx]);
+        }
+        if (turnCtx) {
+          turnCtx.activeToolCallId = null;
+          turnCtx.activeCallSignal = null;
+        }
+        const launched = batch.map((b) => {
+          const started = Date.now();
+          emit('tool_call', { id: b.tc.id, name: b.name, arguments: b.args, started_at: started });
+          addSeg({ t: 'tc', id: b.tc.id });
+          const callSignal = toolControl?.begin ? toolControl.begin(b.tc.id) : null;
+          return { item: b, started, callSignal };
+        });
+        const outcomes = await Promise.all(launched.map(async ({ item: b, started, callSignal }) => {
+          let resultText;
+          let cancelled = false;
+          try {
+            if (callSignal?.aborted) {
+              cancelled = true;
+              resultText = cancelledToolResult(b.name);
+            } else {
+              resultText = await callTool(b.name, b.args, undefined, callSignal);
+              if (callSignal?.aborted) {
+                cancelled = true;
+                resultText = cancelledToolResult(b.name);
+              }
+            }
+          } catch (e) {
+            if (e && (e.name === 'AbortError' || callSignal?.aborted)) {
+              cancelled = true;
+              resultText = cancelledToolResult(b.name);
+            } else {
+              resultText = `Tool error: ${e.message}`;
+            }
+          } finally {
+            toolControl?.end?.(b.tc.id);
+          }
+          return { resultText, denied: null, cancelled, produced: null, toolMs: Date.now() - started };
+        }));
+        for (let bIdx = 0; bIdx < batch.length; bIdx++) {
+          finalizeToolResult(batch[bIdx], outcomes[bIdx]);
+        }
+        continue;
+      }
+
+      const { tc, name, args, parseErr, tool } = item;
       const toolStartedAt = Date.now();
       emit('tool_call', { id: tc.id, name, arguments: args, started_at: toolStartedAt });
       addSeg({ t: 'tc', id: tc.id });
@@ -989,10 +1215,9 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
         else if (name === 'subagent__run_task' && firedSubagent) {
           resultText = 'Sub-agents must be executed one by one sequentially. The previous sub-agent has completed. Please review its summary and files edited before initiating the next task.';
         }
-        else if (!toolIndex.has(name)) resultText = unavailableToolResult(name);
+        else if (!tool) resultText = unavailableToolResult(name);
         else {
           if (name === 'subagent__run_task') firedSubagent = true;
-          const tool = toolIndex.get(name);
           const isQuestion = tool?.isInteractiveQuestion || name === 'ask_question' || name === 'AskUserQuestion' || name === 'ask_user_question';
           if (isQuestion) {
             try {
@@ -1036,6 +1261,7 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
                 resultText = cancelledToolResult(name);
               } else {
                 try {
+                  if (tool.annotations?.readOnlyHint !== true) roundRanNonReadOnly = true;
                   resultText = await callTool(name, args, undefined, callSignal);
                   if (callSignal?.aborted) { cancelled = true; resultText = cancelledToolResult(name); }
                   // A successful write leaves a file the user may want to keep.
@@ -1060,53 +1286,12 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
       } finally {
         toolControl?.end?.(tc.id);
       }
-      const toolMs = Date.now() - toolStartedAt;
-      resultText = clampText(resultText);
-      const toolImg = extractToolImage(name, args, resultText);
-      if (!produced && toolImg) {
-        try {
-          const st = fs.statSync(toolImg.path);
-          const prod = {
-            path: toolImg.path,
-            name: path.basename(toolImg.path),
-            dir: false,
-            size: st.size,
-            mtime: st.mtime.toISOString()
-          };
-          producedFiles.push(prod);
-          roundFiles.push(prod);
-          addSeg({ t: 'f', i: roundFiles.length - 1 });
-          emit('file_created', { id: tc.id, ...prod });
-        } catch {}
-      }
-      for (const aud of extractToolAudioFiles(name, resultText)) {
-        if (!roundFiles.some((f) => f.path === aud.path)) {
-          producedFiles.push(aud);
-          roundFiles.push(aud);
-          addSeg({ t: 'f', i: roundFiles.length - 1 });
-          emit('file_created', { id: tc.id, ...aud });
-        }
-      }
-      const toolRow = msgInserter(db).run(conversation.id, 'tool', resultText, toolImg?.dataUrl || null, null, tc.id);
-      lastRoundMsgId = toolRow.lastInsertRowid;
-      setToolExtras(toolRow.lastInsertRowid, toolMs, cancelled);
-      messages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
-      if (toolImg?.dataUrl) {
-        messages.push({
-          role: 'user',
-          content: [
-            { type: 'text', text: `[Screenshot from ${name}]` },
-            { type: 'image_url', image_url: { url: toolImg.dataUrl } }
-          ]
-        });
-      }
-      if (cancelled) emit('tool_cancelled', { id: tc.id, name, duration_ms: toolMs });
-      emit('tool_result', { id: tc.id, name, result: resultText, duration_ms: toolMs, cancelled });
+      finalizeToolResult(item, { resultText, denied, cancelled, produced, toolMs: Date.now() - toolStartedAt });
     }
     // A shell/MCP tool (curl, Invoke-WebRequest, an image server) may have
-    // written pictures we did not see as a producing tool. Fold them in so
-    // the preview gallery renders for downloaded images too.
-    {
+    // written pictures we did not see as a producing tool. Skip the recursive
+    // disk walk when the round only ran read-only tools.
+    if (roundRanNonReadOnly) {
       const known = new Set(roundFiles.map((f) => f.path));
       const root = conversation.workdir && String(conversation.workdir).trim()
         ? path.resolve(String(conversation.workdir).trim())
@@ -1127,6 +1312,12 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
       files: roundFiles.length ? JSON.stringify(roundFiles) : null
     });
     runObj?.markRoundPersisted?.(lastRoundMsgId);
+
+    if (loopStopError) {
+      finalContent = assistant.content || '';
+      finalError = loopStopError;
+      break;
+    }
 
     // Prune bulky write/edit payloads from completed tool calls in `messages`
     // so subsequent rounds do not resend whole files, keeping prefix stable for KV caching.

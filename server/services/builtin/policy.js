@@ -371,6 +371,21 @@ export function describeCall(qualifiedName, args) {
         detail: str(a.path),
         body: str(a.content).slice(0, 4000)
       };
+    case 'files__edit_file': {
+      const edits = Array.isArray(a.edits) && a.edits.length
+        ? a.edits
+        : [{ target: a.target, replacement: a.replacement }];
+      const body = edits.slice(0, 6).map((e, i) => {
+        const header = edits.length > 1 ? `--- Edit ${i + 1} ---\n` : '';
+        return `${header}- ${str(e?.target).slice(0, 600)}\n+ ${str(e?.replacement).slice(0, 600)}`;
+      }).join('\n\n') + (edits.length > 6 ? `\n\n… (+${edits.length - 6} more edit(s))` : '');
+      return {
+        kind: 'file',
+        title: edits.length > 1 ? `Edit a file (${edits.length} changes)` : 'Edit a file',
+        detail: str(a.path),
+        body: body.slice(0, 4000)
+      };
+    }
     case 'files__delete_path':
       return { kind: 'file', title: 'Delete from disk', detail: str(a.path) };
     case 'files__move_path':
@@ -405,19 +420,8 @@ export function describeCall(qualifiedName, args) {
     case 'windows__clipboard_set':
       return { kind: 'input', title: 'Replace the clipboard', detail: str(a.text).slice(0, 400) };
     case 'chrome__open':
-    case 'edge__open': {
-      const profile = str(a.profile).trim();
-      if (a.attach === true && profile) {
-        return { kind: 'browser', title: 'Open & attach signed-in browser profile', detail: str(a.url) || '(start page)', extra: `profile ${profile}` };
-      }
-      if (a.attach === true) {
-        return { kind: 'browser', title: 'Attach to running signed-in browser', detail: str(a.url) || '(current tabs)' };
-      }
-      if (profile) {
-        return { kind: 'browser', title: 'Open signed-in browser profile', detail: str(a.url) || '(start page)', extra: `profile ${profile}` };
-      }
+    case 'edge__open':
       return { kind: 'browser', title: 'Start the browser', detail: str(a.url) || '(no page)' };
-    }
     case 'chrome__navigate':
     case 'edge__navigate':
       return { kind: 'browser', title: 'Open a page', detail: str(a.url) };
@@ -438,11 +442,10 @@ export function describeCall(qualifiedName, args) {
       return { kind: 'browser', title: 'Close a tab', detail: str(a.page_id) || '(current tab)' };
     case 'chrome__upload_youtube_video': {
       const vis = str(a.visibility || 'private').toLowerCase() || 'private';
-      const prof = str(a.profile).trim();
       const extraParts = [
         `visibility: ${vis}`,
         a.save_as_draft ? 'draft only' : '',
-        prof ? `profile: ${prof}` : 'will prompt to select Chrome profile'
+        'Chrome (C:\\AI\\ChromeProfile)'
       ].filter(Boolean);
       return {
         kind: 'browser',
@@ -450,6 +453,21 @@ export function describeCall(qualifiedName, args) {
         detail: str(a.title) || str(a.path),
         extra: extraParts.join(' · '),
         body: a.path ? `File: ${str(a.path)}${a.description ? `\n\n${str(a.description).slice(0, 1000)}` : ''}` : ''
+      };
+    }
+    case 'chrome__ask_gemini': {
+      const files = Array.isArray(a.files) ? a.files : (a.files ? [a.files] : []);
+      const modelLabel = str(a.model).trim() || 'top model';
+      const extraParts = [
+        modelLabel,
+        files.length ? `${files.length} file(s)` : '',
+        'Chrome (C:\\AI\\ChromeProfile)'
+      ].filter(Boolean);
+      return {
+        kind: 'browser',
+        title: 'Ask Gemini in Chrome',
+        detail: str(a.prompt).slice(0, 400),
+        extra: extraParts.join(' · ')
       };
     }
     case 'qwen_image__generate_image':
@@ -593,6 +611,62 @@ export function describeCall(qualifiedName, args) {
         ].filter(Boolean).join(' · ')
       };
     }
+    case 'minimax_video__init_long_video': {
+      const parts = [];
+      if (a.size) parts.push(`size ${a.size}`);
+      parts.push(a.audio_continuation === false ? 'audio_continuation OFF' : `audio_continuation ON (${a.overlap_frames ?? 17}f)`);
+      if (a.ace_music?.enabled || a.ace_music === true) parts.push('ACE-Music V1 ON');
+      if (a.driving_audio) parts.push('driving_audio');
+      if (Array.isArray(a.reference_images) && a.reference_images.length) parts.push(`${a.reference_images.length} ref image(s)`);
+      if (Array.isArray(a.reference_audios) && a.reference_audios.length) parts.push(`${a.reference_audios.length} ref audio(s)`);
+      return {
+        kind: 'file',
+        title: 'Initialize long video plan (MiniMax H3)',
+        detail: str(a.title || 'Per-chat multi-segment long video (up to 10 min)'),
+        extra: parts.join(' · ')
+      };
+    }
+    case 'minimax_video__add_long_video_segment': {
+      const parts = [];
+      if (a.index != null) parts.push(`insert at #${a.index}`);
+      if (a.seconds != null) parts.push(`${a.seconds}s`);
+      if (a.cut_transition) parts.push('cut_transition');
+      if (Array.isArray(a.reference_images) && a.reference_images.length) parts.push(`${a.reference_images.length} ref image(s)`);
+      if (Array.isArray(a.reference_audios) && a.reference_audios.length) parts.push(`${a.reference_audios.length} ref audio(s)`);
+      if (a.negative_prompt) parts.push('custom negative_prompt');
+      return {
+        kind: 'file',
+        title: a.index != null ? `Insert long video segment at #${a.index}` : 'Add segment to long video',
+        detail: str(a.prompt).slice(0, 260),
+        extra: parts.join(' · ')
+      };
+    }
+    case 'minimax_video__view_long_video':
+      return {
+        kind: 'file',
+        title: a.index != null ? `View long video segment #${a.index}` : 'View long video plan',
+        detail: 'Inspect shared settings, segments, prompts, and references'
+      };
+    case 'minimax_video__edit_long_video':
+      return {
+        kind: 'file',
+        title: a.index != null ? `Edit long video segment #${a.index}` : 'Edit long video shared settings',
+        detail: a.prompt ? str(a.prompt).slice(0, 260) : (a.move_to != null ? `Move segment #${a.index} -> #${a.move_to}` : 'Update long video plan'),
+        extra: [a.seconds != null ? `${a.seconds}s` : '', a.ace_music?.enabled ? 'ACE-Music V1 ON' : ''].filter(Boolean).join(' · ')
+      };
+    case 'minimax_video__delete_long_video':
+      return {
+        kind: 'file',
+        title: a.all ? 'Delete long video plan' : (a.segments_only ? 'Clear all long video segments' : `Delete long video segment #${a.index ?? '?'}`),
+        detail: a.all ? 'Delete entire long video plan and segments' : (a.segments_only ? 'Remove all segments (keep shared settings)' : `Segment #${a.index ?? '?'}`)
+      };
+    case 'minimax_video__process_long_video':
+      return {
+        kind: 'file',
+        title: 'Process long video (MiniMax H3 /v1/long-videos)',
+        detail: str(a.path) || 'ai_videos/long-video-<timestamp>.mp4',
+        extra: 'Batched prompt encoding + resident DiT session'
+      };
     case 'qwen3_tts__list_voices':
       return { kind: 'file', title: 'List Qwen3-TTS voices and variants', detail: '' };
     case 'qwen3_tts__speak': {
@@ -777,6 +851,51 @@ export function describeCall(qualifiedName, args) {
         title: 'Assemble final video MP4',
         detail: str(a.path) || 'studio/final/<project>-final.mp4',
         extra: [a.bgm_asset_id || a.bgm_path ? 'with BGM mix' : '', a.reencode ? 'reencode' : ''].filter(Boolean).join(' · ')
+      };
+    case 'video_agent__init_long_video': {
+      const parts = [];
+      if (a.size) parts.push(`size ${a.size}`);
+      parts.push(a.audio_continuation === false ? 'audio_continuation OFF' : `audio_continuation ON (${a.overlap_frames ?? 17}f)`);
+      if (a.ace_music?.enabled || a.ace_music === true) parts.push('ACE-Music V1 ON');
+      if (a.driving_audio || a.driving_audio_asset_id) parts.push('driving_audio');
+      return {
+        kind: 'file',
+        title: 'Initialize Video Agent long video plan',
+        detail: str(a.title || 'studio/project.json long video (up to 10 min)'),
+        extra: parts.join(' · ')
+      };
+    }
+    case 'video_agent__add_long_video_segment':
+      return {
+        kind: 'file',
+        title: a.index != null ? `Insert Video Agent long video segment at #${a.index}` : 'Add segment to Video Agent long video',
+        detail: str(a.title || a.action_description || a.prompt).slice(0, 260),
+        extra: [a.seconds != null ? `${a.seconds}s` : '', a.cut_transition ? 'cut_transition' : ''].filter(Boolean).join(' · ')
+      };
+    case 'video_agent__view_long_video':
+      return {
+        kind: 'file',
+        title: a.index != null ? `View Video Agent long video segment #${a.index}` : 'View Video Agent long video plan',
+        detail: 'studio/project.json long_video'
+      };
+    case 'video_agent__edit_long_video':
+      return {
+        kind: 'file',
+        title: a.index != null ? `Edit Video Agent long video segment #${a.index}` : 'Edit Video Agent long video shared settings',
+        detail: str(a.title || a.action_description || a.prompt || 'Update project long_video').slice(0, 260)
+      };
+    case 'video_agent__delete_long_video':
+      return {
+        kind: 'file',
+        title: a.all ? 'Delete Video Agent long video plan' : (a.segments_only ? 'Clear Video Agent long video segments' : `Delete Video Agent long video segment #${a.index ?? '?'}`),
+        detail: 'studio/project.json long_video'
+      };
+    case 'video_agent__process_long_video':
+      return {
+        kind: 'file',
+        title: 'Process Video Agent long video (MiniMax H3)',
+        detail: str(a.path) || 'studio/final/<project>-long.mp4',
+        extra: a.upscale ? `SeedVR2 ${a.upscale_scale || 2}x upscale` : 'Dedicated /v1/long-videos pipeline'
       };
     default:
       return { kind: 'tool', title: `Run ${qualifiedName}`, detail: JSON.stringify(a, null, 2).slice(0, 2000) };

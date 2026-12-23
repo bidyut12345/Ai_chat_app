@@ -1,38 +1,38 @@
 /**
- * Upload a video to YouTube Studio through one of the user's real signed-in
- * Google Chrome profiles.
+ * Upload a video to YouTube Studio through Google Chrome using the dedicated
+ * user-data-dir (`C:\AI\ChromeProfile`).
  *
  * Security & privacy guarantees:
+ * - Never discovers, reads, opens, or attaches to existing Chrome user profiles.
  * - Never reads cookies, passwords, tokens, or email addresses from Chrome.
- * - Never launches `--remote-debugging-port` against the default User Data dir.
  * - Always validates video (and optional thumbnail) paths via `resolvePath()`
  *   when running inside a conversation policy context.
  * - Defaults visibility to `private` and `made_for_kids` to `false`.
- * - Never kills the user's Chrome process on completion, error, or cancellation.
+ * - Never kills the Chrome window on completion, error, or cancellation.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { PolicyError, resolvePath, hasPolicyContext } from './policy.js';
 import {
-  listBrowserProfiles,
-  resolveBrowserProfile,
-  checkRemoteDebuggingStatus,
-  openBrowserProfile,
-  attachBrowser,
-  getAttachedInfo,
-  listTargets,
+  DEFAULT_YOUTUBE_CHROME_USER_DATA_DIR,
+  resolveYoutubeChromeUserDataDir,
+  youtubeChromePort,
+  findBrowserExe,
+  findRunningBrowserPort,
+  ensureYoutubeChrome,
+  newTab,
   withPage,
   evaluate,
   waitForReady
 } from './cdp.js';
 
+export { DEFAULT_YOUTUBE_CHROME_USER_DATA_DIR, resolveYoutubeChromeUserDataDir };
 export const YOUTUBE_VISIBILITIES = ['private', 'unlisted', 'public'];
 const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const MAX_TITLE_CHARS = 100;
 const MAX_DESC_CHARS = 5000;
 const STUDIO_URL = 'https://studio.youtube.com/';
-const DEBUG_URL = 'chrome://inspect/#remote-debugging';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
@@ -65,13 +65,9 @@ async function sleepAbortable(ms, signal) {
 
 function defaultDriver() {
   return {
-    listBrowserProfiles: () => listBrowserProfiles('chrome'),
-    resolveBrowserProfile: (q) => resolveBrowserProfile('chrome', q),
-    checkRemoteDebuggingStatus: () => checkRemoteDebuggingStatus('chrome'),
-    openBrowserProfile: (profileDir, url) => openBrowserProfile('chrome', profileDir, url),
-    attachBrowser: () => attachBrowser('chrome'),
-    getAttachedInfo: () => getAttachedInfo('chrome'),
-    listTargets: (target) => listTargets(target),
+    studioUrl: STUDIO_URL,
+    ensureYoutubeChrome: (opts) => ensureYoutubeChrome(opts),
+    newTab: (target, url) => newTab(target, url),
     withPage: (target, pageId, fn) => withPage(target, pageId, fn),
     evaluate: (session, expr) => evaluate(session, expr),
     waitForReady: (session, timeoutMs) => waitForReady(session, timeoutMs)
@@ -148,67 +144,37 @@ export function normalizeTags(raw) {
   return out;
 }
 
-/** Return Chrome profiles + live remote debugging status for the UI / tool. */
-export async function getYoutubeProfilesStatus(driver = defaultDriver()) {
-  const info = driver.listBrowserProfiles();
-  const dbg = await driver.checkRemoteDebuggingStatus();
+/** Return status for the shared Chrome profile (`C:\AI\ChromeProfile`). */
+export async function getYoutubeChromeStatus() {
+  const userDataDir = resolveYoutubeChromeUserDataDir();
+  const chromeInstalled = Boolean(findBrowserExe('chrome'));
+  const live = await findRunningBrowserPort('chrome', userDataDir);
   return {
-    userDataDir: info.userDataDir,
-    customUserDataDir: info.customUserDataDir,
-    lastUsed: info.lastUsed,
-    profiles: info.profiles,
-    remoteDebugging: Boolean(dbg?.active),
-    remoteDebuggingStale: Boolean(dbg?.stale),
-    remoteDebuggingPort: dbg?.port || null,
-    attached: Boolean(info.attached),
-    attachedPort: info.attachedPort || null
+    browser: 'chrome',
+    browserLabel: 'Google Chrome',
+    userDataDir,
+    profileExists: fs.existsSync(userDataDir),
+    chromeInstalled,
+    running: Boolean(live),
+    port: live?.port || youtubeChromePort()
   };
 }
 
-/** Parse a user's interactive profile picker answer like "Work (Profile 8)" back into a profile selector. */
-export function extractProfileChoice(rawAnswer, profiles = []) {
-  const ans = str(rawAnswer).trim();
-  if (!ans) return '';
-  // Match exact "Name (Dir)" label produced by buildProfileQuestion().
-  for (const p of profiles) {
-    const label = `${p.name} (${p.dir})`;
-    if (ans.toLowerCase() === label.toLowerCase()) return p.dir;
+/** Launch or reuse Chrome (`C:\AI\ChromeProfile`) and open YouTube Studio for sign-in / review. */
+export async function openYoutubeChromeStudio(driver = null) {
+  const drv = driver || defaultDriver();
+  const url = drv.studioUrl || STUDIO_URL;
+  const info = await drv.ensureYoutubeChrome({ url });
+  if (info.reused) {
+    await drv.newTab(info.port, url);
   }
-  const parenMatch = /\(([^()]+)\)\s*$/.exec(ans);
-  if (parenMatch) {
-    const inside = parenMatch[1].trim();
-    const hit = profiles.find((p) => p.dir.toLowerCase() === inside.toLowerCase());
-    if (hit) return hit.dir;
-  }
-  return ans;
-}
-
-/** Build the interactive `ask_question` payload listing Chrome profiles (never leaks emails). */
-export function buildProfileQuestion(profiles, { videoName = '', visibility = 'private' } = {}) {
-  const options = profiles.map((p) => {
-    const parts = [p.signedIn ? 'Signed in' : 'Not signed in'];
-    if (p.lastUsed) parts.push('last used');
-    return {
-      label: `${p.name} (${p.dir})`,
-      description: parts.join(' · ')
-    };
-  });
-  const detail = videoName ? ` to upload "${videoName}" (${visibility})` : ' for YouTube upload';
-  return [
-    {
-      id: 'youtube_chrome_profile',
-      header: 'Select Chrome Profile',
-      question: `Which signed-in Chrome profile should be used${detail}?`,
-      options,
-      multiSelect: false
-    }
-  ];
-}
-
-/** Open Chrome's remote debugging page or YouTube Studio in a chosen real profile. */
-export function openChromeForYoutube(profileQuery, target = 'debug', driver = defaultDriver()) {
-  const url = target === 'studio' ? STUDIO_URL : DEBUG_URL;
-  return driver.openBrowserProfile(profileQuery, url);
+  return {
+    ok: true,
+    browser: 'chrome',
+    userDataDir: info.userDataDir,
+    port: info.port,
+    url
+  };
 }
 
 /* ─────────────────── Shadow-DOM helpers run inside YouTube Studio ─────────────────── */
@@ -217,6 +183,7 @@ const SHADOW_HELPERS_JS = `
   const _allEls = (root = document, out = [], seen = new Set()) => {
     if (!root || seen.has(root)) return out;
     seen.add(root);
+    if (root.shadowRoot) _allEls(root.shadowRoot, out, seen);
     const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
     for (const el of nodes) {
       out.push(el);
@@ -232,7 +199,7 @@ const SHADOW_HELPERS_JS = `
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  const _queryShadow = (selectors, root = document) => {
+  const _queryShadowAny = (selectors, root = document) => {
     const els = _allEls(root);
     for (const sel of selectors) {
       for (const el of els) {
@@ -240,6 +207,23 @@ const SHADOW_HELPERS_JS = `
       }
     }
     return null;
+  };
+  const _queryShadow = (selectors, root = document) => {
+    const els = _allEls(root);
+    for (const sel of selectors) {
+      for (const el of els) {
+        if (!_isVisible(el)) continue;
+        try { if (el.matches && el.matches(sel)) return el; } catch {}
+      }
+    }
+    return null;
+  };
+  const _dialogRoot = () => {
+    return _queryShadow([
+      'ytcp-uploads-dialog',
+      'tp-yt-paper-dialog#dialog',
+      'tp-yt-paper-dialog[aria-modal="true"]'
+    ]) || document;
   };
   const _findByText = (texts, tagSelectors, root = document) => {
     const wants = texts.map(_norm);
@@ -258,13 +242,39 @@ const SHADOW_HELPERS_JS = `
     }
     return null;
   };
+  const _isBtnEnabled = (btn) => {
+    if (!btn || !_isVisible(btn)) return false;
+    if (btn.disabled || btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true') return false;
+    const inner = btn.shadowRoot?.querySelector('button, [role=button]') || btn.querySelector?.('button, [role=button]');
+    if (inner && (inner.disabled || inner.hasAttribute('disabled') || inner.getAttribute('aria-disabled') === 'true')) return false;
+    return true;
+  };
+  const _clickEl = (el) => {
+    if (!el) return null;
+    el.scrollIntoView?.({ block: 'center', inline: 'center' });
+    const inner =
+      el.shadowRoot?.querySelector('button, [role=button], #radioContainer, #offRadio') ||
+      el.querySelector?.('button, [role=button], #radioContainer, #offRadio');
+    const target = (inner && _isVisible(inner)) ? inner : el;
+    target.focus?.();
+    target.click();
+    const r = target.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+  };
+  const _isRadioChecked = (el) => {
+    if (!el) return false;
+    if (el.checked === true || el.hasAttribute('checked') || el.getAttribute('aria-checked') === 'true') return true;
+    const inner = el.shadowRoot?.querySelector('input[type=radio], [role=radio]') || el.querySelector?.('input[type=radio], [role=radio]');
+    return !!(inner && (inner.checked === true || inner.getAttribute('aria-checked') === 'true'));
+  };
 `;
 
 function findFileInputExpr(kind = 'video') {
   if (kind === 'thumbnail') {
     return `(() => {
       ${SHADOW_HELPERS_JS}
-      const els = _allEls(document);
+      const root = _dialogRoot();
+      const els = _allEls(root);
       for (const el of els) {
         if (el.tagName !== 'INPUT' || el.type !== 'file') continue;
         const accept = (el.getAttribute('accept') || '').toLowerCase();
@@ -310,11 +320,21 @@ async function setFileInputViaCdp(session, kind, filePath) {
   }
 }
 
-async function waitForPageState(driver, session, checkFnExpr, { timeoutMs = 20000, intervalMs = 400, signal } = {}) {
+/** Dispatch a real browser mouse click at viewport coordinates (triggers Polymer tap/gesture handlers). */
+async function cdpClickPoint(session, pt) {
+  if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y) || pt.width <= 0 || pt.height <= 0) return false;
+  const base = { x: Math.round(pt.x), y: Math.round(pt.y), button: 'left', clickCount: 1 };
+  await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: base.x, y: base.y }, 5000).catch(() => {});
+  await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...base }, 5000).catch(() => {});
+  await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...base }, 5000).catch(() => {});
+  return true;
+}
+
+async function waitForPageState(drv, session, checkFnExpr, { timeoutMs = 20000, intervalMs = 400, signal } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     checkAborted(signal);
-    const val = await driver.evaluate(session, checkFnExpr).catch(() => null);
+    const val = await drv.evaluate(session, checkFnExpr).catch(() => null);
     if (val) return val;
     await sleepAbortable(intervalMs, signal);
   }
@@ -322,7 +342,52 @@ async function waitForPageState(driver, session, checkFnExpr, { timeoutMs = 2000
 }
 
 /**
- * Execute the full YouTube Studio upload flow via CDP.
+ * Click a radio button inside the YouTube Studio dialog and verify it actually
+ * became checked (retrying with real CDP mouse click if Polymer ignored `.click()`).
+ */
+async function selectStudioRadio(drv, session, { selectors, textFallback, signal }) {
+  const findAndClickExpr = `(() => {
+    ${SHADOW_HELPERS_JS}
+    const root = _dialogRoot();
+    const el =
+      _queryShadow(${JSON.stringify(selectors)}, root) ||
+      _findByText(${JSON.stringify(textFallback)}, ['tp-yt-paper-radio-button', 'label', '[role=radio]'], root);
+    if (!el) return { found: false, checked: false };
+    if (_isRadioChecked(el)) return { found: true, checked: true };
+    const pt = _clickEl(el);
+    return { found: true, checked: _isRadioChecked(el), pt };
+  })()`;
+
+  const checkOnlyExpr = `(() => {
+    ${SHADOW_HELPERS_JS}
+    const root = _dialogRoot();
+    const el =
+      _queryShadow(${JSON.stringify(selectors)}, root) ||
+      _findByText(${JSON.stringify(textFallback)}, ['tp-yt-paper-radio-button', 'label', '[role=radio]'], root);
+    if (!el) return { found: false, checked: false };
+    const r = el.getBoundingClientRect();
+    return { found: true, checked: _isRadioChecked(el), pt: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height } };
+  })()`;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    checkAborted(signal);
+    const res = await drv.evaluate(session, findAndClickExpr).catch(() => ({ found: false, checked: false }));
+    if (res?.checked) return true;
+    await sleepAbortable(250, signal);
+    const after = await drv.evaluate(session, checkOnlyExpr).catch(() => ({ found: false, checked: false }));
+    if (after?.checked) return true;
+    if (after?.pt || res?.pt) {
+      await cdpClickPoint(session, after?.pt || res?.pt);
+      await sleepAbortable(300, signal);
+      const afterCdp = await drv.evaluate(session, checkOnlyExpr).catch(() => ({ found: false, checked: false }));
+      if (afterCdp?.checked) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Execute the full YouTube Studio upload flow via Chrome (`C:\AI\ChromeProfile`).
  *
  * `onProgress({ phase, progress, status })` receives live updates for the UI.
  */
@@ -336,10 +401,19 @@ export async function uploadVideoToYoutube({
   visibility = 'private',
   madeForKids = false,
   saveAsDraft = false,
+  confirmTimeoutMs = 30000,
   onProgress = () => {},
   signal,
-  driver = defaultDriver()
+  driver = null
 } = {}) {
+  if (str(profile).trim()) {
+    throw new PolicyError(
+      `Existing Chrome user profiles cannot be used. YouTube uploads always use ${resolveYoutubeChromeUserDataDir()}.`
+    );
+  }
+
+  const drv = driver || defaultDriver();
+  const studioUrl = drv.studioUrl || STUDIO_URL;
   const emit = (phase, progress, status) => {
     try { onProgress({ phase, progress, status }); } catch { /* ignore */ }
   };
@@ -354,78 +428,28 @@ export async function uploadVideoToYoutube({
   const isKids = madeForKids === true;
   const draftOnly = saveAsDraft === true;
 
-  if (!str(profile).trim()) {
-    throw new PolicyError('A Chrome profile must be selected before uploading to YouTube.');
-  }
-  const { profile: chosen } = driver.resolveBrowserProfile(profile);
-
-  emit('checking', 5, `Checking Chrome remote debugging for profile "${chosen.name}" (${chosen.dir})…`);
-  const dbg = await driver.checkRemoteDebuggingStatus();
-  if (!dbg?.active) {
-    try {
-      driver.openBrowserProfile(chosen.dir, DEBUG_URL);
-    } catch { /* ignore launch errors and still report instructions */ }
-    if (dbg?.stale) {
-      throw new PolicyError(
-        `Chrome remote debugging is not reachable (stale DevToolsActivePort ${dbg.port}). ` +
-          'Close all Chrome windows, reopen Chrome normally (without --remote-debugging-port on the default User Data dir), ' +
-          `enable remote debugging at ${DEBUG_URL}, then retry the upload.`
-      );
-    }
-    throw new PolicyError(
-      `Remote debugging is not enabled in Chrome. Opened ${DEBUG_URL} in profile "${chosen.name}" (${chosen.dir}). ` +
-        'Enable remote debugging there, then retry the upload and click Allow when Chrome prompts.'
-    );
-  }
+  emit('launching', 8, `Starting Chrome with profile directory ${resolveYoutubeChromeUserDataDir()}…`);
+  const chromeInfo = await drv.ensureYoutubeChrome({ url: studioUrl });
+  const userDataDir = chromeInfo.userDataDir || resolveYoutubeChromeUserDataDir();
 
   checkAborted(signal);
-  emit('attaching', 10, 'Connecting to Chrome (click Allow if Chrome prompts for remote debugging)…');
-  const attachedInfo = await driver.attachBrowser();
+  emit('opening_studio', 18, 'Opening YouTube Studio…');
+  const tab = await drv.newTab(chromeInfo.port, studioUrl);
 
-  checkAborted(signal);
-  emit('opening_profile', 18, `Opening YouTube Studio in profile "${chosen.name}" (${chosen.dir})…`);
-  const beforeTargets = await driver.listTargets(attachedInfo).catch(() => []);
-  const beforeIds = new Set(beforeTargets.map((t) => t.id));
-  driver.openBrowserProfile(chosen.dir, STUDIO_URL);
-
-  // Wait for the newly launched YouTube Studio (or Google sign-in) tab in the selected profile.
-  let targetTab = null;
-  const tabDeadline = Date.now() + 12000;
-  while (Date.now() < tabDeadline && !targetTab) {
-    checkAborted(signal);
-    const targets = await driver.listTargets(attachedInfo).catch(() => []);
-    const pages = targets.filter((t) => t.type === 'page');
-    targetTab =
-      pages.find((t) => !beforeIds.has(t.id) && /studio\.youtube\.com|accounts\.google\.com/i.test(t.url || '')) ||
-      pages.find((t) => !beforeIds.has(t.id) && /^https?:/i.test(t.url || '')) ||
-      pages.find((t) => !beforeIds.has(t.id));
-    if (!targetTab) await sleepAbortable(350, signal);
-  }
-  if (!targetTab) {
-    const targets = await driver.listTargets(attachedInfo).catch(() => []);
-    targetTab = targets.find((t) => t.type === 'page' && /studio\.youtube\.com/i.test(t.url || '')) || null;
-  }
-  if (!targetTab) {
-    throw new PolicyError(
-      `Could not find the YouTube Studio tab after opening profile "${chosen.name}" (${chosen.dir}). ` +
-        'Make sure Chrome opened the window and try again.'
-    );
-  }
-
-  return driver.withPage(attachedInfo, targetTab.id, async (session) => {
+  return drv.withPage(chromeInfo.port, tab.id, async (session) => {
     checkAborted(signal);
     emit('loading_studio', 25, 'Waiting for YouTube Studio to load…');
-    await driver.waitForReady(session, 20000).catch(() => {});
+    await drv.waitForReady(session, 20000).catch(() => {});
 
     // Check sign-in / channel state.
     const pageInfo = await waitForPageState(
-      driver,
+      drv,
       session,
       `(() => {
         const href = String(location.href || '');
         const text = String(document.body?.innerText || '').slice(0, 4000);
         if (/accounts\\.google\\.com|ServiceLogin/i.test(href)) return { state: 'signin', url: href };
-        if (/studio\\.youtube\\.com/i.test(href) && (document.readyState === 'complete' || text.length > 40)) {
+        if (/studio\\.youtube\\.com|127\\.0\\.0\\.1|localhost/i.test(href) && (document.readyState === 'complete' || text.length > 40)) {
           return { state: 'studio', url: href, title: document.title || '', hasCreateChannel: /create a channel/i.test(text) };
         }
         return null;
@@ -435,13 +459,13 @@ export async function uploadVideoToYoutube({
 
     if (pageInfo?.state === 'signin') {
       throw new PolicyError(
-        `Profile "${chosen.name}" (${chosen.dir}) is not signed in to YouTube Studio (Google sign-in page shown). ` +
+        `Chrome (${userDataDir}) is not signed in to YouTube Studio (Google sign-in page shown). ` +
           'Please sign in directly in that Chrome window (never share your password here), then retry.'
       );
     }
     if (pageInfo?.hasCreateChannel) {
       throw new PolicyError(
-        `Profile "${chosen.name}" (${chosen.dir}) does not have a YouTube channel yet ("Create a channel" screen shown). ` +
+        `Chrome (${userDataDir}) does not have a YouTube channel yet ("Create a channel" screen shown). ` +
           'Create or select a channel in Chrome, then retry.'
       );
     }
@@ -449,9 +473,9 @@ export async function uploadVideoToYoutube({
     // Open the upload dialog if the file input isn't already present.
     checkAborted(signal);
     emit('opening_upload', 35, 'Opening YouTube Studio upload dialog…');
-    let hasInput = await driver.evaluate(session, `!!(${findFileInputExpr('video')})`).catch(() => false);
+    let hasInput = await drv.evaluate(session, `!!(${findFileInputExpr('video')})`).catch(() => false);
     if (!hasInput) {
-      const clickedCreate = await driver.evaluate(
+      const clickedCreate = await drv.evaluate(
         session,
         `(() => {
           ${SHADOW_HELPERS_JS}
@@ -459,7 +483,7 @@ export async function uploadVideoToYoutube({
             _queryShadow(['#upload-icon', 'ytcp-icon-button#upload-icon', '#create-icon', 'ytcp-button#create-icon']) ||
             _findByText(['upload videos', 'create'], ['button', 'ytcp-button', '[role=button]', 'a']);
           if (!btn) return { ok: false };
-          btn.click();
+          _clickEl(btn);
           return { ok: true, label: _norm(btn.innerText || btn.getAttribute('aria-label') || btn.id) };
         })()`
       ).catch(() => ({ ok: false }));
@@ -467,9 +491,9 @@ export async function uploadVideoToYoutube({
       if (clickedCreate?.ok) {
         await sleepAbortable(700, signal);
         // If "Create" opened a menu, click "Upload videos".
-        hasInput = await driver.evaluate(session, `!!(${findFileInputExpr('video')})`).catch(() => false);
+        hasInput = await drv.evaluate(session, `!!(${findFileInputExpr('video')})`).catch(() => false);
         if (!hasInput) {
-          await driver.evaluate(
+          await drv.evaluate(
             session,
             `(() => {
               ${SHADOW_HELPERS_JS}
@@ -477,14 +501,14 @@ export async function uploadVideoToYoutube({
                 _queryShadow(['#text-item-0', 'tp-yt-paper-item#text-item-0']) ||
                 _findByText(['upload videos', 'upload video'], ['tp-yt-paper-item', '[role=menuitem]', 'a', 'button', 'div']);
               if (!item) return false;
-              item.click();
+              _clickEl(item);
               return true;
             })()`
           ).catch(() => false);
         }
       }
       hasInput = await waitForPageState(
-        driver,
+        drv,
         session,
         `!!(${findFileInputExpr('video')})`,
         { timeoutMs: 15000, intervalMs: 400, signal }
@@ -500,26 +524,30 @@ export async function uploadVideoToYoutube({
 
     // Attach the video file directly via CDP DOM.setFileInputFiles.
     checkAborted(signal);
-    emit('uploading_file', 48, `Selecting video file "${video.name}"…`);
+    emit('uploading_file', 45, `Selecting video file "${video.name}"…`);
     const attachedFile = await setFileInputViaCdp(session, 'video', video.path);
     if (!attachedFile) {
       throw new PolicyError('Failed to set the video file on YouTube Studio\'s upload input.');
     }
 
     // Wait for the Details step to appear.
-    emit('filling_details', 60, 'Waiting for video details form…');
+    emit('filling_details', 54, 'Waiting for video details form…');
     const detailsReady = await waitForPageState(
-      driver,
+      drv,
       session,
       `(() => {
         ${SHADOW_HELPERS_JS}
-        return !!_queryShadow([
+        const root = _dialogRoot();
+        const el = _queryShadowAny([
           '#title-textarea #textbox',
           'ytcp-social-suggestions-textbox#title-textarea #textbox',
           'ytcp-mention-textbox[label*="Title"] #textbox',
           '#textbox[aria-label*="title" i]',
           'input[name="title"]'
-        ]);
+        ], root);
+        if (!el) return false;
+        const st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
       })()`,
       { timeoutMs: 30000, intervalMs: 500, signal }
     );
@@ -529,18 +557,19 @@ export async function uploadVideoToYoutube({
 
     // Fill Title.
     checkAborted(signal);
-    emit('filling_details', 66, `Setting title: "${finalTitle}"…`);
-    const titleOk = await driver.evaluate(
+    emit('filling_details', 60, `Setting title: "${finalTitle}"…`);
+    const titleOk = await drv.evaluate(
       session,
       `(() => {
         ${SHADOW_HELPERS_JS}
-        const el = _queryShadow([
+        const root = _dialogRoot();
+        const el = _queryShadowAny([
           '#title-textarea #textbox',
           'ytcp-social-suggestions-textbox#title-textarea #textbox',
           'ytcp-mention-textbox[label*="Title"] #textbox',
           '#textbox[aria-label*="title" i]',
           'input[name="title"]'
-        ]);
+        ], root);
         if (!el) return false;
         const val = ${JSON.stringify(finalTitle)};
         el.focus();
@@ -568,18 +597,19 @@ export async function uploadVideoToYoutube({
     // Fill Description (if provided).
     if (finalDesc) {
       checkAborted(signal);
-      emit('filling_details', 70, 'Setting video description…');
-      await driver.evaluate(
+      emit('filling_details', 64, 'Setting video description…');
+      await drv.evaluate(
         session,
         `(() => {
           ${SHADOW_HELPERS_JS}
-          const el = _queryShadow([
+          const root = _dialogRoot();
+          const el = _queryShadowAny([
             '#description-textarea #textbox',
             'ytcp-social-suggestions-textbox#description-textarea #textbox',
             'ytcp-mention-textbox[label*="Description"] #textbox',
             '#textbox[aria-label*="Tell viewers" i]',
             'textarea[name="description"]'
-          ]);
+          ], root);
           if (!el) return false;
           const val = ${JSON.stringify(finalDesc)};
           el.focus();
@@ -607,55 +637,55 @@ export async function uploadVideoToYoutube({
     // Optional thumbnail upload.
     if (thumbnail) {
       checkAborted(signal);
-      emit('uploading_thumbnail', 73, `Setting custom thumbnail "${thumbnail.name}"…`);
+      emit('uploading_thumbnail', 67, `Setting custom thumbnail "${thumbnail.name}"…`);
       await setFileInputViaCdp(session, 'thumbnail', thumbnail.path).catch(() => false);
     }
 
-    // Select Audience ("made for kids").
+    // Select Audience ("made for kids") and verify it became checked.
     checkAborted(signal);
-    emit('filling_details', 76, isKids ? 'Setting audience: Made for kids…' : 'Setting audience: Not made for kids…');
+    emit('filling_details', 70, isKids ? 'Setting audience: Made for kids…' : 'Setting audience: Not made for kids…');
     const radioName = isKids ? 'VIDEO_MADE_FOR_KIDS_MFK' : 'VIDEO_MADE_FOR_KIDS_NOT_MFK';
     const kidsLabel = isKids ? "yes, it's made for kids" : "no, it's not made for kids";
-    await driver.evaluate(
-      session,
-      `(() => {
-        ${SHADOW_HELPERS_JS}
-        const el =
-          _queryShadow(['tp-yt-paper-radio-button[name="${radioName}"]', 'input[name="madeForKids"][value="${isKids ? 'yes' : 'no'}"]']) ||
-          _findByText([${JSON.stringify(kidsLabel)}], ['tp-yt-paper-radio-button', 'label', '[role=radio]']);
-        if (!el) return false;
-        el.scrollIntoView?.({ block: 'center' });
-        el.click();
-        return true;
-      })()`
-    ).catch(() => false);
+    const audienceSet = await selectStudioRadio(drv, session, {
+      selectors: [
+        `tp-yt-paper-radio-button[name="${radioName}"]`,
+        `input[name="madeForKids"][value="${isKids ? 'yes' : 'no'}"]`
+      ],
+      textFallback: [kidsLabel],
+      signal
+    });
+    if (!audienceSet) {
+      throw new PolicyError('Could not select the required Audience ("Made for kids") option in YouTube Studio.');
+    }
 
     // Optional tags (inside "Show more").
     if (finalTags.length) {
       checkAborted(signal);
-      emit('filling_details', 79, `Adding ${finalTags.length} tag(s)…`);
-      await driver.evaluate(
+      emit('filling_details', 73, `Adding ${finalTags.length} tag(s)…`);
+      await drv.evaluate(
         session,
         `(() => {
           ${SHADOW_HELPERS_JS}
+          const root = _dialogRoot();
           const more =
-            _queryShadow(['#toggle-button']) ||
-            _findByText(['show more'], ['button', 'ytcp-button', '[role=button]']);
-          if (more && /show more/i.test(more.innerText || more.textContent || '')) more.click();
+            _queryShadow(['#toggle-button'], root) ||
+            _findByText(['show more'], ['button', 'ytcp-button', '[role=button]'], root);
+          if (more && /show more/i.test(more.innerText || more.textContent || '')) _clickEl(more);
           return true;
         })()`
       ).catch(() => false);
       await sleepAbortable(350, signal);
-      await driver.evaluate(
+      await drv.evaluate(
         session,
         `(() => {
           ${SHADOW_HELPERS_JS}
+          const root = _dialogRoot();
           const inp = _queryShadow([
             'input[aria-label*="Tags" i]',
             'input[placeholder*="Add tag" i]',
             '#tags-container input#text-input',
             'ytcp-form-input-container#tags-container input'
-          ]);
+          ], root);
           if (!inp) return false;
           const tags = ${JSON.stringify(finalTags)};
           inp.scrollIntoView?.({ block: 'center' });
@@ -676,82 +706,122 @@ export async function uploadVideoToYoutube({
     const visRadioName = finalVis.toUpperCase();
     const isVisStepExpr = `(() => {
       ${SHADOW_HELPERS_JS}
+      const root = _dialogRoot();
       const el = _queryShadow([
         'tp-yt-paper-radio-button[name="${visRadioName}"]',
         'input[name="visibility"][value="${finalVis}"]'
-      ]);
+      ], root);
       return _isVisible(el);
     })()`;
 
-    emit('advancing', 84, 'Advancing to Visibility step…');
-    for (let step = 0; step < 5; step++) {
+    emit('advancing', 77, 'Advancing to Visibility step…');
+    for (let step = 0; step < 8; step++) {
       checkAborted(signal);
-      if (await driver.evaluate(session, isVisStepExpr).catch(() => false)) break;
-      const clickedNext = await driver.evaluate(
+      if (await drv.evaluate(session, isVisStepExpr).catch(() => false)) break;
+      const clickedNext = await drv.evaluate(
         session,
         `(() => {
           ${SHADOW_HELPERS_JS}
+          const root = _dialogRoot();
           const btn =
-            _queryShadow(['#next-button', 'ytcp-button#next-button']) ||
-            _findByText(['next'], ['button', 'ytcp-button', '[role=button]']);
-          if (!btn || btn.disabled || btn.getAttribute('disabled') !== null) return false;
-          btn.click();
-          return true;
+            _queryShadow(['#next-button', 'ytcp-button#next-button'], root) ||
+            _findByText(['next'], ['button', 'ytcp-button', '[role=button]'], root);
+          if (!_isBtnEnabled(btn)) return { ok: false };
+          const pt = _clickEl(btn);
+          return { ok: true, pt };
         })()`
-      ).catch(() => false);
-      if (!clickedNext) {
+      ).catch(() => ({ ok: false }));
+      if (!clickedNext?.ok) {
         await sleepAbortable(600, signal);
         continue;
       }
       await sleepAbortable(600, signal);
     }
 
-    const visReady = await waitForPageState(driver, session, isVisStepExpr, { timeoutMs: 12000, intervalMs: 400, signal });
+    const visReady = await waitForPageState(drv, session, isVisStepExpr, { timeoutMs: 15000, intervalMs: 400, signal });
     if (!visReady) {
       throw new PolicyError('Could not reach the Visibility step in YouTube Studio.');
     }
 
-    // Select Visibility (defaults to PRIVATE).
+    // Make sure the outer "Save or publish" radio container (when present) is active, then select Visibility and verify!
     checkAborted(signal);
-    emit('setting_visibility', 90, `Setting visibility to ${finalVis}…`);
-    await driver.evaluate(
-      session,
-      `(() => {
-        ${SHADOW_HELPERS_JS}
-        const el =
-          _queryShadow(['tp-yt-paper-radio-button[name="${visRadioName}"]', 'input[name="visibility"][value="${finalVis}"]']) ||
-          _findByText([${JSON.stringify(finalVis)}], ['tp-yt-paper-radio-button', 'label', '[role=radio]']);
-        if (!el) return false;
-        el.scrollIntoView?.({ block: 'center' });
-        el.click();
-        return true;
-      })()`
-    );
+    emit('setting_visibility', 82, `Setting visibility to ${finalVis}…`);
+    await selectStudioRadio(drv, session, {
+      selectors: ['tp-yt-paper-radio-button[name="FIRST_CONTAINER"]'],
+      textFallback: ['save or publish'],
+      signal
+    }).catch(() => false);
 
-    const readLinksExpr = `(() => {
+    const visSelected = await selectStudioRadio(drv, session, {
+      selectors: [
+        `tp-yt-paper-radio-button[name="${visRadioName}"]`,
+        `input[name="visibility"][value="${finalVis}"]`
+      ],
+      textFallback: [finalVis],
+      signal
+    });
+    if (!visSelected) {
+      throw new PolicyError(`Could not select visibility "${finalVis}" in YouTube Studio.`);
+    }
+
+    // Scope URL extraction strictly to the upload / share dialog and NEVER match
+    // unrelated `youtube.com/watch?v=` help/tutorial links or background dashboard videos.
+    const readDialogLinksExpr = `(() => {
       ${SHADOW_HELPERS_JS}
-      const links = _allEls(document)
-        .filter((el) => el.tagName === 'A' && el.href)
-        .map((el) => el.href);
-      const videoUrl =
-        links.find((h) => /youtu\\.be\\/[A-Za-z0-9_-]{6,}/i.test(h)) ||
-        links.find((h) => /youtube\\.com\\/watch\\?v=[A-Za-z0-9_-]{6,}/i.test(h)) ||
-        '';
-      const studioUrl =
-        links.find((h) => /studio\\.youtube\\.com\\/video\\/[A-Za-z0-9_-]{6,}/i.test(h)) ||
-        location.href ||
-        '';
-      return { videoUrl, studioUrl };
+      const dialogs = [];
+      for (const sel of [
+        'ytcp-video-share-dialog',
+        'ytcp-uploads-still-processing-dialog',
+        'ytcp-uploads-dialog',
+        'tp-yt-paper-dialog#dialog',
+        'tp-yt-paper-dialog[aria-modal="true"]'
+      ]) {
+        const d = _queryShadow([sel]);
+        if (d) dialogs.push(d);
+      }
+      if (!dialogs.length) return { videoUrl: '', studioUrl: '', videoId: '' };
+
+      const extractVideoId = (url) => {
+        const m = /(?:youtu\\.be\\/|youtube\\.com\\/shorts\\/)([A-Za-z0-9_-]{11})(?:[/?#]|$)/i.exec(String(url || ''));
+        return m ? m[1] : '';
+      };
+
+      const preferredHrefs = [];
+      const dialogHrefs = [];
+      for (const dlg of dialogs) {
+        const infoRoots = _allEls(dlg).filter((el) =>
+          el.matches?.('ytcp-video-info, .video-url-fadeable, ytcp-video-share-dialog, #share-url')
+        );
+        for (const ir of infoRoots) {
+          if (ir.tagName === 'A' && ir.href) preferredHrefs.push(ir.href);
+          for (const el of _allEls(ir)) {
+            if (el.tagName === 'A' && el.href) preferredHrefs.push(el.href);
+          }
+        }
+        for (const el of _allEls(dlg)) {
+          if (el.tagName === 'A' && el.href) dialogHrefs.push(el.href);
+        }
+      }
+
+      const pickVideoUrl = (list) => list.find((h) => Boolean(extractVideoId(h))) || '';
+      const videoUrl = pickVideoUrl(preferredHrefs) || pickVideoUrl(dialogHrefs) || '';
+      const videoId = extractVideoId(videoUrl);
+      const studioUrl = videoId
+        ? ('https://studio.youtube.com/video/' + videoId + '/edit')
+        : '';
+      return { videoUrl, studioUrl, videoId };
     })()`;
 
-    let links = await driver.evaluate(session, readLinksExpr).catch(() => ({ videoUrl: '', studioUrl: '' }));
+    let links = await drv.evaluate(session, readDialogLinksExpr).catch(() => ({ videoUrl: '', studioUrl: '', videoId: '' }));
 
     if (draftOnly) {
       emit('done', 100, 'Prepared as draft in YouTube Studio (not saved/published).');
       return {
         ok: true,
         status: 'draft',
-        profile: chosen,
+        browser: 'chrome',
+        browserLabel: 'Google Chrome',
+        userDataDir,
         video,
         title: finalTitle,
         visibility: finalVis,
@@ -761,34 +831,131 @@ export async function uploadVideoToYoutube({
       };
     }
 
-    // Wait briefly until Save/Publish button is enabled, then click it.
+    // Wait for the raw file upload ("Uploading X%") to finish before clicking Save,
+    // otherwise closing/navigating early or clicking while disabled leaves the video in Draft.
     checkAborted(signal);
-    emit('saving', 94, `Saving video as ${finalVis}…`);
-    const canSave = await waitForPageState(
-      driver,
-      session,
-      `(() => {
-        ${SHADOW_HELPERS_JS}
-        const btn =
-          _queryShadow(['#done-button', 'ytcp-button#done-button']) ||
-          _findByText(['save', 'publish'], ['button', 'ytcp-button', '[role=button]']);
-        if (!btn || btn.disabled || btn.getAttribute('disabled') !== null) return false;
-        btn.click();
-        return true;
-      })()`,
-      { timeoutMs: 30000, intervalMs: 500, signal }
-    );
+    const uploadDeadline = Date.now() + 10 * 60 * 1000;
+    let lastUploadPct = '';
+    while (Date.now() < uploadDeadline) {
+      checkAborted(signal);
+      const upStatus = await drv.evaluate(
+        session,
+        `(() => {
+          ${SHADOW_HELPERS_JS}
+          const root = _dialogRoot();
+          const progEl = _queryShadow([
+            'ytcp-video-upload-progress .progress-label',
+            'ytcp-video-upload-progress',
+            '.progress-label'
+          ], root);
+          const text = progEl ? _norm(progEl.innerText || progEl.textContent || '') : '';
+          const m = /uploading\\s+(\\d+)%/i.exec(text);
+          const stillUploading = Boolean(m && Number(m[1]) < 100) || (/\\buploading\\b/i.test(text) && !/upload complete|finished uploading|processing|checks complete/i.test(text));
+          return { text, pct: m ? m[1] : '', stillUploading };
+        })()`
+      ).catch(() => ({ stillUploading: false, text: '', pct: '' }));
+      if (!upStatus?.stillUploading) break;
+      const pctLabel = upStatus.pct ? `${upStatus.pct}%` : upStatus.text;
+      if (pctLabel !== lastUploadPct) {
+        lastUploadPct = pctLabel;
+        const pctNum = upStatus.pct ? Math.min(91, 83 + Math.round(Number(upStatus.pct) * 0.08)) : 85;
+        emit('uploading_file', pctNum, `Uploading video to YouTube (${pctLabel})…`);
+      }
+      await sleepAbortable(1000, signal);
+    }
 
-    if (!canSave) {
+    // Refresh the uploaded video's link inside the upload dialog now that upload has finished.
+    const preSaveLinks = await drv.evaluate(session, readDialogLinksExpr).catch(() => null);
+    if (preSaveLinks?.videoUrl) {
+      links = preSaveLinks;
+    }
+
+    // Wait until Save/Publish button (#done-button) is truly enabled, click it,
+    // and VERIFY that YouTube Studio actually saved (confirmation dialog appeared or upload wizard closed).
+    checkAborted(signal);
+    emit('saving', 93, `Saving video as ${finalVis}…`);
+
+    const findDoneBtnExpr = `(() => {
+      ${SHADOW_HELPERS_JS}
+      const root = _dialogRoot();
+      const btn =
+        _queryShadow(['#done-button', 'ytcp-button#done-button'], root) ||
+        _findByText(['save', 'publish'], ['button', 'ytcp-button', '[role=button]'], root);
+      if (!_isBtnEnabled(btn)) return null;
+      const pt = _clickEl(btn);
+      return { clicked: true, pt, label: _norm(btn.innerText || btn.textContent || '') };
+    })()`;
+
+    const saveStatusExpr = `(() => {
+      ${SHADOW_HELPERS_JS}
+      // 1. Confirmation / share / still-processing dialog shown after Save.
+      const shareDlg = _queryShadow([
+        'ytcp-video-share-dialog',
+        'ytcp-uploads-still-processing-dialog'
+      ]);
+      if (shareDlg) return { saved: true, reason: 'share_dialog' };
+
+      // 2. Upload dialog closed or #done-button disappeared/disabled after save.
+      const uploadDlg = _queryShadow(['ytcp-uploads-dialog']);
+      const root = uploadDlg || document;
+      const doneBtn =
+        _queryShadow(['#done-button', 'ytcp-button#done-button'], root) ||
+        _findByText(['save', 'publish'], ['button', 'ytcp-button', '[role=button]'], root);
+
+      if (!doneBtn) return { saved: true, reason: 'done_button_gone' };
+
+      // 3. Explicit confirmation text visible in a modal (e.g. "Video published", "Video saved").
+      const dlgText = _norm((uploadDlg || document.body)?.innerText || '');
+      if (/\\b(video published|video saved|video uploaded|video will be (saved|published)|share a link)\\b/i.test(dlgText)) {
+        return { saved: true, reason: 'confirmation_text' };
+      }
+
+      // 4. Button still visible — check if enabled (needs another click) or busy/disabled (saving in flight).
+      const enabled = _isBtnEnabled(doneBtn);
+      const r = doneBtn.getBoundingClientRect();
+      return {
+        saved: false,
+        enabled,
+        pt: { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }
+      };
+    })()`;
+
+    const clickedDone = await waitForPageState(drv, session, findDoneBtnExpr, { timeoutMs: 30000, intervalMs: 500, signal });
+    if (!clickedDone?.clicked) {
       throw new PolicyError(
-        'The YouTube Studio Save/Publish button did not become enabled in time. ' +
-          'Check the open Chrome window to finish saving manually.'
+        'The YouTube Studio Save/Publish button did not become enabled in time (the video may still be a draft). ' +
+          'Check the open Chrome window to finish saving.'
       );
     }
 
-    // Wait briefly for confirmation / share dialog to expose the final URL.
-    await sleepAbortable(1200, signal);
-    const updatedLinks = await driver.evaluate(session, readLinksExpr).catch(() => null);
+    // Confirm Save actually took effect (retry with a real CDP mouse click if Polymer ignored `.click()`).
+    let confirmed = false;
+    let cdpRetried = false;
+    const confirmDeadline = Date.now() + Math.max(1000, Number(confirmTimeoutMs) || 30000);
+    while (Date.now() < confirmDeadline) {
+      checkAborted(signal);
+      await sleepAbortable(700, signal);
+      const st = await drv.evaluate(session, saveStatusExpr).catch(() => null);
+      if (st?.saved) {
+        confirmed = true;
+        break;
+      }
+      if (st && st.enabled && st.pt && !cdpRetried) {
+        cdpRetried = true;
+        await cdpClickPoint(session, st.pt);
+      }
+    }
+
+    if (!confirmed) {
+      throw new PolicyError(
+        'Clicked Save/Publish in YouTube Studio, but the upload dialog stayed open (video is likely still in Draft). ' +
+          'Check the open Chrome window for any YouTube Studio validation message and click Save.'
+      );
+    }
+
+    // Read final URLs strictly from the confirmation/share dialog (never falling back to dashboard or watch?v= help links).
+    await sleepAbortable(600, signal);
+    const updatedLinks = await drv.evaluate(session, readDialogLinksExpr).catch(() => null);
     if (updatedLinks?.videoUrl || updatedLinks?.studioUrl) {
       links = {
         videoUrl: updatedLinks.videoUrl || links?.videoUrl || '',
@@ -796,12 +963,14 @@ export async function uploadVideoToYoutube({
       };
     }
 
-    const doneMsg = `Uploaded "${finalTitle}" to YouTube via profile "${chosen.name}" (${chosen.dir}) as ${finalVis}.`;
+    const doneMsg = `Uploaded "${finalTitle}" to YouTube via Chrome (${userDataDir}) as ${finalVis}.`;
     emit('done', 100, doneMsg);
     return {
       ok: true,
       status: finalVis === 'public' ? 'published' : 'saved',
-      profile: chosen,
+      browser: 'chrome',
+      browserLabel: 'Google Chrome',
+      userDataDir,
       video,
       title: finalTitle,
       visibility: finalVis,
@@ -814,10 +983,11 @@ export async function uploadVideoToYoutube({
 
 /** Human-readable tool summary for MCP responses. */
 export function formatYoutubeUploadResult(res) {
+  const dir = res.userDataDir || resolveYoutubeChromeUserDataDir();
   const lines = [
     res.status === 'draft'
-      ? `Prepared YouTube upload as a draft (not published) in profile "${res.profile.name}" (${res.profile.dir}).`
-      : `Uploaded video to YouTube via Chrome profile "${res.profile.name}" (${res.profile.dir}).`,
+      ? `Prepared YouTube upload as a draft (not published) via Chrome (${dir}).`
+      : `Uploaded video to YouTube via Chrome (${dir}).`,
     `Title: ${res.title}`,
     `File: ${res.video.path}`,
     `Visibility: ${res.visibility}`,

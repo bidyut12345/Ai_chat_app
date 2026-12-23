@@ -2971,4 +2971,314 @@ Status: **done**.
 ### 2026-12-21 — Add YouTube video upload feature using Chrome profile
 > "add video upload to youtube feature using chrome profile. it will ask me select the profile."
 
+Status: **done**.
+- **Shared YouTube upload engine (`server/services/builtin/youtubeUpload.js`)**:
+  - Uses `cdp.js` (`listBrowserProfiles`, `resolveBrowserProfile`, `checkRemoteDebuggingStatus`, `openBrowserProfile`, `attachBrowser`, `listTargets`, `withPage`, `evaluate`, `waitForReady`) — never reads cookies, passwords, tokens, or emails, never launches `--remote-debugging-port` on the default `User Data` dir, and never kills the user's Chrome.
+  - Validates video (`.mp4/.m4v/.webm/.mov/.mkv/.avi`) and optional thumbnail (`.png/.jpg/.jpeg/.webp`) through `resolvePath()` under the active chat policy (`restricted` vs `full`).
+  - Defaults `visibility` to `'private'` and `made_for_kids` to `false`; supports `title` (clamped 100 chars), `description` (5000 chars), `tags`, `thumbnail_path`, `visibility` (`private`/`unlisted`/`public`), `made_for_kids`, and `save_as_draft`.
+  - Walks open Shadow DOM roots (resetting the visited `Set` per call) to open Create → Upload videos, sets files via CDP `DOM.setFileInputFiles`, fills title/description/tags, selects audience & visibility, detects Google sign-in / missing channel / stale `DevToolsActivePort`, emits live progress updates, and returns `videoUrl` + `studioUrl`.
+  - Checks `AbortSignal` between steps so cancelling stops cleanly without touching Chrome.
+- **Built-in MCP tool (`server/services/builtin/browserServer.js`, `server/services/builtin/policy.js`, `server/services/builtin/index.js`, `server/services/subagentService.js`)**:
+  - Added `chrome__upload_youtube_video` (`destructive: true`; Chrome now exposes **13** tools; updated `test/automation.mjs`).
+  - When `profile` is omitted (as instructed in the tool description), the handler dynamically imports `currentTurnContext()` from `../chatService.js` (avoiding circular ESM TDZ) and calls `requestQuestion()` to open RiSriGPT's interactive profile picker (`#dlg-question`) listing all Chrome profiles (`Name (Dir)`, `Signed in` / `Not signed in`, `last used`) before uploading. Cancellation aborts without launching Chrome.
+  - Added `describeCall()` approval summary for `chrome__upload_youtube_video` showing file, title, visibility, and profile (or `"will prompt to select Chrome profile"`), plus `youtube`/`yt` aliases in `subagentService.js`.
+- **Admin-only HTTP routes (`server/routes/youtube.js`, `server/index.js`)**:
+  - Mounted at `/api/conversations/:id/youtube` behind `requireAdmin` (single-user `AUTH_DISABLED=1` users are admin): `GET /profiles`, `POST /open-profile` (`debug` or `studio`), and SSE `POST /upload` (requires explicit `profile`, verifies ownership + `chrome` enabled for the chat + `resolvePath()` policy).
+- **UI (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added admin-only `▲ YouTube` buttons in chat video chips (`.file-chip-video`, excluded from the click-to-open-video-dialog handler), Files explorer video preview (`.file-preview-upscale`), and the video player dialog (`#vp-dlg-yt`).
+  - Added `#dlg-youtube-upload` modal: **no Chrome profile pre-selected** (submit and `Open debug page` stay disabled until you pick a profile), live remote-debugging status bar (`active` / `stale` / `off`) with `Refresh` + `Open debug page`, title + live counter, description, visibility (`Private` default), audience (`Not made for kids` default), tags, optional thumbnail path, `Save as draft` checkbox, SSE progress bar + **Allow** reminder, Stop/Cancel support, and clickable YouTube/Studio result links.
+- **Verified**:
+  - `node --check` clean on all modified and created JS/MJS files.
+  - `test/youtube-upload.mjs`: **26 passed, 0 failed** (validation, Shadow-DOM real headless Chrome 159 upload with `DOM.setFileInputFiles` for video + thumbnail + all fields + `saveAsDraft` + stale `DevToolsActivePort`, auth/admin/chat-policy HTTP gates, and interactive profile picker prompt via `requestQuestion`).
+  - `test/chrome-profile-attach.mjs`: **12 passed, 0 failed**.
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`64 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109).
+  - Headless Chrome UI verification + inspected screenshots (Files explorer preview button, modal dark unselected/selected, light selected, 390px mobile): **3 passed, 0 failed**.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the browser page for the server-side and client changes to take effect.
+
+### 2026-12-21 — Optimize the coding agent
+> "optimize the coding agent"
+
+Status: **done**.
+- **`files` tools ([filesServer.js](server/services/builtin/filesServer.js))**:
+  - Fixed `verifySyntax()` for ESM `.js`/`.mjs` files (`vm.Script` previously rejected every `import`/`export`), adding `node --input-type=module --check` fallback while keeping fast `vm.Script` validation for CJS and classic JS.
+  - Upgraded `checkDelimiters()` to handle Python `#` comments & triple quotes, PowerShell `#` / `<# #>` comments, here-strings & backtick escapes, JS/TS/TSX regex literals, template literal `${...}` nesting, JSX apostrophes, escaped backslashes, and exact `line, col` errors.
+  - Enhanced `files__edit_file`: atomic multi-edit `edits` array support, CRLF/LF-tolerant matching preserving original line endings, closest-line diagnostic hints, binary/size guards, line-delta summaries, and placeholder blocking for target/replacement elision strings.
+  - Updated `files__read_file` to default to `250` lines with a `12000`-char line-boundary budget and explicit `offset=<nextLine>` continuation hint.
+  - Fixed `globToRegExp` (`**/` matches root and nested files), path-glob matching in `search_files`/`search_text`, raised `search_text` scan cap from 200 KB to 2 MB, added whole-file pre-check before splitting lines, hoisted `query.toLowerCase()`, added `max_depth` to `list_directory`, and added non-blocking syntax warnings to `write_file`. Kept exactly 14 `files` tools.
+- **Approvals, abort cleanup & shell/Python ([policy.js](server/services/builtin/policy.js), [factory.js](server/services/builtin/factory.js), [shellServer.js](server/services/builtin/shellServer.js), [pythonServer.js](server/services/builtin/pythonServer.js))**:
+  - Added `files__edit_file` single/multi-edit diff preview in `describeCall()`.
+  - Forwarded MCP `extra.signal` in `factory.js` so cancelling `shell__run_command` or `python__*` immediately kills the child process tree instead of leaving orphans.
+  - Added `StringDecoder('utf8')`, accurate head+tail truncation tracking, UTF-8 PowerShell encoding setup, PowerShell temp-script support in `start_command`, compact timeout output (no duplicated `summary`), and aligned `timeout_seconds` docs.
+- **Context & compaction ([context.js](server/services/context.js))**:
+  - Fixed `clampToGroup()` bug where `rows.find()` jumped back to message #1 instead of the exact owning assistant row for `tool_call_id` (preventing compaction on long tool-heavy chats).
+  - Extended `pruneToolCallPayload()` to also elide bulky `files__edit_file` `target` and `edits[]` entries while keeping `path`; included `has_image` in `chooseCompressCutoff()`; accounted for `system` tokens in `trimMessagesInPlace()` and avoided redundant `estimateTokens` calls.
+- **Chat loop & sub-agents ([chatService.js](server/services/chatService.js), [subagentService.js](server/services/subagentService.js), [subagentServer.js](server/services/builtin/subagentServer.js))**:
+  - Fixed `extractRawToolCalls()` to parse ALL `<parameter=...>` tags (previously `.exec()` dropped every parameter after the first) and preserve raw string fields; exported `clampText`, `extractRawToolCalls`, and `normalizeToolCall` for reuse by `subagentService.js`.
+  - Applied `pruneToolCallPayload()` in `buildMessages()` so cross-turn prompts match `context.js` and preserve KV-cache prefix consistency.
+  - Raised `MAX_TOOL_RESULT_CHARS` to `12500` with line-boundary clamping, injected a concise coding guide with `Working folder:` and safe capped `AGENTS.md` / `RISRIGPT.md` / `.risrigpt.md` loading (<= 8 KB inline, pointer when larger), parallelized contiguous read-only `files__*` tool calls in order, skipped `findNewImages()` recursive walks on read-only rounds, and added identical-call loop detection (warns at 3, stops at 5).
+  - Fixed sub-agent `file_changes` tracking by forwarding `turnMessageId` from `subagentServer.js` (previously `runObj?.turnMessageId` was `undefined`), clamped tool outputs, pruned completed write/edit payloads, ran `trimMessagesInPlace()`, throttled `subagent_tool_generating`, passed `prompt_cache_key`/`reasoning_effort`/`max_tokens`, and reported invalid JSON arguments explicitly.
+- **Verified**:
+  - `node --check` clean on all 9 modified server files and `test/coding-agent-opt.mjs`.
+  - `test/coding-agent-opt.mjs`: **33 passed, 0 failed**.
+  - `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/subagent.mjs`: passed (exit 0); `test/context-compress.mjs`: **34 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/tool-cancel.mjs`: **7 passed, 0 failed**; `test/python.mjs`: **32 passed, 0 failed**; isolated `test/e2e.mjs` (port 3117 / mock 8897, temp DB removed): **All checks passed**.
+  - Note: `public/styles.css` showed pre-existing/unrelated modifications in `git status` and was left untouched.
+  - Not run: `test/gui-agent-fix.mjs` (launches Notepad/Calculator on the live desktop) and browser UI tests (no UI files edited by this task).
+- **Requires a server restart** of the running port-3000 instance for the server-side changes to take effect.
+
+### 2026-12-21 — Access the current browser used to access RiSriGPT
+> "add support to acces the current browser used to acces risrigpt."
+
+Status: **superseded** by 2026-12-23 request removing `browser` tools and disallowing existing user profiles.
+- **Client browser tracking (`server/services/browserClient.js`, `server/routes/browser.js`, `server/index.js`)**:
+  - Tracks per-user, per-tab client identity (`client_id`, `browser` / `User-Agent`, URL/origin, `conversation_id`, and loopback `isLocal` flag) — zero cookies, passwords, tokens, or emails.
+  - Detects Chrome (including `HeadlessChrome/`), Edge, Brave, Vivaldi, Opera, Firefox, Safari; marks remote LAN/phone clients as `isLocal: false` so host CDP is never misdirected.
+  - Mounted `/api/browser`: `POST /session` and `GET /current` (non-admins see only their own client info; host `installed` / `remoteDebugging` / `attached` / tab details are admin-only), plus admin-only `POST /current/attach`, `POST /current/detach`, and `POST /current/open-debug`.
+  - Forwarded `X-RiSriGPT-Client-Id` / `userAgent` through `POST /api/chat` → `startRun()` → `runChatTurn()` (`turnCtx`) so MCP tools know which exact browser tab sent the message even when RiSriGPT is open in multiple browsers at once.
+- **Multi-Chromium CDP & tab/context matching (`server/services/builtin/cdp.js`, `server/services/builtin/youtubeUpload.js`)**:
+  - Enabled `supportsProfiles: true` and `userDataCandidates` on Microsoft Edge (`edge://inspect/#remote-debugging`), plus added Brave, Vivaldi, and Opera definitions (with `inspectUrl`, `envPath`, and `envUserDataDir`).
+  - Added `browserInspectUrl()`, `isSupportedBrowserKind()`, `listSupportedBrowsers()`, `openBrowserInspectPage()`, `setAttachedClientContext()`, and `findClientTabInSession()` (matches `window.__risrigptClient.clientId` → exact URL → origin, capturing the target's `browserContextId`).
+  - `listTargets()` preserves `browserContextId`; `newTab()` creates tabs inside the matched `browserContextId` (profile window) with automatic fallback if unsupported.
+  - Parameterized `youtubeUpload.js` and `server/routes/youtube.js` by `browserKind` (`chrome`, `edge`, `brave`, `vivaldi`, `opera`), defaulting to `'chrome'` for backwards compatibility.
+- **Built-in `browser` MCP server (`server/services/builtin/browserServer.js`, `server/services/builtin/index.js`, `server/services/builtin/policy.js`, `server/services/subagentService.js`)**:
+  - Registered new built-in `browser` server (**15** tools: `status`, `attach`, `open_url`, `list_profiles`, `list_pages`, `navigate`, `page_text`, `evaluate_js`, `click`, `fill`, `press_key`, `wait_for_selector`, `screenshot`, `close_page`, `upload_youtube_video`) that dynamically targets whichever Chromium browser and profile context is currently accessing RiSriGPT.
+  - Edge now shares `list_profiles` and `upload_youtube_video` (**13** tools; updated `test/automation.mjs`).
+  - Added `describeCall()` approval summaries for `browser__*` / `edge__upload_youtube_video` and aliases (`current_browser`, `active_browser`, `this_browser`) in `subagentService.js`.
+- **UI (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - `public/app.js` detects the active browser (including `HeadlessChrome/`), persists an opaque `clientId` in `sessionStorage`, sets `window.__risrigptClient`, attaches `X-RiSriGPT-Client-Id` on `api()` calls, and reports in on settings load, chat switch, and tab visibility change.
+  - Added **Current Browser** card (`#settings-browser-card`) in **Settings → Tools & Workspace** with live browser/debug/attach status and admin-only `↻ Refresh`, `Open debug page`, `Connect browser`, and `Detach` buttons, plus `Connect current browser` in Command Palette (`Ctrl+K`).
+  - Updated `#dlg-youtube-upload` to default to the current supported browser (Chrome/Edge/Brave/Vivaldi/Opera) and display the actual browser label in profile prompts.
+- **Verified**:
+  - `node --check` clean on all modified and new JS/MJS files.
+  - `test/current-browser.mjs`: **28 passed, 0 failed** (UA/hint detection, `clientId`/`conversationId` priority, Edge profiles & `edge://` URL, real headless Microsoft Edge `DevToolsActivePort` attach + `clientId` tab match + `open_url`/`wait_for_selector`/`click`/`evaluate_js`/`close_page`/`detach`, auth/admin/scrubbing gates on `/api/browser/*`, and `browser` 15 / `edge` 13 tool registration).
+  - `test/youtube-upload.mjs`: **26 passed, 0 failed**.
+  - Regression suites (`RISRIGPT_LLM_MANAGE=0`): `test/builtin-tools.mjs` (`64 passed, 0 failed`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109).
+  - Headless Chrome & Edge UI verification + inspected screenshots (`chrome-dark`, `chrome-light`, `chrome-mobile` 390px, `edge-dark`): **2 passed, 0 failed**.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the browser page for the server-side and client changes to take effect.
+
+### 2026-12-22 — video gen original variant as default
+> "video gen original variant as default"
+
+Status: **done**.
+- **`server/services/builtin/videoServer.js`**:
+  - Switched default `variant` from `'s3'` to `'original'` in `buildVideoRequest()`, `startVideoServer()` (manifest selects `vcfg.manifestS3` only when `variant === 's3'`, otherwise `vcfg.manifestOrig`), and `process_video_batch`.
+  - Updated `variant` enum/descriptions on `BATCH_ITEM_PROPS` (`add_to_video_batch` / `insert_to_video_batch`), `generate_video`, `edit_video`, and `process_video_batch` to list `['original', 's3']` with `'original'` documented as default.
+- **`server/services/chatService.js`**:
+  - Updated `videoSystemGuide` to note default `variant: "original"` (FP8/INT8) and pass `variant: "s3"` only when Sulphur-3 INT8 is requested.
+- **Tests**:
+  - Updated `test/batch-media.mjs` and `test/video-progress-and-prompt.mjs` to set `RISRIGPT_VIDEO_MANIFEST_ORIG` alongside `RISRIGPT_VIDEO_MANIFEST` for their temp mock manifests.
+  - Added default-`original` / explicit-`s3` checks in `test/video-and-llm-lifecycle.mjs`.
+- **Verified**:
+  - `node --check` clean on all modified JS/MJS files.
+  - `test/video-and-llm-lifecycle.mjs` (`50 passed, 0 failed`), `test/video-progress-and-prompt.mjs` (`16 passed, 0 failed`), `test/batch-media.mjs` (`42 passed, 0 failed`), `test/video-agent.mjs` (`15 passed, 0 failed`).
+  - `test/builtin-tools.mjs` (`64 passed, 0 failed` on rerun; first run hit a 1s clock-tick boundary on `updated_at`), `test/auth.mjs` (`46 passed, 0 failed`), `test/context-compress.mjs` (`34 passed, 0 failed`), and `test/e2e.mjs` (`All checks passed` on scratch port 3109).
+- **Action needed**: restart the port-3000 RiSriGPT server for the server-side changes to take effect.
+
+### 2026-12-22 — restart app must restart the node app
+> "restart app must restart the node app"
+
+Status: **waiting**. Verified from `logs/server.log` that clicking **Restart App** (`POST /api/settings/restart-self`) *did* restart the Node server (`PID 51020` → `PID 52596` at `2026-12-21T19:57:10.051Z`, and earlier `PID 56480` → `PID 18036` at `15:57:17.503Z`), and `test/self-restart.mjs` passed `22 passed, 0 failed`. At `01:27:24` IST (14 s later), `cmd.exe` (`PID 56996`) started a fresh `node.exe` (`PID 31808`, `restarted_from: null`), which already has the `videoServer.js` update live. Asking the user what symptom they saw or what behavior they want changed (e.g. invoking `restart-server.bat`, stopping lingering processes, or showing a post-reload PID-change confirmation) before editing `selfRestart.js` / `app.js`.
+
+### 2026-12-23 — make original variant as default for video gen
+> "make original variant as default for video gen."
+
+Status: **done** (already in place from 2026-12-22 and live on port 3000).
+- Audited all video generation paths in the workspace:
+  - `server/services/builtin/videoServer.js`: `buildVideoRequest()`, `startVideoServer()` (manifest selects `manifestOrig` unless `variant === 's3'`), `SINGLE_BATCH_ITEM_PROPS`, `generate_video`, `edit_video`, and `process_video_batch` all default to `'original'`.
+  - `server/services/builtin/videoAgentServer.js`: `VIDEO_AGENT_DEFAULTS.variant`, `init_project`, `plan_shots`, and `generate_shots` all default to `'original'`.
+  - `server/services/chatService.js`, `server/db.js`, and `server/services/builtin/policy.js` all instruct/display `'original'` as default.
+  - Confirmed running port-3000 Node server (`PID 32712`, started `2026-12-22 02:43:31`) is newer than the `2026-12-22 01:19:41` edits and ran `MiniMax H3 (original)` in conversation 236 on `2026-12-23`.
+  - Noted that external standalone script `C:\AI\gufo\run-minimax-h3-ref2va-int8.cmd` still defaults its 5s interactive menu to Sulphur-3 (`[1]`); left untouched outside workspace unless user asks.
+- **Verified**: `node --check` clean on `videoServer.js`, `videoAgentServer.js`, `chatService.js`; `test/video-and-llm-lifecycle.mjs` (`50 passed, 0 failed`), `test/video-agent.mjs` (`15 passed, 0 failed`). No server files changed, so no restart needed.
+
+### 2026-12-23 — Chrome YouTube upload with C:\AI\ChromeProfile, no existing profiles, remove browser tools
+> "on video upload using chrome, use user dir as C:\AI\ChromeProfile.
+> do not allow to use existing created user profile. remove all tool asking so. also comletely remove browser tools."
+
+Status: **done**.
+- **Dedicated YouTube Chrome profile (`server/services/builtin/cdp.js`, `server/services/builtin/youtubeUpload.js`, `server/routes/youtube.js`)**:
+  - Chrome YouTube uploads now always launch/reuse Chrome with `--user-data-dir=C:\AI\ChromeProfile` (on its own DevTools port `9229`, overridable via `RISRIGPT_YOUTUBE_CHROME_USER_DATA_DIR` / `RISRIGPT_YOUTUBE_CHROME_PORT` for isolated tests) and leave Chrome open on completion/error/cancel.
+  - Added `isDefaultBrowserUserDataDir()` / `assertNotDefaultUserDataDir()` guards refusing Chrome/Edge's default User Data directories and subdirectories.
+  - Removed all existing-profile discovery/attach/picker code (`listBrowserProfiles`, `resolveBrowserProfile`, `openBrowserProfile`, `openBrowserInspectPage`, `attachBrowser`, `detachBrowser`, `readDevToolsActivePort`, `buildProfileQuestion`, `extractProfileChoice`, `/youtube/profiles`, `/youtube/open-profile`).
+  - Replaced `/api/conversations/:id/youtube` routes with `GET /status`, `POST /open-studio`, and `POST /upload` (rejects any `profile` argument with 400).
+  - Fixed `driver.evaluate` -> `drv.evaluate` bug in `youtubeUpload.js` so real (non-mocked) Shadow-DOM uploads execute cleanly.
+  - In `cdp.js`, `ensureBrowser()` auto-picks a free DevTools port when the default port is occupied by another non-HTTP-DevTools process (e.g., personal Chrome) and no explicit port was requested.
+- **Removed `browser` tools & existing-profile tools (`server/services/builtin/browserServer.js`, `server/services/builtin/index.js`, `server/services/builtin/policy.js`, `server/services/subagentService.js`, `server/db.js`, `server/index.js`, `server/routes/chat.js`, `server/services/runManager.js`, `server/services/chatService.js`)**:
+  - Completely removed built-in `browser` MCP server (`currentBrowserTools`, `server/routes/browser.js`, `server/services/browserClient.js`, `/api/browser`, `clientId`/`userAgent` tracking, `test/current-browser.mjs`, `test/chrome-profile-attach.mjs`).
+  - Updated `ensureBuiltinServers()` in `server/db.js` to prune removed built-in rows (so stale `browser` rows in existing SQLite DBs are cleaned on boot).
+  - Removed `list_profiles` from `chrome` and `edge`, removed `upload_youtube_video` from `edge`, removed `profile`/`attach` from `open` and `profile` from `chrome__upload_youtube_video` (explicitly rejecting them at runtime). `chrome` now exposes **12** tools; `edge` exposes **11** tools.
+- **UI (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Removed `#settings-browser-card`, `Connect current browser` palette action, `window.__risrigptClient` / `X-RiSriGPT-Client-Id`, and `.browser-card-actions`.
+  - Simplified `#dlg-youtube-upload` to display `Chrome profile: C:\AI\ChromeProfile`, `↻ Refresh`, and `Open YouTube Studio`, removing the profile picker radio list and obsolete remote-debugging prompt note; submit is enabled immediately when Chrome is enabled for the chat.
+- **Verified**:
+  - `node --check` clean on all modified server, client, and test JS/MJS files.
+  - `test/youtube-upload.mjs`: **32 passed, 0 failed** (dedicated `C:\AI\ChromeProfile` default & default-User-Data refusal, real headless Chrome Shadow-DOM upload + draft + sign-in detection, auth/admin/policy gates, 404 on removed routes, stale `browser` DB row pruning).
+  - `test/automation.mjs`: **62 passed, 0 failed, 1 skipped** (screen screenshot skipped on locked desktop; Chrome 12 tools, Edge 11 tools, Windows 13 tools, `browser` absent, existing profile args rejected, full Chrome & Edge headless automation).
+  - `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; `test/e2e.mjs`: **All checks passed** (on scratch port 3109).
+  - Headless Chrome UI checks + inspected screenshots (`settings-tools.png`, `settings-mcp.png`, `yt-modal-dark.png`, `yt-modal-light.png`, `yt-modal-mobile.png`).
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the browser page for the server-side and client changes to take effect.
+
+### 2026-12-23 — Share the same Chrome login session across every chat
+> "the ssion should be same for every chat. i logged into google in chat but not able to access the login in another chat."
+
+Status: **done**.
+- **Root cause**: `chrome__*` automation tools previously created a separate profile folder per port (`%LOCALAPPDATA%\RiSriGPT\browser\chrome-<port>`, e.g. `chrome-9224` in chat 240 where Gmail was signed in), while `chrome__upload_youtube_video` used `C:\AI\ChromeProfile` on port `9229`. Logging in inside one chat therefore did not carry over to YouTube uploads or another chat using a different port.
+- **Unified shared session (`server/services/builtin/cdp.js`, `server/services/builtin/browserServer.js`, `server/services/builtin/youtubeUpload.js`, `server/services/builtin/index.js`)**:
+  - `resolveBrowserProfileDir('chrome')` and `resolveYoutubeChromeUserDataDir()` now share one single persistent profile directory: `C:\AI\ChromeProfile` (never port-suffixed; overridable via `RISRIGPT_CHROME_PROFILE_DIR` / `RISRIGPT_YOUTUBE_CHROME_USER_DATA_DIR` for isolated tests, always blocked from using default system User Data dirs).
+  - `resolveBrowserProfileDir('edge')` likewise uses one non-port-suffixed persistent directory (`%LOCALAPPDATA%\RiSriGPT\browser\edge`).
+  - Added `findRunningBrowserPort()` / `readDedicatedActivePort()` (reading only our own dedicated profile's `DevToolsActivePort` and probing HTTP `/json/version`) so `ensureBrowser()` and `ensureYoutubeChrome()` ALWAYS reuse the exact same running Chrome instance across every chat, every tool (general automation + YouTube upload), stale `port` arguments, and RiSriGPT restarts.
+  - Default Chrome automation port unified to `9229`, `--disable-sync` removed by default so Google logins persist cleanly, and visible shared-profile browsers (`keepOpen: !headless`) are left open by `stopBrowsers()`.
+- **Verified**:
+  - `node --check` clean on all modified files.
+  - `test/youtube-upload.mjs`: **33 passed, 0 failed** (confirms `resolveBrowserProfileDir('chrome') === 'C:\\AI\\ChromeProfile'` and `ensureBrowser('chrome')` reuses the exact same Chrome session & port as YouTube upload).
+  - `test/automation.mjs`: **64 passed, 0 failed, 1 skipped** (confirms cookies & `localStorage` logged in from Chat 1 are immediately available in Chat 2 even with a stale `port: 9224` argument).
+  - `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; `test/e2e.mjs`: **All checks passed** (on scratch port 3115).
+- **Action needed**: restart the port-3000 RiSriGPT server for the server-side changes to take effect (note: existing login in `%LOCALAPPDATA%\RiSriGPT\browser\chrome-9224` was in the old port-keyed folder; once restarted, sign in once in the shared `C:\AI\ChromeProfile` window and every chat + YouTube upload will share it).
+
+### 2026-12-23 — Chrome-only YouTube upload and Ask Gemini using top model
+> "only in chrome implement youtuve video upload.
+> also implement ask gemini using top model."
+
+Status: **done**.
+- **Confirmed Chrome-only YouTube upload**:
+  - `upload_youtube_video` and `/api/conversations/:id/youtube/*` exist strictly for Google Chrome (`C:\AI\ChromeProfile`); `edge` has neither `upload_youtube_video` nor `ask_gemini` (11 tools).
+- **Implemented `chrome__ask_gemini` (`server/services/builtin/geminiWeb.js`, `server/services/builtin/browserServer.js`, `server/services/builtin/index.js`, `server/services/builtin/policy.js`, `server/services/subagentService.js`)**:
+  - Uses the shared Chrome session (`C:\AI\ChromeProfile`) to open `https://gemini.google.com/app` (fresh tab by default, or reuses an open Gemini tab with `new_chat: false`), checks for Google sign-in without touching personal Chrome profiles, and leaves Chrome open on completion/error/cancel.
+  - Automatically opens Gemini's model switcher (`bard-mode-switcher` / menu overlay), scores all enabled non-upsell model items (`Ultra / Deep Think > Pro > Thinking > Fast / Flash`, version number tie-breaking, skipping disabled/locked/upgrade/non-model entries), and selects the **top available model** (with optional explicit `model` override).
+  - Supports optional file/image attachments (`files`, validated via `resolvePath()`), enters prompts via CDP `Input.insertText` (with JS fallback), waits for response streaming to complete (Stop button gone + stable text / response action bar, respecting `AbortSignal` and `timeout_seconds`), and returns Gemini's response with the selected model label.
+  - Registered exclusively on `chrome` (now **13** tools), added `describeCall('chrome__ask_gemini')`, and added `gemini: 'chrome'` alias in `subagentService.js`.
+- **Verified**:
+  - `node --check` clean on all modified and new JS/MJS files.
+  - `test/ask-gemini.mjs`: **18 passed, 0 failed** (top-model ranking & upgrade/disabled skipping, version preference, explicit override, workdir policy, Chrome 13 / Edge 11 tool counts, approval summary, real headless Chrome E2E against Gemini Web mock with Pro selection + CDP file attach + streamed answer + sign-in detection + `stopBrowsers` keeping Chrome open).
+  - `test/youtube-upload.mjs`: **33 passed, 0 failed**; `test/automation.mjs`: **64 passed, 0 failed, 1 skipped**; `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; `test/e2e.mjs`: **All checks passed** (on scratch port 3118).
+- **Action needed**: restart the port-3000 RiSriGPT server for the server-side changes to take effect.
+
+### 2026-12-23 — Fix YouTube upload staying in draft only
+> "youtibe video upload did not work. it video is in draft only."
+
+Status: **done**.
+- **Root causes found in `server/services/builtin/youtubeUpload.js`** (confirmed via `data/app.db` run `msg 15093 -> 15094` which finished in 12s for a 21.8 MB video and returned two mismatched old dashboard video IDs):
+  1. `ytcp-button#done-button` was clicked via outer `.click()` without checking `aria-disabled="true"` or the inner Shadow-DOM `<button>` disabled state, and without waiting for the raw file upload (`Uploading X%`) to finish first.
+  2. Audience (`Made for kids`) and Visibility (`PRIVATE`/`UNLISTED`/`PUBLIC`) `tp-yt-paper-radio-button` elements were clicked once without verifying `aria-checked="true"` / `[checked]` or using CDP mouse click fallback for Polymer handlers.
+  3. After clicking Save/Publish, the code slept 1.2s and immediately returned success without verifying that YouTube Studio actually saved (confirmation/share dialog appeared or upload wizard closed).
+  4. `readLinksExpr` scanned the whole `document`, picking up old video URLs from the YouTube Studio dashboard behind the modal instead of scoping to `ytcp-uploads-dialog` / `ytcp-video-share-dialog`.
+  5. `_allEls(root)` didn't descend into `root.shadowRoot` when `root` itself was a shadow host (fixed in both `youtubeUpload.js` and `geminiWeb.js`).
+- **Fixes (`server/services/builtin/youtubeUpload.js`, `server/services/builtin/geminiWeb.js`)**:
+  - Scoped wizard queries and URL extraction to `_dialogRoot()` (`ytcp-uploads-dialog`, `ytcp-video-share-dialog`, `tp-yt-paper-dialog`), with `_allEls` traversing `root.shadowRoot`.
+  - Added `_isBtnEnabled()`, `_clickEl()` (targeting inner Shadow-DOM button / `#radioContainer`), `cdpClickPoint()` (`Input.dispatchMouseEvent`), and `selectStudioRadio()` (verifies `aria-checked="true"` / `checked` with CDP click retry).
+  - Waits for raw upload (`Uploading X%`) to finish before clicking Save, waits for `#done-button` to be truly enabled, retries with a real CDP mouse click if needed, and **requires Save confirmation** (`ytcp-video-share-dialog`, `ytcp-uploads-still-processing-dialog`, `#done-button` gone, or confirmation text) — throwing a `PolicyError` if the wizard stays open in Draft instead of reporting false success.
+- **Verified**:
+  - `node --check` clean on `youtubeUpload.js`, `geminiWeb.js`, and `test/youtube-upload.mjs`.
+  - `test/youtube-upload.mjs`: **34 passed, 0 failed** (Polymer `<ytcp-uploads-dialog>` Shadow DOM + `<ytcp-button id="done-button">` inner button + `aria-disabled` during `Uploading 45%` -> `Upload complete` + `<ytcp-video-share-dialog>` confirmation + ignoring old dashboard links + stuck-in-draft throws `PolicyError`).
+  - `test/ask-gemini.mjs`: **18 passed, 0 failed**; `test/automation.mjs`: **64 passed, 0 failed, 1 skipped**; `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**; `test/e2e.mjs`: **All checks passed** (on scratch port 3121).
+- **Action needed**: restart the port-3000 RiSriGPT server for the server-side changes to take effect.
+
+### 2026-12-23 — Wrong YouTube video URL returned (scraped old dashboard video)
+> "and showing this is as the video. https://www.youtube.com/watch?v=TLqvQ-dc6I8
+>
+> it is not."
+
+Status: **done**.
+- **Root cause**: `readLinksExpr` previously matched any `youtube.com/watch?v=...` link across the whole `document`, which grabbed an unrelated YouTube help/tutorial or dashboard link (`https://www.youtube.com/watch?v=TLqvQ-dc6I8`) and a different dashboard video (`vdPrGx7R9Co`) for `studioUrl`.
+- **Fix (`server/services/builtin/youtubeUpload.js`)**:
+  - Replaced `makeReadLinksExpr` with `readDialogLinksExpr`, which searches **strictly** inside YouTube Studio's upload/share dialogs (`ytcp-video-share-dialog`, `ytcp-uploads-still-processing-dialog`, `ytcp-uploads-dialog`, `tp-yt-paper-dialog`) with zero `document` fallback.
+  - Prioritizes `ytcp-video-info` / `.video-url-fadeable` / `#share-url` and matches ONLY the uploaded video's `youtu.be/<11-char-id>` or `youtube.com/shorts/<11-char-id>` link (never `youtube.com/watch?v=...` help/tutorial or dashboard links).
+  - Derives `studioUrl` directly from that same extracted video ID (`https://studio.youtube.com/video/<id>/edit`), and refreshes links both after raw upload finishes and after Save confirmation.
+- **Verified**: `node --check` clean; `test/youtube-upload.mjs`: **34 passed, 0 failed** (explicitly places `https://www.youtube.com/watch?v=TLqvQ-dc6I8` inside `ytcp-uploads-dialog` and old dashboard links outside, verifying both are ignored and only the uploaded `youtu.be/<id>` + matching `studio.youtube.com/video/<id>/edit` are returned).
+- **Action needed**: restart the port-3000 RiSriGPT server for this fix (along with the draft/Save fix) to take effect.
+
+### 2026-12-23 — Plan Antigravity IDE control feature
+> "Is it possible to add feature that will control antigravity IDE. It will be a seperate feature and will be accessed by pressing a button.
+> it should query list of IDE opened, open new IDE with folder or workspace file. and then write message to Antigravity IDE agent window. it should also be able to change the chat conversation, continue with conversation and create new conversation.
+>
+> plan it."
+
+Status: **done**.
+- **Backend (`server/services/antigravityIde.js`, `server/services/antigravityIdeLib.ps1`, `server/routes/ide.js`, `server/index.js`)**:
+  - Mounted admin-only `/api/ide/*` (`requireAuth` + `requireAdmin`): `GET /status`, `GET /instances`, `POST /open`, `GET /instances/:hwnd/state`, `GET /instances/:hwnd/conversations`, `POST /instances/:hwnd/conversations/new`, `POST /instances/:hwnd/conversations/select`, `POST /instances/:hwnd/send`, `POST /instances/:hwnd/cancel`, `POST /instances/:hwnd/focus`.
+  - Queries open Antigravity IDE windows via Win32 (`RWin::ListWindows()`), maps workspace folders from official `antigravity-ide.cmd --status`, and reads Agent panel state/transcripts (`Document Agent`, active conversation, idle/running status, model, permission preset, files changed, recent messages) via non-blocking async PowerShell + Windows UI Automation (dot-sourced from `antigravityIdeLib.ps1` to stay well under Windows' command-line length limit).
+  - Opens new/reused IDE windows for folders or `.code-workspace` files via `antigravity-ide.cmd -n/-r` and persists recent workspaces in SQLite `settings` (`ide_recent_workspaces`).
+  - Mutating actions (open, focus, switch conversation via sidebar + Search Conversations fallback, new conversation, send/continue via Unicode clipboard paste with clipboard restore, cancel) are serialized through an in-process async queue (`enqueueIdeAction`) with all user text passed strictly via `RI_*` environment variables.
+- **Frontend (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added standalone admin-only header button `#btn-header-ide` (`🚀 IDE`) and `Ctrl+K` command palette entry opening `#dlg-ide-control`.
+  - Two-pane control modal: open IDE window list with live status pills, inline Open Folder / `.code-workspace` bar with server folder/workspace browser (`/api/fs/browse`) and recent chips, conversation switcher & `＋ New Conversation`, live auto-syncing Agent transcript preview, and composer (`Send to IDE` to continue active conversation, `＋ New Chat & Send` to start fresh, `⏹ Stop` when running).
+- **Verified**:
+  - `node --check` clean on all new and modified JS/MJS files.
+  - `test/ide-control.mjs`: **12 passed, 0 failed** (parser, path validation, serialized queue, recents persistence, 401/403 auth & admin gating, input validation, and live read-only `/status`, `/instances`, `/state`, `/conversations` against open Antigravity IDE windows).
+  - `test/e2e.mjs`: **All checks passed**; `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**.
+  - Headless Chrome UI screenshots verified (zero console exceptions) across desktop dark (`1400×900`), desktop light (`1400×900`), and mobile (`390×844`) with mobile header/conversation wrapping polished.
+  - Live mutating actions (`open`, `select`, `new`, `send`, `cancel`) were not triggered against the user's active IDE windows during automated testing to avoid interrupting your live sessions; they are ready to use once restarted.
+- **Action needed**: restart the port-3000 RiSriGPT server for the new `/api/ide/*` routes and UI to take effect.
+
+### 2026-12-23 — MiniMax H3 & Video Agent multi-segment long video and terminal prompt viewer
+> "implement the above feature in C:\D_Drive\Ai_chat_app. in Minimax video gen and  video agent add support for long video.
+>
+> the tool call will be . Init long video, add segment and then process long video. (not a single tool call, but split into multiple tool call). Also option to add view edit and delete. 
+>
+> on tool call terminal allow to view the prompts."
+
+Status: **done**.
+- **Dedicated Long Video module (`server/services/builtin/longVideo.js`, `server/services/builtin/videoServer.js`)**:
+  - Kept strictly separate from single-shot `/v1/videos` and batch video queues, targeting gufo's dedicated `/v1/long-videos` API (`POST /v1/long-videos`, `GET /v1/long-videos/{id}`, `GET /v1/long-videos/{id}/content`, `POST /v1/long-videos/{id}/pause`, `POST /v1/long-videos/{id}/resume`, `DELETE /v1/long-videos/{id}`).
+  - Added 6 split tools to `minimax_video` (persisted per-chat in SQLite `long_video_plans` & `long_video_segments`):
+    - `init_long_video`: shared settings (`size`, `variant`, `preset`, `steps`, `cfg_scale`, `seed`, `negative_prompt`, `audio_continuation` ON by default with `overlap_frames` `0|17|34` default `17`, optional `ace_music` ACE-Music V1 + lip-sync OFF by default, optional `driving_audio`, shared `first_frame`/`last_frame`, and separate shared `reference_images` `<=9` & `reference_audios` `<=3`). Explicitly rejects `s3_corrector` and conflicting `ace_music` + `driving_audio`.
+    - `add_long_video_segment`: adds ONE segment per call (rejects monolithic `segments` array; supports optional 1-based `index` insert) with Ref2VA 6-section `prompt`, `seconds` (`5..14.375` or `1` for dev), optional per-segment `negative_prompt`, `seed`, `cut_transition`, `first_frame`/`last_frame`, and additional separate `reference_images`/`reference_audios`; enforces 10-minute (`600s` / `14,400` frames), 120-segment, and combined reference (`<=9` images, `<=3` audios, `<=12` total) limits.
+    - `view_long_video` (`readOnly: true`): views shared config and every segment's prompt, negative prompt, duration, and separate references (or a single segment by `index`).
+    - `edit_long_video`: edits shared settings (when `index` omitted) or an existing segment at 1-based `index` (including `move_to` reordering).
+    - `delete_long_video`: deletes one segment by 1-based `index`, clears all segments (`segments_only: true`), or deletes the entire plan (`all: true`).
+    - `process_long_video`: runs behind `withGpuExclusive`, passes `--music-model <aceMusicDir>` to `gufo.exe serve video` when `ace_music.enabled` is true, supports live Pause/Resume/Cancel, emits structured `prompts` + `prompt_meta` over `tool_progress`, saves the stitched MP4, and restarts the LLM server.
+- **Video Agent Long Video support (`server/services/builtin/videoAgentServer.js`, `server/db.js`)**:
+  - Added the matching 6 split long-video tools to `video_agent` (now 15 tools) stored in `studio/project.json` (`project.long_video`) and mirrored to `studio/storyboard.md` & `get_project_state`: `init_long_video`, `add_long_video_segment` (resolving project `character_refs`, `object_refs`, `location_ref`, `audio_refs`, validating dialogue pacing, and compiling Ref2VA prompts), `view_long_video`, `edit_long_video`, `delete_long_video`, and `process_long_video` (with optional SeedVR2 upscale into `studio/final/`).
+  - Updated `policy.js` (`describeCall`), `index.js`, `chatService.js` (`videoSystemGuide`, `videoAgentGuide`, `LOOP_EXEMPT_TOOLS`), and seeded `Video Production Agent` persona.
+- **Tool Call Terminal Prompt Viewer (`public/index.html`, `public/app.js`, `public/styles.css`, `server/services/builtin/gpuMedia.js`, `server/routes/chat.js`)**:
+  - Added `Terminal Output` | `Prompts (N)` tabs inside `#dlg-video-progress` (the tool call terminal modal) with context-aware `Copy logs` / `Copy prompts` button and per-card `Copy` buttons.
+  - Displays summary pills (`Size`, segment count, total duration, `Audio cont`, `ACE-Music V1`), ACE-Music caption & lyrics card, and per-segment cards showing full prompts, negative prompts, `Cut`/seed/duration badges, and separate image/audio reference pills.
+  - Works live via `tool_progress` SSE (`prompts` / `prompt_meta`), from chip args for single/batch calls, and after page reloads via `GET /api/chat/:id/long-video`.
+- **Verified**:
+  - `node --check` clean on all 12 modified/created JS/MJS files.
+  - New `test/long-video.mjs`: **9 passed, 0 failed** (registration, defaults, `s3_corrector` rejection, 10-min limit, separate image/audio ref limits, add/insert/view/edit/delete, multipart `/v1/long-videos`, `--music-model` ACE-Music V1, `video_agent` split pipeline, live SSE `tool_progress` prompts, and `GET /api/chat/:id/long-video`).
+  - `test/video-agent.mjs`: **15 passed, 0 failed**; `test/video-progress-and-prompt.mjs`: **16 passed, 0 failed**; `test/batch-media.mjs`: **42 passed, 0 failed**; `test/video-and-llm-lifecycle.mjs`: **50 passed, 0 failed**; `test/builtin-tools.mjs`: **64 passed, 0 failed**; `test/auth.mjs`: **46 passed, 0 failed**; `test/context-compress.mjs`: **34 passed, 0 failed**.
+  - Headless Chrome UI check + inspected screenshot (`long-video-terminal-prompts-dark.png`): verified `Prompts (3)` tab, ACE-Music V1 & segment cards, negative prompts, separate ref pills, and switching back to `Terminal Output`.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the browser page for the server-side and UI changes to take effect.
+
+### 2026-12-24 — Fix IDE message formatting and opening new Antigravity IDE
+> "messages are not formatted as per antigravity. it comes in one single line for each message.
+> opening new antigravity IDE is not working."
+
+Status: **done**.
+- **Fixed opening new Antigravity IDE (`server/services/antigravityIde.js`)**:
+  - Root cause: spawning `cmd.exe /d /s /c "\"...Antigravity IDE\bin\antigravity-ide.cmd\" -n \"<path>\""` triggered Windows `cmd.exe /s` outer-quote stripping, breaking on the space in `Antigravity IDE`, while `stdio: 'ignore'` silently swallowed the error.
+  - Added `runIdeCli()` which resolves sibling `Antigravity IDE.exe` + `resources/app/out/cli.js` and invokes them directly with `ELECTRON_RUN_AS_NODE=1` (matching `antigravity-ide.cmd` with zero `cmd.exe` quoting issues), captures exit code/stderr to surface any real launch error, and also powers `--status` workspace folder discovery cleanly.
+- **Fixed message formatting (`server/services/antigravityIdeLib.ps1`, `public/app.js`, `public/styles.css`)**:
+  - Root cause: `Read-AgentSnapshot` previously flattened all `Text` nodes with `-join ' '` + `-replace '\s+', ' '` and `renderIdeTranscript` rendered plain text, crushing every reply onto one line.
+  - Rewrote the `Conversation Log` UIA reader using `TreeWalker.ControlViewWalker` to preserve Markdown structure: headings (`###`), bullet/nested lists (`ListItem`), tables (`Table` → Markdown pipe tables), blockquotes (`>`), inline code & file chips (merging wrapped split code spans), fenced code blocks, and paragraph breaks (`14px` vertical-gap threshold, 12,000-char limit).
+  - Updated `renderIdeTranscript()` to render assistant turns with `renderMarkdown()` and user turns with `white-space: pre-wrap`, with full dark/light styling for headings, lists, blockquotes, tables, and inline code.
+- **Verified**:
+  - `node --check` clean on all modified files.
+  - Live `openIdeWorkspace()` verified against a temporary folder: launched a brand new Antigravity IDE window (`totalInstances: 4 -> 5`), detected its `hwnd`, and cleanly closed the scratch window back to 4.
+  - `test/ide-control.mjs`: **12 passed, 0 failed** (including `runIdeCli(['--version'])` check).
+  - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
+  - Headless Chrome screenshots verified in dark & light modes (0 console exceptions) showing multi-paragraph, inline-code, and rich Markdown-rendered Agent turns.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the page for both fixes to take effect.
+
+### 2026-12-24 — Allow closing an Antigravity IDE instance
+> "allow to close antigravity ide instance."
+
+Status: **done**.
+- **Backend (`server/services/antigravityIde.js`, `server/routes/ide.js`)**:
+  - Added `closeIdeWindow(rawHwnd)` (serialized via `enqueueIdeAction`) and `POST /api/ide/instances/:hwnd/close` (admin-only).
+  - Sends graceful `WM_CLOSE` (`0x0010`) strictly to the target window handle (`Assert-IdeWindow`) instead of killing the shared Electron PID, so other open Antigravity IDE windows stay untouched and unsaved-file prompts are respected. Polls up to 4 s to confirm closure, invalidates status cache, and returns `{ ok, hwnd, title, closed, instances }`.
+- **Frontend (`public/index.html`, `public/app.js`, `public/styles.css`)**:
+  - Added **✕ Close IDE** button (`#btn-ide-close-window`) in the selected IDE detail header and a compact `✕` close button (`.ide-card-close`) on every IDE window card in the left list.
+  - Prompts for confirmation before closing, refreshes the open IDE list and badges, switches selection to the next remaining window (or shows the Open Folder panel if none remain), and reports if the window stayed open for an unsaved-files prompt.
+- **Verified**:
+  - `node --check` clean on all modified files.
+  - Live end-to-end verification: opened a temporary workspace in a new Antigravity IDE window (`4 → 5`), closed only that window via `closeIdeWindow(hwnd)` (`closed: true`, `remaining: 4`), and cleaned up temporary recents.
+  - `test/ide-control.mjs`: **12 passed, 0 failed** (including 403 non-admin, 400 invalid hwnd, and 404 stale hwnd checks on `/close`).
+  - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
+  - Headless Chrome screenshots verified in desktop (`1400×900`) and mobile (`390×844`) with zero console errors.
+- **Action needed**: restart the port-3000 RiSriGPT server and reload the page for the new `/close` endpoint and buttons to take effect.
+
+### 2026-12-24 — Show dialog of changed files when clicking ide-sel-files
+> "show a dialog of list of the files changes made when "ide-sel-files" is clicked."
+
 Status: **in progress**.

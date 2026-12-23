@@ -38,10 +38,18 @@ import {
   mergeVideoFiles,
   assertUpscalerReady,
   runUpscaleVideoOnce,
+  upscaleVideo,
   recordLastVideo,
   envWithFfmpeg,
   runFfmpeg,
-  probeVideoStream
+  probeVideoStream,
+  LONG_VIDEO_LIMITS,
+  LONG_VIDEO_ACE_MUSIC_SCHEMA,
+  estimateLongSegmentFrames,
+  normalizeLongVideoConfig,
+  normalizeLongVideoSegment,
+  validateLongVideoPlanTotals,
+  runLongVideoFromPlan
 } from './videoServer.js';
 import { killChild, withGpuExclusive, makeAbortError } from './gpuMedia.js';
 
@@ -117,6 +125,7 @@ function defaultProject(overrides = {}) {
     locations: {},
     audio_assets: {},
     shots: [],
+    long_video: null,
     final_video: null
   };
 }
@@ -143,7 +152,8 @@ function loadProject({ createIfMissing = false } = {}) {
       objects: parsed?.objects || {},
       locations: parsed?.locations || {},
       audio_assets: parsed?.audio_assets || {},
-      shots: Array.isArray(parsed?.shots) ? parsed.shots : []
+      shots: Array.isArray(parsed?.shots) ? parsed.shots : [],
+      long_video: parsed?.long_video || null
     };
   } catch (err) {
     throw new PolicyError(`Failed to read ${PROJECT_REL}: ${err.message}`);
@@ -809,6 +819,27 @@ function writeStoryboardMarkdown(project) {
     lines.push('');
   }
 
+  if (project.long_video) {
+    const lv = project.long_video;
+    const lvSegs = Array.isArray(lv.segments) ? lv.segments : [];
+    const lvDur = lvSegs.reduce((a, s) => a + (Number(s.seconds) || 8), 0);
+    lines.push('## Long Video Plan');
+    lines.push(`- **Status**: ${lv.status || 'draft'} | **Segments**: ${lvSegs.length}/${LONG_VIDEO_LIMITS.MAX_SEGMENTS} | **Duration**: ${lvDur.toFixed(1)}s / ${LONG_VIDEO_LIMITS.MAX_TOTAL_SECONDS}s`);
+    lines.push(`- **Audio Continuation**: ${lv.config?.audio_continuation !== false ? `ON (overlap=${lv.config?.overlap_frames ?? 17}f)` : 'OFF'} | **ACE-Music V1**: ${lv.config?.ace_music?.enabled ? 'ON' : 'OFF'}`);
+    if (lv.output_path) lines.push(`- **Output**: \`${lv.output_path}\``);
+    lines.push('');
+    lvSegs.forEach((seg, idx) => {
+      lines.push(`### Segment ${idx + 1}${seg.title ? ` — ${seg.title}` : ''} (${seg.seconds}s)`);
+      if (seg.cut_transition) lines.push('- **Transition**: Hard cut (`cut_transition: true`)');
+      if (seg.negative_prompt) lines.push(`- **Negative Prompt**: ${seg.negative_prompt}`);
+      lines.push('');
+      lines.push('```text');
+      lines.push(seg.prompt || '');
+      lines.push('```');
+      lines.push('');
+    });
+  }
+
   const abs = resolvePath(STORYBOARD_REL, { mustExist: false });
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, lines.filter((l) => l !== undefined).join('\n'), 'utf8');
@@ -924,6 +955,7 @@ export const videoAgentTools = [
       }
       for (const au of Object.values(project.audio_assets || {})) checkFile(au.path);
       for (const sh of project.shots || []) checkFile(sh.output_path);
+      if (project.long_video?.output_path) checkFile(project.long_video.output_path);
 
       return JSON.stringify({
         title: project.title,
@@ -936,7 +968,8 @@ export const videoAgentTools = [
           locations: Object.keys(project.locations || {}).length,
           audio_assets: Object.keys(project.audio_assets || {}).length,
           planned_shots: (project.shots || []).length,
-          completed_shots: (project.shots || []).filter((s) => s.status === 'done' && s.output_path).length
+          completed_shots: (project.shots || []).filter((s) => s.status === 'done' && s.output_path).length,
+          long_video_segments: (project.long_video?.segments || []).length
         },
         characters: project.characters,
         objects: project.objects,
@@ -952,6 +985,14 @@ export const videoAgentTools = [
           output_path: s.output_path || null,
           first_frame: s.first_frame || null
         })),
+        long_video: project.long_video ? {
+          status: project.long_video.status || 'draft',
+          segment_count: (project.long_video.segments || []).length,
+          total_seconds: Number((project.long_video.segments || []).reduce((a, s) => a + (Number(s.seconds) || 8), 0).toFixed(2)),
+          audio_continuation: project.long_video.config?.audio_continuation !== false,
+          ace_music_enabled: !!project.long_video.config?.ace_music?.enabled,
+          output_path: project.long_video.output_path || null
+        } : null,
         final_video: project.final_video,
         missing_files: missingFiles
       }, null, 2);
@@ -1985,6 +2026,26 @@ export const videoAgentTools = [
       const allLoraArgs = [...allLoraMap.values()];
 
       const reporter = await createProgressReporter('generate_shots');
+      reporter.progress({
+        phase: 'starting',
+        progress: 2,
+        status: `Preparing ${toRun.length} shot(s)…`,
+        prompts: toRun.map((s, idx) => ({
+          kind: 'shot',
+          index: idx + 1,
+          label: `Shot #${s.seq} — ${s.title || s.id}`,
+          seconds: s.seconds || project.config.shot_seconds || 8,
+          prompt: s.compiled_prompt || s.prompt || '',
+          negative_prompt: s.negative_prompt || '',
+          reference_images: s.reference_images || []
+        })),
+        prompt_meta: {
+          mode: 'generate_shots',
+          title: project.title,
+          size: project.config.video_size,
+          segment_count: toRun.length
+        }
+      });
       const generatedResults = [];
       const pendingAudioMixes = [];
       let chainAnchorRel = null;
@@ -2300,3 +2361,696 @@ export const videoAgentTools = [
     }
   }
 ];
+
+/** Resolve project `audio_refs` (asset IDs or paths) + explicit `reference_audios` separately from images. */
+function resolveLongVideoAudioRefs(project, { audio_refs, reference_audios } = {}) {
+  const out = [];
+  const seen = new Set();
+  const pushAudio = (rawPath) => {
+    const p = str(rawPath).trim();
+    if (!p) return;
+    let rel = p;
+    try {
+      rel = toRel(resolvePath(p, { mustExist: true }));
+    } catch {
+      throw new PolicyError(`Reference audio file not found: "${p}".`);
+    }
+    const key = rel.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(rel);
+  };
+
+  if (Array.isArray(audio_refs)) {
+    for (const ref of audio_refs) {
+      const id = slugify(typeof ref === 'string' ? ref : (ref?.asset_id || ref?.id || ''));
+      const asset = id ? project.audio_assets?.[id] : null;
+      const p = asset?.path || (typeof ref === 'object' ? ref?.path : ref);
+      if (p) pushAudio(p);
+    }
+  }
+  const extraAuds = Array.isArray(reference_audios)
+    ? reference_audios
+    : (reference_audios ? [reference_audios] : []);
+  for (const r of extraAuds) {
+    const p = typeof r === 'string' ? r : (r?.path || (r?.asset_id ? project.audio_assets?.[slugify(r.asset_id)]?.path : ''));
+    if (p) pushAudio(p);
+  }
+  return out;
+}
+
+/** Resolve project character/object/location sheets + explicit `reference_images` (up to 9). */
+function resolveLongVideoImageRefs(project, spec = {}) {
+  const { refImages, refDescriptions } = resolveShotImageAttachments(project, spec);
+  // resolveShotImageAttachments caps at 8; allow a 9th explicit reference image for long video.
+  const seen = new Set(refImages.map((p) => p.toLowerCase()));
+  if (Array.isArray(spec.reference_images)) {
+    for (const r of spec.reference_images) {
+      const p = str(r).trim();
+      if (!p || refImages.length >= LONG_VIDEO_LIMITS.MAX_REF_IMAGES) continue;
+      try {
+        const rel = toRel(resolvePath(p, { mustExist: true }));
+        if (!seen.has(rel.toLowerCase())) {
+          seen.add(rel.toLowerCase());
+          refImages.push(rel);
+          refDescriptions.push({ type: 'explicit', label: path.basename(rel) });
+        }
+      } catch {
+        throw new PolicyError(`Reference image file not found: "${p}".`);
+      }
+    }
+  }
+  return { refImages, refDescriptions };
+}
+
+function buildAgentLongSegment(project, args, { existing = null, sharedConfig, sharedRefDescriptions = [] } = {}) {
+  if (Array.isArray(args.segments)) {
+    throw new PolicyError(
+      'add_long_video_segment accepts ONE segment per call (do not pass a "segments" array). ' +
+      'Use init_long_video -> add_long_video_segment (one per segment) -> process_long_video.'
+    );
+  }
+  const prev = existing && typeof existing === 'object' ? { ...existing } : {};
+  const defaultSec = Math.min(LONG_VIDEO_LIMITS.MAX_SEG_SECONDS, Math.max(LONG_VIDEO_LIMITS.MIN_SEG_SECONDS, Number(project.config.shot_seconds) || 8));
+  const mergedRaw = {
+    title: args.title !== undefined ? args.title : prev.title,
+    seconds: args.seconds !== undefined ? args.seconds : (args.duration !== undefined ? args.duration : (prev.seconds ?? defaultSec)),
+    negative_prompt: args.negative_prompt !== undefined ? args.negative_prompt : prev.negative_prompt,
+    seed: args.seed !== undefined ? args.seed : prev.seed,
+    cut_transition: args.cut_transition !== undefined ? args.cut_transition : prev.cut_transition,
+    first_frame: args.first_frame !== undefined ? args.first_frame : prev.first_frame,
+    last_frame: args.last_frame !== undefined ? args.last_frame : prev.last_frame,
+    character_refs: args.character_refs !== undefined ? args.character_refs : (prev.character_refs || []),
+    object_refs: args.object_refs !== undefined ? args.object_refs : (prev.object_refs || []),
+    location_ref: args.location_ref !== undefined ? args.location_ref : (prev.location_ref || null),
+    audio_refs: args.audio_refs !== undefined ? args.audio_refs : (prev.audio_refs || []),
+    raw_reference_images: args.reference_images !== undefined ? args.reference_images : (prev.raw_reference_images || []),
+    raw_reference_audios: args.reference_audios !== undefined ? args.reference_audios : (prev.raw_reference_audios || []),
+    dialogue: args.dialogue !== undefined ? args.dialogue : (prev.dialogue || null),
+    allow_over_budget: args.allow_over_budget === true,
+    sub_shots: args.sub_shots !== undefined ? args.sub_shots : (prev.sub_shots || []),
+    visual_style: args.visual_style !== undefined ? args.visual_style : (prev.visual_style || ''),
+    summary: args.summary !== undefined ? args.summary : (prev.summary || ''),
+    action_description: args.action_description !== undefined ? args.action_description : (prev.action_description || ''),
+    camera_motion: args.camera_motion !== undefined ? args.camera_motion : (prev.camera_motion || ''),
+    soundscape: args.soundscape !== undefined ? args.soundscape : (prev.soundscape || ''),
+    music_prompt: args.music_prompt !== undefined ? args.music_prompt : (prev.music_prompt || ''),
+    prompt: args.prompt !== undefined ? args.prompt : (prev.raw_prompt || '')
+  };
+
+  const { refImages: segImgs, refDescriptions: segRefDescs } = resolveLongVideoImageRefs(project, {
+    character_refs: mergedRaw.character_refs,
+    object_refs: mergedRaw.object_refs,
+    location_ref: mergedRaw.location_ref,
+    reference_images: mergedRaw.raw_reference_images
+  });
+  const segAuds = resolveLongVideoAudioRefs(project, {
+    audio_refs: mergedRaw.audio_refs,
+    reference_audios: mergedRaw.raw_reference_audios
+  });
+
+  const seconds = Number(mergedRaw.seconds) || defaultSec;
+  const wps = project.config.words_per_second || 5;
+  const minWps = project.config.min_words_per_second || 3;
+  const pacing = analyzeDialoguePacing(mergedRaw.dialogue, seconds, wps, minWps);
+  if (!pacing.within_budget && !mergedRaw.allow_over_budget) {
+    throw new PolicyError(
+      `Segment dialogue exceeds ${wps} words/sec budget for ${seconds}s: ` +
+      `${pacing.word_count} words > ${pacing.max_words} max words (~${pacing.estimated_dialogue_sec}s).`
+    );
+  }
+
+  const allRefDescs = [...sharedRefDescriptions, ...segRefDescs];
+  const hasStructuredFields = !!(
+    str(mergedRaw.prompt).trim() ||
+    str(mergedRaw.action_description).trim() ||
+    str(mergedRaw.summary).trim() ||
+    (Array.isArray(mergedRaw.sub_shots) && mergedRaw.sub_shots.length) ||
+    mergedRaw.dialogue
+  );
+  if (!hasStructuredFields) {
+    throw new PolicyError('Provide either a Ref2VA "prompt" or structured shot fields ("action_description", "summary", "sub_shots", or "dialogue").');
+  }
+
+  const compiledPrompt = buildShotRef2VaPrompt(
+    mergedRaw,
+    allRefDescs,
+    {
+      hasFirstFrame: !!str(mergedRaw.first_frame).trim(),
+      hasLastFrame: !!str(mergedRaw.last_frame).trim(),
+      hasPose: false,
+      visualStyle: project.style
+    }
+  );
+
+  const normalized = normalizeLongVideoSegment({
+    title: mergedRaw.title,
+    prompt: compiledPrompt,
+    negative_prompt: mergedRaw.negative_prompt,
+    seconds,
+    seed: mergedRaw.seed,
+    cut_transition: mergedRaw.cut_transition,
+    first_frame: mergedRaw.first_frame,
+    last_frame: mergedRaw.last_frame,
+    reference_images: segImgs,
+    reference_audios: segAuds
+  }, {
+    sharedConfig,
+    defaultSeconds: defaultSec,
+    formatMiniMaxH3Prompt
+  });
+
+  return {
+    ...normalized,
+    character_refs: mergedRaw.character_refs,
+    object_refs: mergedRaw.object_refs,
+    location_ref: mergedRaw.location_ref,
+    audio_refs: mergedRaw.audio_refs,
+    raw_reference_images: mergedRaw.raw_reference_images,
+    raw_reference_audios: mergedRaw.raw_reference_audios,
+    dialogue: mergedRaw.dialogue,
+    dialogue_pacing: {
+      word_count: pacing.word_count,
+      max_words: pacing.max_words,
+      actual_words_per_second: pacing.actual_words_per_second,
+      pacing_status: pacing.pacing_status
+    },
+    sub_shots: mergedRaw.sub_shots,
+    visual_style: mergedRaw.visual_style,
+    summary: mergedRaw.summary,
+    action_description: mergedRaw.action_description,
+    camera_motion: mergedRaw.camera_motion,
+    soundscape: mergedRaw.soundscape,
+    music_prompt: mergedRaw.music_prompt,
+    raw_prompt: str(mergedRaw.prompt).trim()
+  };
+}
+
+const AGENT_LONG_SHARED_PROPS = {
+  title: { type: 'string', description: 'Optional long-video title (defaults to project title).' },
+  size: { type: 'string', description: 'Resolution WIDTHxHEIGHT (defaults to project video_size, e.g. "416x768").' },
+  variant: { type: 'string', enum: ['original', 's3'], description: 'MiniMax H3 manifest variant (default from project: "original").' },
+  preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'] },
+  steps: { type: 'number', description: 'Denoising steps (defaults to project steps = 35).' },
+  cfg_scale: { type: 'number', description: 'CFG scale 1.0..20.0 (defaults to project cfg_scale = 1).' },
+  cfg: { type: 'number', description: 'Alias for cfg_scale.' },
+  seed: { type: 'number', description: 'Base non-negative integer RNG seed.' },
+  negative_prompt: { type: 'string', description: 'Shared default negative prompt (segments can override individually).' },
+  audio_continuation: { type: 'boolean', description: 'Continuous audio across segments (optional; ON / true by default).' },
+  overlap_frames: { type: 'number', enum: [0, 17, 34], description: 'Cross-segment overlap frames: 0, 17 (default), or 34.' },
+  ace_music: LONG_VIDEO_ACE_MUSIC_SCHEMA,
+  driving_audio: { type: 'string', description: 'Optional external driving audio file for lip-sync (mutually exclusive with ace_music.enabled=true).' },
+  driving_audio_asset_id: { type: 'string', description: 'Optional project audio asset ID from create_audio_asset to use as driving_audio.' },
+  first_frame: { type: 'string', description: 'Optional shared opening keyframe image path for segment 1.' },
+  last_frame: { type: 'string', description: 'Optional shared closing keyframe image path for the final segment.' },
+  character_refs: { type: 'array', description: 'Shared project character sheets applied to all segments.' },
+  object_refs: { type: 'array', description: 'Shared project object sheets applied to all segments.' },
+  location_ref: { description: 'Shared project location sheet applied to all segments.' },
+  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference image paths (separate from reference_audios; combined <= 9).' },
+  audio_refs: { type: 'array', description: 'Shared project audio asset IDs applied to all segments (separate from reference_images; combined <= 3).' },
+  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference audio file paths (separate from reference_images; combined <= 3).' },
+  enable_teacache: { type: 'boolean' },
+  high_quality: { type: 'boolean' },
+  pin_driven_audio_clean: { type: 'boolean' },
+  loras: { type: 'array' },
+  path: { type: 'string', description: 'Optional output MP4 path (default: studio/final/<project>-long.mp4).' }
+};
+
+const AGENT_LONG_SEGMENT_PROPS = {
+  title: { type: 'string', description: 'Short title for this segment.' },
+  seconds: { type: 'number', description: 'Segment duration in seconds: 5..14.375 (default: project shot_seconds = 8; or 1 for dev). Total across all segments <= 600s (10 min).' },
+  prompt: { type: 'string', description: 'Optional explicit Ref2VA 6-section prompt (if omitted, compiled automatically from character/object/location refs + action/dialogue fields).' },
+  negative_prompt: { type: 'string', description: 'Optional per-segment negative prompt overriding shared negative_prompt.' },
+  seed: { type: 'number', description: 'Optional per-segment RNG seed.' },
+  cut_transition: { type: 'boolean', description: 'Hard scene cut at start of this segment instead of visual continuation (default false).' },
+  first_frame: { type: 'string', description: 'Optional segment opening keyframe image path.' },
+  last_frame: { type: 'string', description: 'Optional segment closing keyframe image path.' },
+  character_refs: { type: 'array', description: 'Additional per-segment character sheet refs from studio/project.json.' },
+  object_refs: { type: 'array', description: 'Additional per-segment object sheet refs from studio/project.json.' },
+  location_ref: { description: 'Additional per-segment location sheet ref from studio/project.json.' },
+  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference image paths (separate from reference_audios; combined <= 9).' },
+  audio_refs: { type: 'array', description: 'Additional per-segment audio asset IDs from studio/project.json (separate from reference_images; combined <= 3).' },
+  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference audio file paths (separate from reference_images; combined <= 3).' },
+  dialogue: { oneOf: [{ type: 'string' }, { type: 'array' }], description: 'Optional spoken dialogue (validated at 3-5 words/sec).' },
+  allow_over_budget: { type: 'boolean' },
+  sub_shots: { type: 'array', items: { type: 'object' } },
+  visual_style: { type: 'string' },
+  summary: { type: 'string' },
+  action_description: { type: 'string' },
+  camera_motion: { type: 'string' },
+  soundscape: { type: 'string' },
+  music_prompt: { type: 'string' }
+};
+
+videoAgentTools.push(
+  {
+    name: 'init_long_video',
+    destructive: true,
+    description:
+      'Step 1 of the split Video Agent long-video workflow (up to 10 minutes / 600s / 120 segments via MiniMax H3 `/v1/long-videos`). ' +
+      'Initializes `project.long_video` inheriting project defaults (`video_size`, `variant`, `steps`, `cfg_scale`, `enable_teacache`), ' +
+      'with `audio_continuation` ON by default, optional `ace_music` (ACE-Music V1 + lip-sync) OFF by default, and separate shared image/audio references. ' +
+      'Follow with `add_long_video_segment` (once per segment), optionally `view_long_video` / `edit_long_video` / `delete_long_video`, and finally `process_long_video`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...AGENT_LONG_SHARED_PROPS,
+        keep_segments: { type: 'boolean', description: 'Keep existing long-video segments when re-initializing (default: false).' }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: true });
+      const keepSegments = args.keep_segments === true;
+      const existingLv = keepSegments ? project.long_video : null;
+
+      let drivingAudio = args.driving_audio;
+      if (args.driving_audio_asset_id) {
+        const asset = project.audio_assets?.[slugify(args.driving_audio_asset_id)];
+        if (!asset?.path) throw new PolicyError(`Audio asset "${args.driving_audio_asset_id}" not found in studio/project.json.`);
+        drivingAudio = asset.path;
+      }
+
+      const { refImages: sharedImgs, refDescriptions: sharedRefDescriptions } = resolveLongVideoImageRefs(project, {
+        character_refs: args.character_refs,
+        object_refs: args.object_refs,
+        location_ref: args.location_ref,
+        reference_images: args.reference_images
+      });
+      const sharedAuds = resolveLongVideoAudioRefs(project, {
+        audio_refs: args.audio_refs,
+        reference_audios: args.reference_audios
+      });
+
+      const baseSeedCfg = existingLv?.config || {
+        title: project.title,
+        size: project.config.video_size || '416x768',
+        variant: project.config.variant || 'original',
+        steps: project.config.steps ?? 35,
+        cfg_scale: project.config.cfg_scale ?? 1,
+        enable_teacache: project.config.enable_teacache !== false,
+        audio_continuation: true,
+        overlap_frames: 17,
+        ace_music: { enabled: false }
+      };
+
+      const cfg = normalizeLongVideoConfig({
+        ...args,
+        ...(drivingAudio !== undefined ? { driving_audio: drivingAudio } : {}),
+        ...(sharedImgs.length || args.reference_images !== undefined || args.character_refs !== undefined || args.object_refs !== undefined || args.location_ref !== undefined
+          ? { reference_images: sharedImgs }
+          : {}),
+        ...(sharedAuds.length || args.reference_audios !== undefined || args.audio_refs !== undefined
+          ? { reference_audios: sharedAuds }
+          : {})
+      }, {
+        existing: baseSeedCfg,
+        defaultSize: project.config.video_size || '416x768',
+        resolveVideoLoras
+      });
+
+      const segments = keepSegments && Array.isArray(existingLv?.segments) ? existingLv.segments : [];
+      const totals = validateLongVideoPlanTotals(cfg, segments);
+
+      project.long_video = {
+        initialized: true,
+        status: 'draft',
+        config: cfg,
+        shared_ref_descriptions: sharedRefDescriptions,
+        segments,
+        output_path: existingLv?.output_path || null,
+        error: null,
+        updated_at: new Date().toISOString()
+      };
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+
+      return JSON.stringify({
+        status: 'draft',
+        config: cfg,
+        ...totals,
+        max_seconds: LONG_VIDEO_LIMITS.MAX_TOTAL_SECONDS,
+        max_segments: LONG_VIDEO_LIMITS.MAX_SEGMENTS
+      }, null, 2);
+    }
+  },
+  {
+    name: 'add_long_video_segment',
+    destructive: true,
+    description:
+      'Step 2 of the split Video Agent long-video workflow: add ONE segment to `project.long_video` (call once per segment; do not pass a segments array). ' +
+      'Resolves `character_refs`, `object_refs`, `location_ref` + `reference_images` separately from `audio_refs` + `reference_audios`, validates dialogue pacing (3-5 words/sec), ' +
+      'compiles the Ref2VA 6-section prompt, and enforces the 10-minute (600s / 14,400 frames) limit. Pass optional 1-based `index` to insert.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: 'Optional 1-based position to insert at (default: append).' },
+        ...AGENT_LONG_SEGMENT_PROPS
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      if (!project.long_video) {
+        throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` first.');
+      }
+      const lv = project.long_video;
+      const seg = buildAgentLongSegment(project, args, {
+        sharedConfig: lv.config,
+        sharedRefDescriptions: lv.shared_ref_descriptions || []
+      });
+
+      const list = Array.isArray(lv.segments) ? [...lv.segments] : [];
+      let insertAt = list.length + 1;
+      if (args.index !== undefined && args.index !== null && args.index !== '') {
+        const rawIdx = Number(args.index);
+        if (!Number.isInteger(rawIdx) || rawIdx < 1 || rawIdx > list.length + 1) {
+          throw new PolicyError(`"index" must be an integer between 1 and ${list.length + 1}.`);
+        }
+        insertAt = rawIdx;
+      }
+      list.splice(insertAt - 1, 0, seg);
+      const totals = validateLongVideoPlanTotals(lv.config, list);
+
+      lv.segments = list;
+      lv.status = 'draft';
+      lv.error = null;
+      lv.updated_at = new Date().toISOString();
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+
+      return JSON.stringify({
+        added_index: insertAt,
+        segment: {
+          index: insertAt,
+          title: seg.title,
+          seconds: seg.seconds,
+          cut_transition: seg.cut_transition,
+          reference_images: seg.reference_images,
+          reference_audios: seg.reference_audios,
+          negative_prompt: seg.negative_prompt || '',
+          dialogue_pacing: seg.dialogue_pacing,
+          prompt: seg.prompt
+        },
+        ...totals
+      }, null, 2);
+    }
+  },
+  {
+    name: 'view_long_video',
+    readOnly: true,
+    description:
+      'View the Video Agent long-video plan (`project.long_video`): shared settings (`audio_continuation`, `ace_music`, refs) and every segment (#1..#N) with full compiled prompts, negative prompts, and separate image/audio references.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: 'Optional 1-based segment index to view only that segment.' }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        return JSON.stringify({
+          initialized: false,
+          message: 'No long-video plan initialized yet. Call `video_agent__init_long_video` first.'
+        }, null, 2);
+      }
+      const segs = Array.isArray(lv.segments) ? lv.segments : [];
+      if (args.index !== undefined && args.index !== null && args.index !== '') {
+        const idx = Number(args.index);
+        if (!Number.isInteger(idx) || idx < 1 || idx > segs.length) {
+          throw new PolicyError(`No long-video segment found at index #${args.index}.`);
+        }
+        return JSON.stringify({ index: idx, ...segs[idx - 1] }, null, 2);
+      }
+      const totalSeconds = Number(segs.reduce((a, s) => a + (Number(s.seconds) || 8), 0).toFixed(2));
+      const estimatedFrames = segs.reduce((a, s) => a + estimateLongSegmentFrames(s.seconds), 0);
+      return JSON.stringify({
+        initialized: true,
+        status: lv.status,
+        output_path: lv.output_path || null,
+        error: lv.error || null,
+        config: lv.config,
+        segment_count: segs.length,
+        total_seconds: totalSeconds,
+        estimated_frames: estimatedFrames,
+        max_seconds: LONG_VIDEO_LIMITS.MAX_TOTAL_SECONDS,
+        max_segments: LONG_VIDEO_LIMITS.MAX_SEGMENTS,
+        segments: segs.map((s, i) => ({
+          index: i + 1,
+          title: s.title,
+          seconds: s.seconds,
+          cut_transition: !!s.cut_transition,
+          seed: s.seed ?? null,
+          negative_prompt: s.negative_prompt || '',
+          first_frame: s.first_frame || '',
+          last_frame: s.last_frame || '',
+          reference_images: s.reference_images || [],
+          reference_audios: s.reference_audios || [],
+          dialogue_pacing: s.dialogue_pacing || null,
+          prompt: s.prompt
+        }))
+      }, null, 2);
+    }
+  },
+  {
+    name: 'edit_long_video',
+    destructive: true,
+    description:
+      'Edit `project.long_video`: omit `index` to edit shared long-video settings (`audio_continuation`, `overlap_frames`, `ace_music`, `driving_audio`, shared refs, resolution, steps, etc.), ' +
+      'OR pass 1-based `index` to edit a specific segment (prompt/action/dialogue, `negative_prompt`, `seconds`, refs, keyframes, `cut_transition`, or `move_to` to reorder).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: 'Optional 1-based segment index to edit. Omit to edit shared long-video settings.' },
+        move_to: { type: 'number', description: 'Optional new 1-based position when editing a segment.' },
+        ...AGENT_LONG_SHARED_PROPS,
+        ...AGENT_LONG_SEGMENT_PROPS
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` first.');
+      }
+
+      if (args.index !== undefined && args.index !== null && args.index !== '') {
+        const idx = Number(args.index);
+        if (!Number.isInteger(idx) || idx < 1 || idx > lv.segments.length) {
+          throw new PolicyError(`No long-video segment found at index #${args.index}.`);
+        }
+        const updated = buildAgentLongSegment(project, args, {
+          existing: lv.segments[idx - 1],
+          sharedConfig: lv.config,
+          sharedRefDescriptions: lv.shared_ref_descriptions || []
+        });
+        const list = [...lv.segments];
+        list[idx - 1] = updated;
+        let finalIndex = idx;
+        if (args.move_to !== undefined && args.move_to !== null && args.move_to !== '') {
+          const target = Number(args.move_to);
+          if (!Number.isInteger(target) || target < 1 || target > list.length) {
+            throw new PolicyError(`"move_to" must be an integer between 1 and ${list.length}.`);
+          }
+          const [moved] = list.splice(idx - 1, 1);
+          list.splice(target - 1, 0, moved);
+          finalIndex = target;
+        }
+        const totals = validateLongVideoPlanTotals(lv.config, list);
+        lv.segments = list;
+        lv.status = 'draft';
+        lv.error = null;
+        lv.updated_at = new Date().toISOString();
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+        return JSON.stringify({
+          edited_index: idx,
+          final_index: finalIndex,
+          segment: { index: finalIndex, title: updated.title, seconds: updated.seconds, prompt: updated.prompt, negative_prompt: updated.negative_prompt || '' },
+          ...totals
+        }, null, 2);
+      }
+
+      // Edit shared settings
+      let drivingAudio = args.driving_audio;
+      if (args.driving_audio_asset_id) {
+        const asset = project.audio_assets?.[slugify(args.driving_audio_asset_id)];
+        if (!asset?.path) throw new PolicyError(`Audio asset "${args.driving_audio_asset_id}" not found in studio/project.json.`);
+        drivingAudio = asset.path;
+      }
+      const touchesImgs = args.character_refs !== undefined || args.object_refs !== undefined || args.location_ref !== undefined || args.reference_images !== undefined;
+      const touchesAuds = args.audio_refs !== undefined || args.reference_audios !== undefined;
+      let sharedImgs;
+      if (touchesImgs) {
+        const res = resolveLongVideoImageRefs(project, {
+          character_refs: args.character_refs,
+          object_refs: args.object_refs,
+          location_ref: args.location_ref,
+          reference_images: args.reference_images
+        });
+        sharedImgs = res.refImages;
+        lv.shared_ref_descriptions = res.refDescriptions;
+      }
+      const sharedAuds = touchesAuds
+        ? resolveLongVideoAudioRefs(project, { audio_refs: args.audio_refs, reference_audios: args.reference_audios })
+        : undefined;
+
+      const updatedCfg = normalizeLongVideoConfig({
+        ...args,
+        ...(drivingAudio !== undefined ? { driving_audio: drivingAudio } : {}),
+        ...(sharedImgs !== undefined ? { reference_images: sharedImgs } : {}),
+        ...(sharedAuds !== undefined ? { reference_audios: sharedAuds } : {})
+      }, {
+        existing: lv.config,
+        defaultSize: project.config.video_size || '416x768',
+        resolveVideoLoras
+      });
+      const totals = validateLongVideoPlanTotals(updatedCfg, lv.segments || []);
+      lv.config = updatedCfg;
+      lv.status = 'draft';
+      lv.error = null;
+      lv.updated_at = new Date().toISOString();
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+      return JSON.stringify({ updated_shared: true, config: updatedCfg, ...totals }, null, 2);
+    }
+  },
+  {
+    name: 'delete_long_video',
+    destructive: true,
+    description:
+      'Delete one segment by 1-based `index` from `project.long_video`, clear all segments (`segments_only: true`), or remove the entire long-video plan (`all: true`).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: '1-based segment index to delete.' },
+        segments_only: { type: 'boolean', description: 'Clear all segments while preserving shared settings.' },
+        all: { type: 'boolean', description: 'Delete the entire long-video plan from studio/project.json.' }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        return JSON.stringify({ deleted: false, message: 'No long-video plan exists in this project.' }, null, 2);
+      }
+      if (args.all === true) {
+        const count = (lv.segments || []).length;
+        project.long_video = null;
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+        return JSON.stringify({ deleted: true, scope: 'all', removed_segments: count }, null, 2);
+      }
+      if (args.segments_only === true) {
+        const count = (lv.segments || []).length;
+        lv.segments = [];
+        lv.status = 'draft';
+        lv.error = null;
+        lv.updated_at = new Date().toISOString();
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+        return JSON.stringify({ deleted: true, scope: 'segments_only', removed_segments: count }, null, 2);
+      }
+      const idx = Number(args.index);
+      if (!Number.isInteger(idx) || idx < 1 || idx > (lv.segments || []).length) {
+        throw new PolicyError('Pass a valid 1-based segment "index" to delete, or set segments_only=true / all=true.');
+      }
+      lv.segments.splice(idx - 1, 1);
+      lv.status = 'draft';
+      lv.error = null;
+      lv.updated_at = new Date().toISOString();
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+      return JSON.stringify({
+        deleted: true,
+        removed_index: idx,
+        remaining_segments: lv.segments.length
+      }, null, 2);
+    }
+  },
+  {
+    name: 'process_long_video',
+    destructive: true,
+    description:
+      'Step 3 of the split Video Agent long-video workflow: render `project.long_video` via MiniMax H3 `/v1/long-videos` (single-pass batched prompt encoding, resident DiT reuse, continuous audio by default, optional ACE-Music V1 + lip-sync). ' +
+      'Saves the stitched MP4 into `studio/final/<project>-long.mp4`, optionally upscales with SeedVR2 (`upscale: true`), updates `studio/project.json`, and restarts the LLM server.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Optional output MP4 path relative to chat folder. Default: studio/final/<project>-long.mp4.' },
+        upscale: { type: 'boolean', description: 'Optional SeedVR2 upscale after long-video generation (default: false).' },
+        upscale_model: { type: 'string', enum: ['3b', '7b'] },
+        upscale_scale: { type: 'number', enum: [2, 4] }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` and `video_agent__add_long_video_segment` first.');
+      }
+      const segments = Array.isArray(lv.segments) ? lv.segments : [];
+      if (!segments.length) {
+        throw new PolicyError('Long-video plan has 0 segments. Call `video_agent__add_long_video_segment` first.');
+      }
+      if (args.upscale === true) assertUpscalerReady();
+
+      const baseRel = str(args.path).trim() || str(lv.config?.path).trim() || `${STUDIO_DIR}/final/${slugify(project.title, 'video')}-long.mp4`;
+      const outRel = /\.mp4$/i.test(baseRel) ? baseRel : `${baseRel}.mp4`;
+
+      lv.status = 'running';
+      lv.error = null;
+      saveProject(project);
+
+      try {
+        const res = await runLongVideoFromPlan({
+          config: lv.config,
+          segments,
+          outRel,
+          toolName: 'video_agent__process_long_video'
+        });
+
+        let finalRel = res.rel;
+        let finalBytes = res.bytes;
+        let upscaledRel = null;
+        if (args.upscale === true) {
+          const upRes = await upscaleVideo({
+            srcAbs: res.abs,
+            model: args.upscale_model,
+            scale: args.upscale_scale,
+            outDir: path.dirname(res.abs)
+          });
+          upscaledRel = toRel(upRes.abs);
+          finalRel = upscaledRel;
+          finalBytes = upRes.bytes;
+        }
+
+        lv.status = 'done';
+        lv.output_path = finalRel;
+        lv.error = null;
+        lv.updated_at = new Date().toISOString();
+        project.final_video = finalRel;
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+
+        return JSON.stringify({
+          final_video: finalRel,
+          raw_long_video: res.rel,
+          upscaled_video: upscaledRel,
+          segment_count: segments.length,
+          total_seconds: res.totals.total_seconds,
+          audio_continuation: lv.config?.audio_continuation !== false,
+          ace_music_enabled: !!lv.config?.ace_music?.enabled,
+          bytes: finalBytes,
+          message: `Generated long video (${segments.length} segment(s), ~${res.totals.total_seconds}s) with MiniMax H3. The video server was stopped and the LLM server was restarted.`
+        }, null, 2);
+      } catch (err) {
+        lv.status = err?.name === 'AbortError' ? 'draft' : 'failed';
+        lv.error = err?.name === 'AbortError' ? null : str(err?.message || err);
+        lv.updated_at = new Date().toISOString();
+        saveProject(project);
+        throw err;
+      }
+    }
+  }
+);

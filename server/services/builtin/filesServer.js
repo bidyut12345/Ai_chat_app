@@ -10,6 +10,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
 import { resolvePath, PolicyError } from './policy.js';
 import { trackFile } from '../fileChanges.js';
 import {
@@ -20,7 +21,8 @@ import {
   safeEntryName
 } from './zip.js';
 
-const READ_CAP_BYTES = 200000;
+const READ_CAP_BYTES = 2 * 1024 * 1024;
+const MAX_READ_CHARS = 12000;
 const LIST_CAP = 2000;
 
 function fmtBytes(n) {
@@ -30,18 +32,22 @@ function fmtBytes(n) {
 }
 
 function globToRegExp(glob) {
+  const norm = String(glob || '').replace(/\\/g, '/');
   let out = '';
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
+  for (let i = 0; i < norm.length; i++) {
+    const c = norm[i];
     if (c === '*') {
-      if (glob[i + 1] === '*') {
-        out += '.*';
-        i++;
-        if (glob[i + 1] === '/') i++;
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
       } else out += '[^/]*';
     } else if (c === '?') out += '[^/]';
     else if ('\\^$.|+()[]{}'.includes(c)) out += `\\${c}`;
-    else if (c === path.sep || c === '/') out += '/';
     else out += c;
   }
   return new RegExp(`^${out}$`, 'i');
@@ -52,18 +58,18 @@ const IGNORED_DIRS = new Set([
   'venv', '.venv', '__pycache__', '.turbo', '.parcel-cache'
 ]);
 
-async function* walk(dir, recursive) {
+async function* walk(dir, recursive, maxDepth = Infinity, depth = 1) {
   const entries = await fsp.readdir(dir, { withFileTypes: true });
   for (const e of entries) {
     const full = path.join(dir, e.name);
-    yield { entry: e, full };
-    if (recursive && e.isDirectory() && !IGNORED_DIRS.has(e.name)) {
-      yield* walk(full, true);
+    yield { entry: e, full, depth };
+    if (recursive && depth < maxDepth && e.isDirectory() && !IGNORED_DIRS.has(e.name)) {
+      yield* walk(full, true, maxDepth, depth + 1);
     }
   }
 }
 
-const PLACEHOLDER_RE = /^\/\*\s*Content elided from history:\s*\d+\s*characters?\s*\*\/$/i;
+const PLACEHOLDER_RE = /^\/\*\s*(?:Content|Replacement snippet|Target snippet) elided from history:\s*\d+\s*characters?\s*\*\/$/i;
 
 function sha256Hex(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -98,14 +104,69 @@ async function verifyWrite(filePath, expectedContent) {
   };
 }
 
-function checkDelimiters(content) {
+function isEscaped(content, idx) {
+  let count = 0;
+  for (let j = idx - 1; j >= 0 && content[j] === '\\'; j--) count++;
+  return count % 2 === 1;
+}
+
+function lineColAt(content, idx) {
+  let line = 1;
+  let col = 1;
+  for (let i = 0; i < idx && i < content.length; i++) {
+    if (content[i] === '\n') { line++; col = 1; }
+    else col++;
+  }
+  return { line, col };
+}
+
+function hasClosingQuoteOnLine(content, start, quote, allowBacktickEscape = false) {
+  for (let j = start + 1; j < content.length; j++) {
+    const ch = content[j];
+    if (ch === '\n' || ch === '\r') return false;
+    if (ch === quote) {
+      if (allowBacktickEscape) {
+        let bt = 0;
+        for (let k = j - 1; k >= start && content[k] === '`'; k--) bt++;
+        if (bt % 2 === 1) continue;
+      } else if (isEscaped(content, j)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkDelimiters(content, ext = '') {
   const stack = [];
   const pairs = { ')': '(', ']': '[', '}': '{' };
+  const isPy = ext === '.py';
+  const isPs = ext === '.ps1';
+  const isJsx = ext === '.jsx' || ext === '.tsx';
+
   let inSingle = false;
   let inDouble = false;
   let inBacktick = false;
+  let inTripleSingle = false;
+  let inTripleDouble = false;
+  let inPsHereSingle = false;
+  let inPsHereDouble = false;
   let inLineComment = false;
   let inBlockComment = false;
+  let inRegex = false;
+  let inRegexClass = false;
+  // Track template-literal brace nesting (`${ ... }`) so braces inside
+  // expressions are balanced without leaving template-literal mode prematurely.
+  const templateBraceDepths = [];
+  let lastSigChar = '';
+  let lastWord = '';
+
+  const isRegexAllowedAfter = () => {
+    if (!lastSigChar) return true;
+    if ('(,=:[!&|?;{}+-*%^~<>'.includes(lastSigChar)) return true;
+    return /^(return|case|throw|typeof|void|delete|in|of|instanceof|new|yield|await|else|do)$/.test(lastWord);
+  };
 
   for (let i = 0; i < content.length; i++) {
     const c = content[i];
@@ -116,38 +177,182 @@ function checkDelimiters(content) {
       continue;
     }
     if (inBlockComment) {
-      if (c === '*' && next === '/') { inBlockComment = false; i++; }
+      if (isPs ? (c === '#' && next === '>') : (c === '*' && next === '/')) {
+        inBlockComment = false;
+        i++;
+      }
       continue;
     }
-    if (c === '/' && next === '/' && !inSingle && !inDouble && !inBacktick) {
-      inLineComment = true; i++; continue;
+    if (inPsHereSingle) {
+      if (c === "'" && next === '@' && (i === 0 || content[i - 1] === '\n')) {
+        inPsHereSingle = false;
+        i++;
+      }
+      continue;
     }
-    if (c === '/' && next === '*' && !inSingle && !inDouble && !inBacktick) {
-      inBlockComment = true; i++; continue;
+    if (inPsHereDouble) {
+      if (c === '"' && next === '@' && (i === 0 || content[i - 1] === '\n')) {
+        inPsHereDouble = false;
+        i++;
+      }
+      continue;
     }
-    if (c === "'" && !inDouble && !inBacktick && content[i - 1] !== '\\') {
-      inSingle = !inSingle; continue;
+    if (inTripleSingle) {
+      if (c === "'" && content[i + 1] === "'" && content[i + 2] === "'" && !isEscaped(content, i)) {
+        inTripleSingle = false;
+        i += 2;
+      }
+      continue;
     }
-    if (c === '"' && !inSingle && !inBacktick && content[i - 1] !== '\\') {
-      inDouble = !inDouble; continue;
+    if (inTripleDouble) {
+      if (c === '"' && content[i + 1] === '"' && content[i + 2] === '"' && !isEscaped(content, i)) {
+        inTripleDouble = false;
+        i += 2;
+      }
+      continue;
     }
-    if (c === '`' && !inSingle && !inDouble && content[i - 1] !== '\\') {
-      inBacktick = !inBacktick; continue;
+    if (inRegex) {
+      if (c === '\n' || c === '\r') { inRegex = false; inRegexClass = false; continue; }
+      if (isEscaped(content, i)) continue;
+      if (c === '[') { inRegexClass = true; continue; }
+      if (c === ']') { inRegexClass = false; continue; }
+      if (c === '/' && !inRegexClass) { inRegex = false; lastSigChar = '/'; lastWord = ''; }
+      continue;
     }
-    if (inSingle || inDouble || inBacktick) continue;
+    if (inSingle) {
+      if (c === '\n' && !isPs && !isEscaped(content, i)) { inSingle = false; continue; }
+      if (isPs && c === "'") {
+        if (next === "'") { i++; continue; }
+        inSingle = false;
+        continue;
+      }
+      if (!isPs && c === "'" && !isEscaped(content, i)) inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (c === '\n' && !isPs && !isEscaped(content, i)) { inDouble = false; continue; }
+      if (isPs && c === '`') { i++; continue; }
+      if (c === '"' && (isPs || !isEscaped(content, i))) inDouble = false;
+      continue;
+    }
+    if (inBacktick) {
+      if (c === '$' && next === '{' && !isEscaped(content, i)) {
+        templateBraceDepths.push(stack.length);
+        stack.push({ ch: '{', pos: i });
+        inBacktick = false;
+        i++;
+        lastSigChar = '{';
+        lastWord = '';
+        continue;
+      }
+      if (c === '`' && !isEscaped(content, i)) inBacktick = false;
+      continue;
+    }
+
+    // Comments
+    if (isPy || isPs) {
+      if (isPs && c === '<' && next === '#') { inBlockComment = true; i++; continue; }
+      if (c === '#') { inLineComment = true; continue; }
+    } else {
+      if (c === '/' && next === '/') { inLineComment = true; i++; continue; }
+      if (c === '/' && next === '*') { inBlockComment = true; i++; continue; }
+    }
+
+    // Here-strings (PowerShell)
+    if (isPs && c === '@' && (next === "'" || next === '"')) {
+      let k = i + 2;
+      while (k < content.length && (content[k] === ' ' || content[k] === '\t')) k++;
+      if (content[k] === '\r' || content[k] === '\n') {
+        if (next === "'") inPsHereSingle = true;
+        else inPsHereDouble = true;
+        i = k;
+        continue;
+      }
+    }
+
+    // Triple-quoted strings (Python)
+    if (isPy && c === "'" && content[i + 1] === "'" && content[i + 2] === "'") {
+      inTripleSingle = true; i += 2; continue;
+    }
+    if (isPy && c === '"' && content[i + 1] === '"' && content[i + 2] === '"') {
+      inTripleDouble = true; i += 2; continue;
+    }
+
+    // Regex literals (JS/TS/JSX/TSX)
+    if (!isPy && !isPs && c === '/' && isRegexAllowedAfter()) {
+      let closed = false;
+      let inCls = false;
+      for (let j = i + 1; j < content.length; j++) {
+        const ch = content[j];
+        if (ch === '\n' || ch === '\r') break;
+        if (isEscaped(content, j)) continue;
+        if (ch === '[') inCls = true;
+        else if (ch === ']') inCls = false;
+        else if (ch === '/' && !inCls) { closed = true; break; }
+      }
+      if (closed) { inRegex = true; inRegexClass = false; continue; }
+    }
+
+    // Strings
+    if (c === "'") {
+      if (!isJsx || hasClosingQuoteOnLine(content, i, "'")) inSingle = true;
+      continue;
+    }
+    if (c === '"') {
+      if (!isJsx || hasClosingQuoteOnLine(content, i, '"')) inDouble = true;
+      continue;
+    }
+    if (!isPy && !isPs && c === '`') { inBacktick = true; continue; }
 
     if (c === '(' || c === '[' || c === '{') {
-      stack.push(c);
+      stack.push({ ch: c, pos: i });
+      lastSigChar = c;
+      lastWord = '';
     } else if (c === ')' || c === ']' || c === '}') {
-      if (!stack.length || stack.pop() !== pairs[c]) {
-        throw new Error(`Unbalanced delimiter "${c}" at character ${i}`);
+      if (!stack.length || stack[stack.length - 1].ch !== pairs[c]) {
+        const lc = lineColAt(content, i);
+        throw new Error(`Unbalanced delimiter "${c}" at line ${lc.line}, col ${lc.col}`);
+      }
+      stack.pop();
+      if (c === '}' && templateBraceDepths.length && stack.length === templateBraceDepths[templateBraceDepths.length - 1]) {
+        templateBraceDepths.pop();
+        inBacktick = true;
+        continue;
+      }
+      lastSigChar = c;
+      lastWord = '';
+    } else if (!/\s/.test(c)) {
+      lastSigChar = c;
+      if (/[A-Za-z0-9_$]/.test(c)) {
+        const prev = i > 0 ? content[i - 1] : '';
+        lastWord = /[A-Za-z0-9_$]/.test(prev) ? lastWord + c : c;
+      } else {
+        lastWord = '';
       }
     }
   }
   if (stack.length) {
-    throw new Error(`Unbalanced opening delimiter "${stack[stack.length - 1]}"`);
+    const top = stack[stack.length - 1];
+    const lc = lineColAt(content, top.pos);
+    throw new Error(`Unbalanced opening delimiter "${top.ch}" at line ${lc.line}, col ${lc.col}`);
   }
 }
+
+function checkNodeModuleSyntax(content) {
+  const r = spawnSync(process.execPath, ['--input-type=module', '--check'], {
+    input: content,
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true
+  });
+  if (r.error) throw new Error(`Failed to verify module syntax: ${r.error.message}`);
+  if (r.status !== 0) {
+    const msg = String(r.stderr || r.stdout || `exit ${r.status}`).trim().split(/\r?\n/).slice(0, 6).join('\n');
+    throw new Error(`JavaScript module syntax error: ${msg}`);
+  }
+}
+
+const ESM_HINT_RE = /\b(?:import|export)\s+|Cannot use import statement|Unexpected token 'export'|await is only valid in async|import\.meta/i;
 
 function verifySyntax(filePath, content) {
   const ext = path.extname(filePath).toLowerCase();
@@ -157,15 +362,101 @@ function verifySyntax(filePath, content) {
     } catch (e) {
       throw new Error(`Invalid JSON: ${e.message}`);
     }
-  } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+  } else if (ext === '.mjs') {
+    checkNodeModuleSyntax(content);
+  } else if (ext === '.cjs') {
     try {
-      new vm.Script(content);
+      new vm.Script(content, { filename: filePath });
     } catch (e) {
       throw new Error(`JavaScript syntax error: ${e.message}`);
     }
+  } else if (ext === '.js') {
+    try {
+      new vm.Script(content, { filename: filePath });
+    } catch (e) {
+      // Node projects with "type": "module" use import/export/top-level await in .js files;
+      // vm.Script parses strictly as classic script, so fall back to Node's ESM checker.
+      if (ESM_HINT_RE.test(e.message) || /(?:^|\n)\s*(?:import|export)\b/.test(content)) {
+        checkNodeModuleSyntax(content);
+      } else {
+        throw new Error(`JavaScript syntax error: ${e.message}`);
+      }
+    }
   } else if (ext === '.ts' || ext === '.tsx' || ext === '.jsx' || ext === '.ps1' || ext === '.py') {
-    checkDelimiters(content);
+    checkDelimiters(content, ext);
   }
+}
+
+function closestLineHint(text, target) {
+  const lines = text.split(/\r?\n/);
+  const probe = target.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length >= 4);
+  if (!probe) return '';
+  const needle = probe.length > 60 ? probe.slice(0, 60) : probe;
+  const needleLower = needle.toLowerCase();
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].toLowerCase().includes(needleLower)) {
+      hits.push(`${i + 1}: ${lines[i].trim().slice(0, 120)}`);
+      if (hits.length >= 3) break;
+    }
+  }
+  return hits.length ? `\nClosest line(s):\n${hits.join('\n')}` : '';
+}
+
+function applyOneEdit(text, edit, filePath) {
+  const target = typeof edit?.target === 'string' ? edit.target : '';
+  if (!target) throw new PolicyError('target snippet cannot be empty');
+  const replacement = typeof edit?.replacement === 'string' ? edit.replacement : '';
+  if (PLACEHOLDER_RE.test(target.trim()) || PLACEHOLDER_RE.test(replacement.trim())) {
+    throw new PolicyError('Refusing to write truncation placeholder: content elided from history');
+  }
+  const allowMultiple = !!edit?.allow_multiple;
+
+  let workingText = text;
+  let workingTarget = target;
+  let workingReplacement = replacement;
+  let normalizedCrlf = false;
+
+  if (!workingText.includes(workingTarget)) {
+    // Handle CRLF vs LF line-ending mismatches cleanly (common on Windows repos).
+    const fileHasCrlf = text.includes('\r\n');
+    const targetHasCrlf = target.includes('\r\n');
+    if (fileHasCrlf || targetHasCrlf) {
+      const normText = text.replace(/\r\n/g, '\n');
+      const normTarget = target.replace(/\r\n/g, '\n');
+      if (normText.includes(normTarget)) {
+        workingText = normText;
+        workingTarget = normTarget;
+        workingReplacement = replacement.replace(/\r\n/g, '\n');
+        normalizedCrlf = fileHasCrlf;
+      }
+    }
+  }
+
+  if (!workingText.includes(workingTarget)) {
+    const hint = closestLineHint(text, target);
+    throw new PolicyError(
+      `Target snippet not found in ${filePath}. Make sure the target text matches the file content exactly.${hint}`
+    );
+  }
+
+  const count = workingText.split(workingTarget).length - 1;
+  if (!allowMultiple && count > 1) {
+    throw new PolicyError(
+      `Target snippet occurs ${count} times in ${filePath}. Provide more surrounding context to match uniquely, or set allow_multiple: true.`
+    );
+  }
+
+  let updated = allowMultiple
+    ? workingText.replaceAll(workingTarget, () => workingReplacement)
+    : workingText.replace(workingTarget, () => workingReplacement);
+  if (normalizedCrlf) updated = updated.replace(/\n/g, '\r\n');
+  return { updated, count };
+}
+
+function countLines(s) {
+  if (!s) return 0;
+  return s.split(/\r?\n/).length;
 }
 
 const str = (v) => (typeof v === 'string' ? v : '');
@@ -180,6 +471,7 @@ export const fileTools = [
       properties: {
         path: { type: 'string', description: 'Directory to list. Defaults to the root folder.' },
         recursive: { type: 'boolean', description: 'Recurse into subdirectories (skips node_modules and .git). Default false.' },
+        max_depth: { type: 'number', description: 'Maximum recursion depth when recursive is true (1 = direct children). Optional.' },
         pattern: { type: 'string', description: 'Optional glob filter matched against the file name, e.g. "*.js".' }
       }
     },
@@ -188,9 +480,12 @@ export const fileTools = [
       const st = await fsp.stat(dir);
       if (!st.isDirectory()) throw new PolicyError(`Not a directory: ${dir}`);
       const re = args.pattern ? globToRegExp(String(args.pattern)) : null;
+      const maxDepth = Number.isFinite(Number(args.max_depth)) && Number(args.max_depth) > 0
+        ? Math.floor(Number(args.max_depth))
+        : Infinity;
       const lines = [];
       let skipped = 0;
-      for await (const { entry, full } of walk(dir, !!args.recursive)) {
+      for await (const { entry, full } of walk(dir, !!args.recursive, maxDepth)) {
         const rel = path.relative(dir, full);
         if (re && !re.test(entry.name)) continue;
         if (lines.length >= LIST_CAP) {
@@ -215,13 +510,13 @@ export const fileTools = [
   {
     name: 'read_file',
     readOnly: true,
-    description: 'Read a text file. Returns the content with line numbers. Large files are truncated; use offset/limit to page through them.',
+    description: 'Read a text file. Returns the content with line numbers. Large reads stop cleanly at a line boundary with an offset hint to continue.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'File to read.' },
         offset: { type: 'number', description: '1-based line to start from. Default 1.' },
-        limit: { type: 'number', description: 'Maximum number of lines to return. Default 400.' }
+        limit: { type: 'number', description: 'Maximum number of lines to return. Default 250.' }
       },
       required: ['path']
     },
@@ -234,11 +529,31 @@ export const fileTools = [
       if (buf.includes(0)) throw new PolicyError(`"${path.basename(file)}" looks like a binary file (${fmtBytes(st.size)}); it cannot be shown as text.`);
       const all = buf.toString('utf8').split(/\r?\n/);
       const from = Math.max(1, Number(args.offset) || 1);
-      const count = Math.min(Math.max(1, Number(args.limit) || 400), 5000);
-      const slice = all.slice(from - 1, from - 1 + count);
-      const body = slice.map((line, i) => `${from + i}: ${line}`).join('\n');
-      const tail = from - 1 + slice.length < all.length ? `\n...[showing lines ${from}-${from + slice.length - 1} of ${all.length}]` : '';
-      return `${file} (${all.length} lines, ${fmtBytes(st.size)})\n${body}${tail}`;
+      if (from > all.length) {
+        return `${file} (${all.length} lines, ${fmtBytes(st.size)})\n[offset ${from} is past end of file]`;
+      }
+      const count = Math.min(Math.max(1, Number(args.limit) || 250), 5000);
+      const endLimit = Math.min(all.length, from - 1 + count);
+      const outLines = [];
+      let usedChars = 0;
+      let lastLine = from - 1;
+      let charCapped = false;
+      for (let lineNo = from; lineNo <= endLimit; lineNo++) {
+        const formatted = `${lineNo}: ${all[lineNo - 1]}`;
+        const added = formatted.length + (outLines.length ? 1 : 0);
+        if (outLines.length && usedChars + added > MAX_READ_CHARS) {
+          charCapped = true;
+          break;
+        }
+        outLines.push(formatted);
+        usedChars += added;
+        lastLine = lineNo;
+      }
+      const body = outLines.join('\n');
+      const more = lastLine < all.length
+        ? `\n...[showing lines ${from}-${lastLine} of ${all.length}${charCapped ? ' (char budget)' : ''} — pass offset=${lastLine + 1} to continue]`
+        : '';
+      return `${file} (${all.length} lines, ${fmtBytes(st.size)})\n${body}${more}`;
     }
   },
 
@@ -275,7 +590,12 @@ export const fileTools = [
           throw new PolicyError(`write_verification_failed: expected ${v.expected_len} B, got ${v.actual_len} B (sha ${v.actual_sha})`);
         }
         const action = args.append ? 'Appended to' : 'Wrote';
-        return `${action} ${fmtBytes(Buffer.byteLength(content))} to ${file} (sha256: ${v.sha256.slice(0, 12)}... verified)`;
+        let syntaxWarn = '';
+        const ext = path.extname(file).toLowerCase();
+        if (ext === '.json' || ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+          try { verifySyntax(file, expected); } catch (e) { syntaxWarn = `\n[warning] ${e.message}`; }
+        }
+        return `${action} ${fmtBytes(Buffer.byteLength(content))} to ${file} (sha256: ${v.sha256.slice(0, 12)}... verified)${syntaxWarn}`;
       });
     }
   },
@@ -283,34 +603,55 @@ export const fileTools = [
   {
     name: 'edit_file',
     destructive: true,
-    description: 'Replace an exact target snippet in an existing text file with replacement text. Ideal for surgical updates without rewriting the whole file.',
+    description: 'Replace one exact snippet (target/replacement) or multiple snippets atomically (edits array) in an existing text file. Preserves CRLF/LF line endings and validates syntax before writing.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'File to edit.' },
-        target: { type: 'string', description: 'Exact text snippet to be replaced.' },
-        replacement: { type: 'string', description: 'New text to replace the target snippet with.' },
-        allow_multiple: { type: 'boolean', description: 'If true, replaces all occurrences. Default false (must match uniquely).' }
+        target: { type: 'string', description: 'Exact text snippet to replace (for a single edit).' },
+        replacement: { type: 'string', description: 'New text replacing the target snippet (for a single edit).' },
+        allow_multiple: { type: 'boolean', description: 'If true, replaces all occurrences. Default false (must match uniquely).' },
+        edits: {
+          type: 'array',
+          description: 'Optional list of sequential atomic edits applied together before syntax check and write.',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string', description: 'Exact text snippet to replace.' },
+              replacement: { type: 'string', description: 'Replacement text.' },
+              allow_multiple: { type: 'boolean', description: 'Replace all occurrences. Default false.' }
+            },
+            required: ['target', 'replacement']
+          }
+        }
       },
-      required: ['path', 'target', 'replacement']
+      required: ['path']
     },
     async handler(args) {
       const file = resolvePath(str(args.path), { mustExist: true });
-      const target = typeof args.target === 'string' ? args.target : '';
-      if (!target) throw new PolicyError('target snippet cannot be empty');
-      const replacement = typeof args.replacement === 'string' ? args.replacement : '';
-      if (PLACEHOLDER_RE.test(replacement.trim())) {
-        throw new PolicyError('Refusing to write truncation placeholder: content elided from history');
+      const st = await fsp.stat(file);
+      if (st.isDirectory()) throw new PolicyError(`${file} is a directory - cannot edit.`);
+      if (st.size > 8 * 1024 * 1024) throw new PolicyError(`File is too large to edit (${fmtBytes(st.size)}).`);
+      const buf = await fsp.readFile(file);
+      if (buf.includes(0)) throw new PolicyError(`"${path.basename(file)}" looks like a binary file (${fmtBytes(st.size)}); it cannot be edited as text.`);
+
+      const editList = Array.isArray(args.edits) && args.edits.length
+        ? args.edits
+        : [{ target: args.target, replacement: args.replacement, allow_multiple: args.allow_multiple }];
+
+      const originalText = buf.toString('utf8');
+      let updated = originalText;
+      let totalCount = 0;
+      for (let idx = 0; idx < editList.length; idx++) {
+        try {
+          const res = applyOneEdit(updated, editList[idx], file);
+          updated = res.updated;
+          totalCount += res.count;
+        } catch (err) {
+          const prefix = editList.length > 1 ? `Edit #${idx + 1} failed: ` : '';
+          throw new PolicyError(`${prefix}${err.message}`);
+        }
       }
-      const text = await fsp.readFile(file, 'utf8');
-      if (!text.includes(target)) {
-        throw new PolicyError(`Target snippet not found in ${file}. Make sure the target text matches the file content exactly.`);
-      }
-      const count = text.split(target).length - 1;
-      if (!args.allow_multiple && count > 1) {
-        throw new PolicyError(`Target snippet occurs ${count} times in ${file}. Provide more surrounding context to match uniquely, or set allow_multiple: true.`);
-      }
-      const updated = args.allow_multiple ? text.replaceAll(target, replacement) : text.replace(target, replacement);
 
       try {
         verifySyntax(file, updated);
@@ -318,13 +659,16 @@ export const fileTools = [
         throw new PolicyError(`Edit produced syntax error in ${path.basename(file)}: ${err.message}`);
       }
 
+      const lineDelta = countLines(updated) - countLines(originalText);
+      const deltaStr = lineDelta === 0 ? '±0 lines' : lineDelta > 0 ? `+${lineDelta} lines` : `${lineDelta} lines`;
+
       return trackFile(file, async () => {
         await fsp.writeFile(file, updated, 'utf8');
         const v = await verifyWrite(file, updated);
         if (v.ok === false) {
           throw new PolicyError(`write_verification_failed: expected ${v.expected_len} B, got ${v.actual_len} B (sha ${v.actual_sha})`);
         }
-        return `Successfully replaced ${count} occurrence(s) in ${file} (sha256: ${v.sha256.slice(0, 12)}... verified)`;
+        return `Successfully replaced ${totalCount} occurrence(s) in ${file} (${deltaStr}, sha256: ${v.sha256.slice(0, 12)}... verified)`;
       });
     }
   },
@@ -461,12 +805,15 @@ export const fileTools = [
     },
     async handler(args) {
       const root = resolvePath(str(args.path) || '.', { mustExist: true });
-      const re = globToRegExp(String(args.pattern).includes('*') || String(args.pattern).includes('?') ? args.pattern : `*${args.pattern}*`);
+      const rawPat = String(args.pattern).replace(/\\/g, '/');
+      const hasSlash = rawPat.includes('/');
+      const re = globToRegExp(rawPat.includes('*') || rawPat.includes('?') ? rawPat : `*${rawPat}*`);
       const cap = Math.min(Math.max(1, Number(args.max_results) || 100), 1000);
       const hits = [];
       for await (const { entry, full } of walk(root, true)) {
-        if (!re.test(entry.name)) continue;
-        hits.push(`${entry.isDirectory() ? 'dir ' : 'file'} ${path.relative(root, full)}`);
+        const relPosix = path.relative(root, full).split(path.sep).join('/');
+        if (!re.test(hasSlash ? relPosix : entry.name)) continue;
+        hits.push(`${entry.isDirectory() ? 'dir ' : 'file'} ${relPosix}`);
         if (hits.length >= cap) break;
       }
       return hits.length ? `${hits.length} match(es) under ${root}:\n${hits.join('\n')}` : `No files matching "${args.pattern}" under ${root}`;
@@ -482,7 +829,7 @@ export const fileTools = [
       properties: {
         query: { type: 'string', description: 'Text or regular expression to find.' },
         path: { type: 'string', description: 'Directory to search. Defaults to the root folder.' },
-        glob: { type: 'string', description: 'Only search files matching this glob, e.g. "*.js". Default "*".' },
+        glob: { type: 'string', description: 'Only search files matching this glob, e.g. "*.js" or "server/**/*.js". Default "*".' },
         regex: { type: 'boolean', description: 'Treat query as a regular expression. Default false.' },
         ignore_case: { type: 'boolean', description: 'Case-insensitive match. Default true.' },
         max_results: { type: 'number', description: 'Maximum matches to return. Default 100.' }
@@ -494,6 +841,7 @@ export const fileTools = [
       const q = String(args.query ?? '');
       if (!q) throw new PolicyError('query is required');
       const ci = args.ignore_case !== false;
+      const qLower = q.toLowerCase();
       let matcher;
       if (args.regex) {
         try {
@@ -504,19 +852,24 @@ export const fileTools = [
       } else {
         matcher = null;
       }
-      const globRe = globToRegExp(str(args.glob) || '*');
+      const rawGlob = (str(args.glob) || '*').replace(/\\/g, '/');
+      const globHasSlash = rawGlob.includes('/');
+      const globRe = globToRegExp(rawGlob);
       const cap = Math.min(Math.max(1, Number(args.max_results) || 100), 500);
       const hits = [];
       let filesScanned = 0;
+      let filesSkippedBig = 0;
       for await (const { entry, full } of walk(root, true)) {
-        if (!entry.isFile() || !globRe.test(entry.name)) continue;
+        if (!entry.isFile()) continue;
+        const relPosix = path.relative(root, full).split(path.sep).join('/');
+        if (!globRe.test(globHasSlash ? relPosix : entry.name)) continue;
         let st;
         try {
           st = await fsp.stat(full);
         } catch {
           continue;
         }
-        if (st.size > READ_CAP_BYTES) continue;
+        if (st.size > READ_CAP_BYTES) { filesSkippedBig++; continue; }
         let text;
         try {
           text = await fsp.readFile(full, 'utf8');
@@ -525,18 +878,26 @@ export const fileTools = [
         }
         if (text.includes('\u0000')) continue;
         filesScanned++;
+        // Fast whole-file pre-check avoids splitting non-matching files into line arrays.
+        const maybeHit = matcher
+          ? matcher.test(text)
+          : ci
+            ? text.toLowerCase().includes(qLower)
+            : text.includes(q);
+        if (!maybeHit) continue;
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
-          const ok = matcher ? matcher.test(line) : ci ? line.toLowerCase().includes(q.toLowerCase()) : line.includes(q);
+          const ok = matcher ? matcher.test(line) : ci ? line.toLowerCase().includes(qLower) : line.includes(q);
           if (!ok) continue;
-          hits.push(`${path.relative(root, full)}:${i + 1}: ${line.trim().slice(0, 300)}`);
+          hits.push(`${relPosix}:${i + 1}: ${line.trim().slice(0, 300)}`);
           if (hits.length >= cap) break;
         }
         if (hits.length >= cap) break;
       }
-      if (!hits.length) return `No matches for "${q}" (scanned ${filesScanned} file(s) under ${root})`;
-      return `${hits.length} match(es)${hits.length >= cap ? ' (capped)' : ''}:\n${hits.join('\n')}`;
+      const skipNote = filesSkippedBig ? ` (${filesSkippedBig} file(s) > 2 MB skipped)` : '';
+      if (!hits.length) return `No matches for "${q}" (scanned ${filesScanned} file(s) under ${root}${skipNote})`;
+      return `${hits.length} match(es)${hits.length >= cap ? ' (capped)' : ''}${skipNote}:\n${hits.join('\n')}`;
     }
   },
 

@@ -7,7 +7,7 @@ import { runtimeConfig } from '../services/openai.js';
 import { loadConversation } from '../services/chatService.js';
 import { compressNow, normalizeCompactLevel, contextStatus } from '../services/context.js';
 import { startRun, subscribe, stopRun, cancelToolCall, activeRuns, addSteering } from '../services/runManager.js';
-import { requestBatchPause, getVideoBatchStatus } from '../services/builtin/videoServer.js';
+import { requestBatchPause, getVideoBatchStatus, getLongVideoStatus, buildLongVideoPromptEntries } from '../services/builtin/videoServer.js';
 import { inspectGufoLlmState, ensureLlmReady } from '../services/builtin/gpuMedia.js';
 import { runWithPolicy, resolvePath } from '../services/builtin/policy.js';
 
@@ -304,6 +304,72 @@ router.get('/:id/video-batch', (req, res) => {
     return res.status(404).json({ error: 'conversation not found' });
   }
   res.json({ ok: true, ...getVideoBatchStatus({ conversationId: id }) });
+});
+
+/** GET /api/chat/:id/long-video -> inspect this chat's long-video plan & prompts (for terminal prompt viewer). */
+router.get('/:id/long-video', (req, res) => {
+  const id = Number(req.params.id);
+  const conv = db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(id, req.user.id);
+  if (!conv) return res.status(404).json({ error: 'conversation not found' });
+
+  const source = String(req.query?.source || '').trim().toLowerCase();
+  const loadAgentPlan = () => {
+    try {
+      const projAbs = runWithPolicy(conv, () => resolvePath('studio/project.json', { mustExist: true }));
+      const proj = JSON.parse(fs.readFileSync(projAbs, 'utf8'));
+      if (source === 'video_agent_shots') {
+        const shots = Array.isArray(proj?.shots) ? proj.shots : [];
+        if (!shots.length) return null;
+        return {
+          initialized: true,
+          source: 'video_agent_shots',
+          prompts: shots.map((s, idx) => ({
+            kind: 'shot',
+            index: idx + 1,
+            label: `Shot #${s.seq ?? idx + 1} — ${s.title || s.id}`,
+            seconds: s.seconds || proj?.config?.shot_seconds || 8,
+            prompt: s.compiled_prompt || s.prompt || '',
+            negative_prompt: s.negative_prompt || '',
+            reference_images: s.reference_images || []
+          })),
+          prompt_meta: {
+            mode: 'generate_shots',
+            title: proj.title || 'Video Project',
+            size: proj?.config?.video_size || '416x768',
+            segment_count: shots.length
+          }
+        };
+      }
+      const lv = proj?.long_video;
+      if (!lv) return null;
+      const segs = Array.isArray(lv.segments) ? lv.segments : [];
+      const { prompts, prompt_meta } = buildLongVideoPromptEntries(lv.config || {}, segs);
+      return {
+        initialized: true,
+        source: 'video_agent',
+        status: lv.status || 'draft',
+        last_output_path: lv.output_path || null,
+        error: lv.error || null,
+        config: lv.config || {},
+        segment_count: segs.length,
+        prompts,
+        prompt_meta
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  if (source === 'video_agent' || source === 'video_agent_shots') {
+    const agent = loadAgentPlan();
+    return res.json({ ok: true, ...(agent || { initialized: false, prompts: [], prompt_meta: null }) });
+  }
+  const minimax = getLongVideoStatus({ conversationId: id });
+  if (minimax.initialized) {
+    return res.json({ ok: true, source: 'minimax_video', ...minimax });
+  }
+  const fallbackAgent = loadAgentPlan();
+  return res.json({ ok: true, ...(fallbackAgent || minimax) });
 });
 
 /**

@@ -157,11 +157,12 @@ try {
       loras: [{ name: 'h3_character_swap_v1.5', scale: 0.9 }]
     });
     check('buildVideoRequest maps cfg_scale/preset/seed/decode_audio', spec.payload.gufo?.cfg_scale === 3.5 && spec.payload.gufo?.preset === 'exact' && spec.payload.gufo?.seed === 42 && spec.payload.gufo?.decode_audio === false);
+    check('buildVideoRequest defaults variant to original and honors explicit s3', spec.variant === 'original' && buildVideoRequest({ prompt: 'ok', variant: 's3' }).variant === 's3');
     check('buildVideoRequest resolves LoRA name to path', spec.loraArgs[0] === `h3_character_swap_v1.5=${loraA}` && spec.requestLoras[0].scale === 0.9);
     check('buildVideoRequest includes first_frame, last_frame, reference_0', spec.files.map((f) => f.field).join(',') === 'first_frame,last_frame,reference_0');
 
     const editSpec = buildVideoRequest({ prompt: 'Swap person', cfg_scale: 1.0, reference_images: ['frame.png'] }, { sourceVideoPath: 'clip.mp4' });
-    check('editSpec attaches reference_video_0 and omits cfg_scale=1.0', editSpec.files.some((f) => f.field === 'reference_video_0') && editSpec.payload.gufo?.cfg_scale === undefined);
+    check('editSpec defaults variant to original, attaches reference_video_0, and omits cfg_scale=1.0', editSpec.variant === 'original' && editSpec.files.some((f) => f.field === 'reference_video_0') && editSpec.payload.gufo?.cfg_scale === undefined);
 
     const expectPolicyErr = (fn) => {
       try { fn(); return false; } catch (e) { return e instanceof PolicyError; }

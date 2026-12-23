@@ -276,6 +276,7 @@ process.env.RISRIGPT_VIDEO_EXE = mockGufoExe;
 process.env.RISRIGPT_IMAGE_MODEL_DIR = imgModelDir;
 process.env.RISRIGPT_VIDEO_MODEL_DIR = vidModelDir;
 process.env.RISRIGPT_VIDEO_MANIFEST = manifestPath;
+process.env.RISRIGPT_VIDEO_MANIFEST_ORIG = manifestPath;
 process.env.RISRIGPT_VIDEO_JOBS_ROOT = jobsDir;
 process.env.RISRIGPT_UPSCALER_DIR = upscalerDir;
 

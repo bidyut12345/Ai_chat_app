@@ -117,6 +117,7 @@
         <button type="button" id="btn-header-files" class="header-btn" title="View workspace files"><span class="hb-ico">📁</span><span class="hb-label">Files</span></button>
         <button type="button" id="btn-header-memory" class="header-btn" title="View and manage persistent LLM memory (Manual &amp; Auto)"><span class="hb-ico">🧠</span><span class="hb-label">Memory</span><span id="memory-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-header-tasks" class="header-btn" title="View running background tasks"><span class="hb-ico">⚡</span><span class="hb-label">Tasks</span><span id="tasks-badge" class="badge-count hidden">0</span></button>
+        <button type="button" id="btn-header-ide" class="header-btn hidden" title="Control Antigravity IDE windows and Agent conversations"><span class="hb-ico">🚀</span><span class="hb-label">IDE</span><span id="ide-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-export-chat" class="header-btn" title="Download this chat as Markdown"><span class="hb-ico">⤓</span><span class="hb-label">Export</span></button>
       </header>
 
@@ -988,10 +989,14 @@
         </div>
         <div class="vp-term-wrap">
           <div class="vp-term-bar">
-            <span>Live Terminal Output</span>
+            <div class="vp-term-tabs" role="tablist">
+              <button type="button" class="vp-tab-btn is-active" id="btn-vp-tab-logs" role="tab" aria-selected="true">Terminal Output</button>
+              <button type="button" class="vp-tab-btn hidden" id="btn-vp-tab-prompts" role="tab" aria-selected="false">Prompts</button>
+            </div>
             <button type="button" class="btn sm" id="btn-vp-copy">Copy logs</button>
           </div>
           <pre id="vp-terminal" class="vp-terminal"></pre>
+          <div id="vp-prompts" class="vp-prompts hidden" role="tabpanel"></div>
         </div>
       </div>
       <div class="row modal-actions vp-actions">
@@ -1029,7 +1034,7 @@
           <span id="vp-dlg-size" class="vp-dlg-size"></span>
         </div>
         <div class="vp-dlg-head-actions">
-          <button type="button" id="vp-dlg-yt" class="btn sm yt-upload-btn hidden" title="Upload this video to YouTube using a Chrome profile">▲ YouTube</button>
+          <button type="button" id="vp-dlg-yt" class="btn sm yt-upload-btn hidden" title="Upload this video to YouTube using Chrome (C:\AI\ChromeProfile)">▲ YouTube</button>
           <a id="vp-dlg-dl" class="btn sm" href="#" download title="Download video">⬇ Save</a>
           <button type="button" class="btn btn-ghost icon-btn" data-close title="Close (Esc)" aria-label="Close">✕</button>
         </div>
@@ -1042,7 +1047,7 @@
     </div>
   </dialog>
 
-  <!-- ───────── YouTube upload dialog (Chrome profile) ───────── -->
+  <!-- ───────── YouTube upload dialog (Chrome: C:\AI\ChromeProfile) ───────── -->
   <dialog id="dlg-youtube-upload" class="modal yt-upload-modal">
     <form method="dialog" id="yt-upload-form">
       <header class="modal-head">
@@ -1060,14 +1065,13 @@
 
         <section class="yt-section">
           <div class="yt-section-head">
-            <span class="yt-label">Select Chrome profile <span class="yt-req">*</span></span>
+            <span class="yt-label" id="yt-profile-heading">Chrome profile directory</span>
             <div class="yt-head-btns">
-              <button type="button" class="btn sm" id="yt-refresh-profiles" title="Refresh Chrome profiles and remote debugging status">↻ Refresh</button>
-              <button type="button" class="btn sm" id="yt-open-debug" disabled title="Open chrome://inspect/#remote-debugging in the selected Chrome profile">Open debug page</button>
+              <button type="button" class="btn sm" id="yt-refresh-status" title="Refresh Chrome status">↻ Refresh</button>
+              <button type="button" class="btn sm" id="yt-open-studio" title="Open YouTube Studio in Chrome (C:\AI\ChromeProfile) to sign in">Open YouTube Studio</button>
             </div>
           </div>
-          <div id="yt-debug-status" class="yt-debug-bar muted">Checking Chrome profiles…</div>
-          <div id="yt-profile-list" class="yt-profile-list" role="radiogroup" aria-label="Chrome profiles"></div>
+          <div id="yt-debug-status" class="yt-debug-bar muted">Checking Chrome status…</div>
         </section>
 
         <section class="yt-section yt-fields">
@@ -1115,16 +1119,183 @@
         <section id="yt-progress-wrap" class="yt-progress-wrap hidden">
           <div class="yt-progress-track"><div id="yt-progress-bar" class="yt-progress-bar" style="width:0%"></div></div>
           <div id="yt-progress-status" class="yt-progress-status">Starting…</div>
-          <div class="yt-progress-note muted">If Chrome asks to allow remote debugging, click <strong>Allow</strong> in Chrome.</div>
+          <div class="yt-progress-note muted">Uses Chrome with dedicated profile directory <code>C:\AI\ChromeProfile</code>.</div>
         </section>
 
         <div id="yt-result" class="yt-result hidden"></div>
       </div>
       <footer class="modal-actions">
         <button type="button" class="btn" id="yt-cancel-btn">Cancel</button>
-        <button type="submit" class="btn btn-primary" id="yt-submit-btn" disabled>Upload to YouTube</button>
+        <button type="submit" class="btn btn-primary" id="yt-submit-btn">Upload to YouTube</button>
       </footer>
     </form>
+  </dialog>
+
+  <!-- ───────── Antigravity IDE Control dialog (Admin, Windows) ───────── -->
+  <dialog id="dlg-ide-control" class="modal ide-modal" aria-label="Antigravity IDE Control">
+    <div class="ide-shell">
+      <header class="modal-head ide-head">
+        <div class="ide-head-left">
+          <h3><span aria-hidden="true">🚀</span> Antigravity IDE Control</h3>
+          <span id="ide-count-pill" class="ide-pill">0 open</span>
+        </div>
+        <div class="ide-head-actions">
+          <button type="button" class="btn sm" id="btn-ide-toggle-open" title="Open a folder or .code-workspace file in Antigravity IDE">＋ Open Folder / Workspace</button>
+          <button type="button" class="btn sm" id="btn-ide-refresh" title="Refresh open IDE windows and status">↻ Refresh</button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-close" aria-label="Close" title="Close">✕</button>
+        </div>
+      </header>
+
+      <!-- Open new IDE with folder or .code-workspace -->
+      <section id="ide-open-panel" class="ide-open-panel hidden">
+        <div class="ide-open-row">
+          <input id="ide-open-path" type="text" spellcheck="false" placeholder="Folder path or .code-workspace file (e.g. C:\D_Drive\project or project.code-workspace)" />
+          <button type="button" class="btn sm" id="btn-ide-browse" title="Browse server folders and .code-workspace files">📂 Browse</button>
+          <label class="ide-check-inline" title="Open in a new IDE window (-n) vs reuse last active window (-r)">
+            <input type="checkbox" id="ide-open-new-window" checked />
+            <span>New window</span>
+          </label>
+          <button type="button" class="btn sm btn-primary" id="btn-ide-open-submit">Open IDE</button>
+        </div>
+        <div id="ide-recent-wrap" class="ide-recent-wrap hidden">
+          <span class="ide-recent-lbl">Recent:</span>
+          <div id="ide-recent-list" class="ide-recent-list"></div>
+        </div>
+        <!-- Inline folder & .code-workspace browser -->
+        <div id="ide-browser" class="ide-browser hidden">
+          <div class="ide-browser-bar">
+            <button type="button" class="btn sm" id="btn-ide-browse-up" title="Go to parent folder">↑ Up</button>
+            <button type="button" class="btn sm" id="btn-ide-browse-home" title="Home folder">🏠 Home</button>
+            <span id="ide-browser-path" class="ide-browser-path"></span>
+            <button type="button" class="btn sm btn-primary" id="btn-ide-browse-select-dir">Select this folder</button>
+            <button type="button" class="btn sm ghost" id="btn-ide-browse-close">Hide</button>
+          </div>
+          <div id="ide-browser-list" class="ide-browser-list"></div>
+        </div>
+      </section>
+
+      <div id="ide-banner" class="ide-banner hidden" role="status"></div>
+
+      <div class="ide-split">
+        <!-- Left pane: Open Antigravity IDE instances -->
+        <aside class="ide-sidebar">
+          <div class="ide-pane-head">
+            <span>Open IDE Windows</span>
+            <span id="ide-sidebar-hint" class="muted"></span>
+          </div>
+          <div id="ide-instances-list" class="ide-instances-list"></div>
+        </aside>
+
+        <!-- Right pane: Selected IDE Agent control -->
+        <section class="ide-main">
+          <div id="ide-empty-detail" class="ide-empty-detail">
+            <div class="ide-empty-ico">🚀</div>
+            <p class="ide-empty-title">Select an open Antigravity IDE window</p>
+            <p class="muted">Or click <strong>＋ Open Folder / Workspace</strong> above to launch a new Antigravity IDE window.</p>
+          </div>
+
+          <div id="ide-detail" class="ide-detail hidden">
+            <div class="ide-detail-head">
+              <div class="ide-detail-meta">
+                <div class="ide-detail-title-row">
+                  <strong id="ide-sel-workspace">Workspace</strong>
+                  <span id="ide-sel-status-badge" class="ide-status-badge">Idle</span>
+                  <span id="ide-sel-model" class="ide-meta-tag hidden"></span>
+                  <span id="ide-sel-perm" class="ide-meta-tag hidden"></span>
+                  <button type="button" id="ide-sel-files" class="ide-meta-tag ide-meta-btn hidden" title="Click to view list of changed files"></button>
+                </div>
+                <div id="ide-sel-folders" class="ide-detail-folders muted"></div>
+              </div>
+              <div class="ide-detail-acts">
+                <button type="button" class="btn sm" id="btn-ide-focus" title="Bring this IDE window to the front">↗ Focus</button>
+                <button type="button" class="btn sm" id="btn-ide-refresh-state" title="Refresh conversation state">↻ Sync</button>
+                <button type="button" class="btn sm danger hidden" id="btn-ide-cancel" title="Cancel the currently running Agent turn">⏹ Stop</button>
+                <button type="button" class="btn sm danger" id="btn-ide-close-window" title="Close this Antigravity IDE window">✕ Close IDE</button>
+              </div>
+            </div>
+
+            <!-- Conversation Switcher & New Conversation -->
+            <div class="ide-conv-section">
+              <div class="ide-conv-head">
+                <div class="ide-conv-active-wrap">
+                  <span class="ide-conv-lbl">Conversation:</span>
+                  <strong id="ide-active-conv" class="ide-active-conv">—</strong>
+                </div>
+                <div class="ide-conv-acts">
+                  <button type="button" class="btn sm" id="btn-ide-load-convs" title="Expand IDE Agent sidebar and load conversations">📂 Conversations</button>
+                  <button type="button" class="btn sm btn-primary" id="btn-ide-new-conv" title="Start a new conversation in this IDE window">＋ New Conversation</button>
+                </div>
+              </div>
+
+              <div id="ide-conv-drawer" class="ide-conv-drawer hidden">
+                <div class="ide-conv-search-row">
+                  <input id="ide-conv-search" type="text" placeholder="Filter or type conversation title to switch…" autocomplete="off" />
+                  <button type="button" class="btn sm" id="btn-ide-switch-by-title" title="Switch to the typed conversation title via IDE Search">Switch</button>
+                  <button type="button" class="btn sm" id="btn-ide-expand-convs" title="Expand Agent sidebar in IDE to discover all conversations">↻ Discover All</button>
+                </div>
+                <div id="ide-conv-list" class="ide-conv-list"></div>
+              </div>
+            </div>
+
+            <!-- Live visible transcript from the Agent panel -->
+            <div class="ide-transcript-wrap">
+              <div class="ide-transcript-head">
+                <span>Agent Window Preview</span>
+                <label class="ide-check-inline" title="Automatically refresh active conversation state every 3 seconds while this dialog is open">
+                  <input type="checkbox" id="ide-auto-refresh" checked />
+                  <span>Auto-sync</span>
+                </label>
+              </div>
+              <div id="ide-transcript" class="ide-transcript"></div>
+            </div>
+
+            <!-- Message composer -->
+            <div class="ide-composer">
+              <div class="ide-composer-bar">
+                <span id="ide-composer-target" class="ide-composer-target">Continuing active conversation</span>
+                <span class="muted ide-composer-hint">Ctrl+Enter to send · briefly focuses IDE</span>
+              </div>
+              <textarea id="ide-msg-input" rows="3" placeholder="Write a message to send to Antigravity IDE's Agent window…"></textarea>
+              <div class="ide-composer-acts">
+                <button type="button" class="btn sm" id="btn-ide-new-and-send" title="Create a new conversation in this IDE and send the message">＋ New Chat &amp; Send</button>
+                <button type="button" class="btn sm btn-primary" id="btn-ide-send" title="Send message to continue the current conversation">➤ Send to IDE</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ───────── Antigravity IDE Changed Files dialog ───────── -->
+  <dialog id="dlg-ide-files" class="modal ide-files-modal" aria-label="Changed files in Antigravity IDE">
+    <div class="ide-files-shell">
+      <header class="modal-head ide-head">
+        <div class="ide-head-left">
+          <h3><span aria-hidden="true">📄</span> Changed Files</h3>
+          <span id="ide-files-count" class="ide-pill">0 files</span>
+          <span id="ide-files-totals" class="ide-files-totals"></span>
+        </div>
+        <div class="ide-head-actions">
+          <button type="button" class="btn sm" id="btn-ide-files-refresh" title="Refresh changed files from Antigravity IDE">↻ Refresh</button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-files-close" aria-label="Close" title="Close">✕</button>
+        </div>
+      </header>
+      <div class="ide-files-subbar">
+        <span id="ide-files-context" class="muted"></span>
+        <input id="ide-files-filter" type="text" placeholder="Filter changed files…" autocomplete="off" />
+      </div>
+      <div class="ide-files-body">
+        <div id="ide-files-list" class="ide-files-list"></div>
+        <div id="ide-files-diff-wrap" class="ide-files-diff-wrap hidden">
+          <div class="ide-files-diff-head">
+            <strong id="ide-files-diff-title">Diff</strong>
+            <button type="button" class="btn sm ghost" id="btn-ide-files-diff-close">Hide diff</button>
+          </div>
+          <pre id="ide-files-diff-code" class="ide-files-diff-code"></pre>
+        </div>
+      </div>
+    </div>
   </dialog>
 
   <!-- ───────── Command palette (Ctrl/Cmd+K) ───────── -->
