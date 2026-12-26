@@ -629,15 +629,18 @@ conversationFsRouter.post('/upscale', async (req, res) => {
   const reporter = await createProgressReporter(toolName, {
     callId: jobId,
     signal: ac.signal,
+    rawLogs: isVideo,
     emit: (event, data) => sendUpscaleSse(res, event, data)
   });
 
   try {
-    reporter.progress({
-      phase: 'starting',
-      progress: 5,
-      status: isVideo ? 'Preparing video upscale…' : 'Preparing image upscale…'
-    });
+    if (!isVideo) {
+      reporter.progress({
+        phase: 'starting',
+        progress: 5,
+        status: 'Preparing image upscale…'
+      });
+    }
     if (isVideo) {
       const result = await upscaleVideo({
         srcAbs,

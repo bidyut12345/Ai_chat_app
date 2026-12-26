@@ -936,9 +936,7 @@ function errorFromResponse(status, text) {
   return new Error(`long-video API ${status}: ${String(msg).slice(0, 500)}`);
 }
 
-export async function submitLongVideoJob(port, reqSpec, reporter = null) {
-  reporter?.progress({ phase: 'queued', progress: 10, status: 'Submitting long-video job…' });
-  reporter?.log(`[long-video] Submitting POST /v1/long-videos (${reqSpec.payload.segments.length} segment(s), ~${reqSpec.totals.total_seconds}s)…`);
+export async function submitLongVideoJob(port, reqSpec, _reporter = null) {
   let res;
   const nonDefaultOverlap = reqSpec.payload.overlap_frames !== undefined && reqSpec.payload.overlap_frames !== 17;
   if (reqSpec.files.length > 0 && !nonDefaultOverlap) {
@@ -963,7 +961,6 @@ export async function submitLongVideoJob(port, reqSpec, reporter = null) {
   if (res.status < 200 || res.status >= 300) throw errorFromResponse(res.status, res.text);
   const job = JSON.parse(res.text);
   if (!job?.id) throw new Error('Long-video server did not return a job id.');
-  reporter?.log(`[long-video] Job accepted: ${job.id} (${job.segment_count ?? reqSpec.payload.segments.length} segments)`);
   return job;
 }
 
@@ -972,7 +969,6 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
   const pausePath = `${pollPath}/pause`;
   const resumePath = `${pollPath}/resume`;
   const startedAt = Date.now();
-  let lastLogSig = '';
   let pauseSent = false;
   if (ctrl) {
     ctrl.port = port;
@@ -984,7 +980,6 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
 
   while (true) {
     if (reporter?.signal?.aborted) {
-      reporter.log(`[long-video] Cancelling job ${jobId}…`);
       await httpDelete(port, pollPath);
       throw makeAbortError();
     }
@@ -998,12 +993,10 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
       try {
         const pr = await httpPostEmpty(port, pausePath);
         if (pr.status < 200 || pr.status >= 300) {
-          reporter?.log(`[long-video] Pause request returned HTTP ${pr.status}: ${pr.text.slice(0, 200)}`);
           pauseSent = false;
           ctrl.pauseSent = false;
         }
-      } catch (err) {
-        reporter?.log(`[long-video] Pause request error: ${err.message}`);
+      } catch {
         pauseSent = false;
         ctrl.pauseSent = false;
       }
@@ -1012,29 +1005,30 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
     const { status, text, json } = await httpGetJson(port, pollPath);
     if (status < 200 || status >= 300) throw errorFromResponse(status, text);
 
-    const pct = typeof json?.progress === 'number' ? Math.max(0, Math.min(100, Math.round(json.progress))) : 0;
-    const stage = json?.checkpoint_stage || '';
-    const step = typeof json?.checkpoint_step === 'number' ? json.checkpoint_step : null;
-    const total = typeof json?.checkpoint_total === 'number' ? json.checkpoint_total : null;
-    const jobStatus = json?.status || 'in_progress';
+    const hasPct = typeof json?.progress === 'number' && Number.isFinite(json.progress);
+    const pct = hasPct ? Math.max(0, Math.min(100, Math.round(json.progress))) : null;
+    const stage = json?.checkpoint_stage || json?.stage || '';
+    const step = typeof json?.checkpoint_step === 'number'
+      ? json.checkpoint_step
+      : (typeof json?.step === 'number' ? json.step : null);
+    const total = typeof json?.checkpoint_total === 'number'
+      ? json.checkpoint_total
+      : (typeof json?.total === 'number' ? json.total : null);
+    const jobStatus = json?.status || '';
+    const gufoMessage = typeof json?.message === 'string' ? json.message : '';
     const elapsedMs = Date.now() - startedAt;
-    const etaMs = pct >= 2 && elapsedMs >= 500 ? Math.round((elapsedMs * (100 - pct)) / pct) : null;
-    const stageLabel = stage ? `${stage}${total ? ` ${step ?? 0}/${total}` : ''}` : jobStatus;
-
-    const sig = `${jobStatus}:${pct}:${stageLabel}`;
-    if (sig !== lastLogSig) {
-      lastLogSig = sig;
-      reporter?.log(`[long-video] ${jobId}: ${stageLabel} (${pct}%)`);
-    }
+    const gufoEtaMs = typeof json?.eta_ms === 'number' && Number.isFinite(json.eta_ms) ? json.eta_ms : null;
+    const stageLabel = stage
+      ? `${stage}${total ? ` (${step ?? 0}/${total})` : ''}`
+      : (gufoMessage || jobStatus);
 
     if (jobStatus === 'paused') {
       if (ctrl?.pauseMode === 'now' && waitForResume) {
         ctrl.pauseState = 'paused_gufo';
-        reporter?.log(`[long-video] Job ${jobId} paused in gufo engine at ${stageLabel} (${pct}%). Waiting for Resume…`);
         reporter?.progress({
           phase: 'paused',
-          progress: pct,
-          status: `Paused in gufo (${stageLabel}, ${pct}%) — click Resume to continue`,
+          ...(pct !== null ? { progress: pct } : {}),
+          status: stageLabel,
           stage,
           step,
           total,
@@ -1048,14 +1042,12 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
           await waitForResume(ctrl, reporter?.signal, child);
         } catch (e) {
           if (reporter?.signal?.aborted || e?.name === 'AbortError') {
-            reporter?.log(`[long-video] Cancelling paused job ${jobId}…`);
             await httpDelete(port, pollPath);
           }
           throw e;
         }
       }
       if (reporter?.signal?.aborted) {
-        reporter.log(`[long-video] Cancelling paused job ${jobId}…`);
         await httpDelete(port, pollPath);
         throw makeAbortError();
       }
@@ -1066,7 +1058,6 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
         ctrl.pauseSent = false;
         if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
       }
-      reporter?.log(`[long-video] Resumed job ${jobId} from checkpoint.`);
       continue;
     }
 
@@ -1075,14 +1066,14 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
 
     reporter?.progress({
       phase: 'generating',
-      progress: jobStatus === 'completed' ? 96 : Math.max(10, Math.min(96, pct)),
-      status: stage ? `${stage}${total ? ` (${step ?? 0}/${total})` : ''}` : jobStatus,
+      ...(pct !== null ? { progress: pct } : {}),
+      status: stageLabel,
       stage,
       step,
       total,
       job_id: jobId,
       elapsed_ms: elapsedMs,
-      eta_ms: etaMs
+      eta_ms: gufoEtaMs
     });
 
     if (jobStatus === 'completed') return json;
@@ -1093,7 +1084,6 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
     try {
       await abortableSleep(pollSleepMs, reporter?.signal);
     } catch (e) {
-      reporter?.log(`[long-video] Cancelling job ${jobId}…`);
       await httpDelete(port, pollPath);
       throw e;
     }
@@ -1103,8 +1093,6 @@ export async function pollLongVideoJob(port, jobId, child, reporter = null, ctrl
 export function downloadLongVideoContent(port, jobId, outAbs, reporter = null) {
   const contentPath = `/v1/long-videos/${encodeURIComponent(jobId)}/content`;
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-  reporter?.progress({ phase: 'saving', progress: 98, status: 'Saving long-video MP4…' });
-  reporter?.log(`[long-video] Downloading ${contentPath} -> ${path.basename(outAbs)}`);
   return new Promise((resolve, reject) => {
     if (reporter?.signal?.aborted) return reject(makeAbortError());
     let settled = false;
@@ -1188,7 +1176,7 @@ export async function executeLongVideoJob({
 
   const absOut = resolvePath(outRel, { mustExist: false });
   const { scopeKey, conversationId } = currentScope ? await currentScope() : { scopeKey: '', conversationId: null };
-  const reporter = await createProgressReporter(toolName);
+  const reporter = await createProgressReporter(toolName, { rawLogs: true });
   const ctrlKey = reporter.callId || `longvid-${stamp()}-${Math.random().toString(36).slice(2, 7)}`;
   const ctrl = {
     callId: ctrlKey,
@@ -1211,15 +1199,11 @@ export async function executeLongVideoJob({
   const { prompts, prompt_meta } = buildLongVideoPromptEntries(config, segments);
   reporter.progress({
     phase: 'starting',
-    progress: 2,
-    status: `Preparing long video (${segments.length} segment(s), ~${reqSpec.totals.total_seconds}s)…`,
+    progress: 0,
+    status: '',
     prompts,
     prompt_meta
   });
-  reporter.log(
-    `[long-video] Plan: ${segments.length} segment(s), ~${reqSpec.totals.total_seconds}s, size=${reqSpec.payload.size}, ` +
-    `audio_continuation=${reqSpec.payload.audio_continuation}, ace_music=${reqSpec.aceMusicEnabled}`
-  );
 
   const jobReporter = {
     signal: reporter.signal,
@@ -1248,8 +1232,7 @@ export async function executeLongVideoJob({
         ctrl.jobId = null;
         const bytes = await downloadLongVideoContent(port, job.id, absOut, jobReporter);
         recordLastVideo?.(absOut);
-        reporter.progress({ phase: 'done', progress: 100, pause_mode: null, pause_state: 'done', status: 'Completed' });
-        reporter.log(`[long-video] Saved ${outRel} (${Math.round(bytes / 1024)} KB)`);
+        reporter.progress({ phase: 'done', pause_mode: null, pause_state: 'done' });
         return {
           abs: absOut,
           rel: outRel,
@@ -1266,7 +1249,7 @@ export async function executeLongVideoJob({
         ctrl.child = null;
         await killChild(child);
       }
-    }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+    }, { signal: reporter.signal });
   } finally {
     activeVideoRuns?.delete(ctrlKey);
     reporter.flush();

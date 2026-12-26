@@ -3550,3 +3550,23 @@ Status: **done**.
     - Mid-run reload during active `generate_video` with **2,506 buffered terminal log lines**: server compacted all 2,506 lines into **1 `tool_progress` SSE frame**; full browser reload hydrated all 2,506 lines + 62% progress + Prompts tab in **241 ms**.
   - Changes left uncommitted as requested.
 - **Action needed**: **restart the port-3000 RiSriGPT server** and reload the browser page so both server-side SSE compaction / `/api/events/stream` / media caching and client-side reload optimizations take effect.
+
+### 2026-12-26 — Video generation: show only gufo progress/logs, no project-generated progress terminal logs
+> "video generation only show from gufo regarding progress. do not generate progress terminal logs from this project."
+
+Status: **done**.
+- **Server (`server/services/builtin/gpuMedia.js`, `videoServer.js`, `longVideo.js`, `videoAgentServer.js`, `server/routes/files.js`)**:
+  - Added `rawLogs: true` option to `createProgressReporter()` so video generation tools forward `gufo.exe` stdout/stderr lines verbatim (ANSI-stripped only) without prepending project-generated timestamps or default `"Preparing…"` status.
+  - Removed all project-generated terminal log lines (`[video]`, `[long-video]`, `[video-batch]`, `[video-agent]`, `[upscale]`, `[merge_videos]`) and dropped `onLog` from `withGpuExclusive(...)` across all video generation / long-video / batch / video-agent / video-upscale flows so `[gpu] ...` lines are not injected into video terminals. Only `child.stdout` and `child.stderr` piped directly from `gufo.exe` reach `reporter.log()`.
+  - Forwarded `gufo`'s exact progress fields (`progress`, `checkpoint_stage`/`stage`, `checkpoint_step`/`step`, `checkpoint_total`/`total`, `message`/`status`, `eta_ms`) directly in `pollVideoJob()`, `pollLongVideoJob()`, `runUpscaleVideoOnce()`, `process_video_batch`, `merge_videos`, and `generate_shots` — removing synthetic project progress percentages (`2%`, `5%`, `10%`, `[10, 96]` clamping, `96%` on completed, `98%` on download, and batch/shot percentage remapping). Pause/resume control state (`phase`, `pause_mode`, `pause_state`) continues to sync cleanly without generating terminal logs or fake percentages.
+- **Client (`public/app.js`)**:
+  - Added `VIDEO_GEN_TOOLS` / `isVideoGenTool()` for video generation tools (`generate_video`, `edit_video`, `upscale_video`, `process_video_batch`, `process_long_video`, `merge_videos`, `generate_shots`).
+  - Skipped synthetic divider lines (`─── [...] ───`), client-added timestamps, synthetic `[cancelled]`/`[error]` log appends, and dumping tool return text into `#vp-terminal` for video generation tools; shows `"Waiting for gufo…"` / `"Waiting for gufo output…"` until `gufo` reports progress/output.
+- **Verified**:
+  - `node --check` clean on `server/services/builtin/gpuMedia.js`, `server/services/builtin/videoServer.js`, `server/services/builtin/longVideo.js`, `server/services/builtin/videoAgentServer.js`, `server/routes/files.js`, and `public/app.js`.
+  - Updated `test/video-progress-and-prompt.mjs` to assert strictly gufo-only progress values (no synthetic 2/5/10/96/98) and strictly gufo-only terminal logs (zero `[video]`/`[long-video]`/`[video-batch]`/`[gpu]`/`[upscale]`/`[cancelled]` lines) across both normal runs and mid-flight cancellation: **18 passed, 0 failed**.
+  - Video suites: `test/long-video.mjs` (**11 passed, 0 failed**), `test/video-and-llm-lifecycle.mjs` (**58 passed, 0 failed**), `test/video-agent.mjs` (**15 passed, 0 failed**).
+  - Core suites (isolated scratch instance): `test/e2e.mjs` (**All checks passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**).
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** and reload the browser page so both server-side and client-side video progress changes take effect.
+

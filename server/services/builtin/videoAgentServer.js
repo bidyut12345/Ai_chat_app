@@ -2038,11 +2038,11 @@ export const videoAgentTools = [
       }
       const allLoraArgs = [...allLoraMap.values()];
 
-      const reporter = await createProgressReporter('generate_shots');
+      const reporter = await createProgressReporter('generate_shots', { rawLogs: true });
       reporter.progress({
         phase: 'starting',
-        progress: 2,
-        status: `Preparing ${toRun.length} shot(s)…`,
+        progress: 0,
+        status: '',
         prompts: toRun.map((s, idx) => ({
           kind: 'shot',
           index: idx + 1,
@@ -2117,7 +2117,6 @@ export const videoAgentTools = [
                 });
                 effectiveFirstFrame = lastInfo.outRel;
                 shot.extracted_prev_last_frame = lastInfo.outRel;
-                reporter.log(`[video-agent] Chained ${prevShot.id} last frame -> ${lastInfo.outRel} as first_frame of ${shot.id}`);
               } else {
                 chainAnchorRel = null;
               }
@@ -2163,19 +2162,10 @@ export const videoAgentTools = [
                 signal: reporter.signal,
                 log: (line) => reporter.log(line),
                 progress(info = {}) {
-                  const sub = Number(info.progress) || 0;
-                  const overall = Math.min(92, Math.round(5 + ((i + sub / 100) / toRun.length) * 87));
-                  reporter.progress({
-                    ...info,
-                    progress: overall,
-                    step: i + 1,
-                    total: toRun.length,
-                    status: `Shot ${i + 1}/${toRun.length} (${shot.id}): ${info.status || 'Running'}`
-                  });
+                  reporter.progress(info);
                 }
               };
 
-              reporter.log(`[video-agent] Generating ${shot.id} (${reqSpec.variant}, ${reqSpec.payload.size}, ${reqSpec.payload.seconds}s, ${reqSpec.payload.steps} steps)…`);
               const jobId = await submitVideoJob(port, reqSpec, itemReporter);
               await pollVideoJob(port, jobId, child, itemReporter);
               await downloadVideoContent(port, jobId, rawAbs, itemReporter);
@@ -2230,7 +2220,7 @@ export const videoAgentTools = [
           } finally {
             if (child) await killChild(child);
           }
-        }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+        }, { signal: reporter.signal });
 
         // Mix any per-shot reference_audios (dialogue, SFX, BGM) now that GPU video server is closed
         for (const { shot, finalShotAbs } of pendingAudioMixes) {
@@ -2242,7 +2232,6 @@ export const videoAgentTools = [
             } catch { /* skip missing */ }
           }
           if (tracks.length) {
-            reporter.log(`[video-agent] Mixing ${tracks.length} audio track(s) into ${shot.id} (${shot.audio_mix_mode})…`);
             await mixAudioIntoVideo({
               videoAbs: finalShotAbs,
               outAbs: finalShotAbs,
@@ -2257,7 +2246,7 @@ export const videoAgentTools = [
         const shotPlanAbs = resolvePath(SHOT_PLAN_REL, { mustExist: false });
         fs.writeFileSync(shotPlanAbs, JSON.stringify(project.shots, null, 2), 'utf8');
         writeStoryboardMarkdown(project);
-        reporter.progress({ phase: 'done', progress: 100, step: toRun.length, total: toRun.length, status: 'Completed' });
+        reporter.progress({ phase: 'done' });
 
         return JSON.stringify({
           generated: generatedResults.length,

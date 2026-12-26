@@ -381,13 +381,17 @@ async function main() {
   const resultEvt = events.find((e) => e.event === 'tool_result')?.data;
 
   check('Received multiple tool_progress SSE events', progressEvents.length >= 3, `count=${progressEvents.length}`);
-  check('Progress values climb cleanly up to 100',
-    progresses.includes(40) && progresses.includes(80) && progresses.at(-1) === 100,
+  check('Progress values come strictly from gufo up to 100 (no synthetic 2/5/10/96/98)',
+    progresses.includes(40) && progresses.includes(80) && progresses.at(-1) === 100
+    && !progresses.some((p) => [2, 5, 10, 96, 98].includes(p)),
     `progresses=${JSON.stringify(progresses)}`);
-  check('Terminal logs include mock gufo stdout lines',
-    allLogs.some((l) => l.includes('[mock-gufo]') && l.includes('Booting MiniMax H3'))
-    && allLogs.some((l) => l.includes('decoding 3D VAE frames')),
-    `sampleLogs=${JSON.stringify(allLogs.slice(0, 8))}`);
+  check('Terminal logs come strictly from gufo stdout/stderr with no project-generated progress logs',
+    allLogs.length > 0
+    && allLogs.every((l) => l.startsWith('[mock-gufo]'))
+    && allLogs.some((l) => l.includes('Booting MiniMax H3'))
+    && allLogs.some((l) => l.includes('decoding 3D VAE frames'))
+    && !allLogs.some((l) => /\[(video|long-video|video-batch|video-agent|gpu|upscale|cancelled)\]/i.test(l)),
+    `allLogs=${JSON.stringify(allLogs)}`);
   check('tool_result finished successfully and wrote demo.mp4',
     resultEvt && !resultEvt.cancelled && fs.existsSync(path.join(workDir, 'demo.mp4')),
     JSON.stringify(resultEvt));
@@ -433,8 +437,13 @@ async function main() {
 
   // Wait briefly for pollVideoJob DELETE + cleanup to flush to delete-calls.log.
   const gotDelete = await waitFor(() => fs.existsSync(deleteLogPath) && fs.readFileSync(deleteLogPath, 'utf8').trim().length > 0, 5000);
+  const cancelLogs = events2.filter((e) => e.event === 'tool_progress').flatMap((e) => e.data?.logs || []);
   check('Sent stop-tool during active progress', sentStop);
   check('tool_cancelled SSE event emitted', events2.some((e) => e.event === 'tool_cancelled'));
+  check('Cancel flow emits zero project-generated terminal logs',
+    cancelLogs.every((l) => l.startsWith('[mock-gufo]'))
+    && !cancelLogs.some((l) => /\[(video|long-video|video-batch|gpu|upscale|cancelled)\]/i.test(l)),
+    `cancelLogs=${JSON.stringify(cancelLogs)}`);
   check('DELETE /v1/videos/{id} issued to video server', gotDelete);
   check('aborted.mp4 was NOT created after cancel', !fs.existsSync(path.join(workDir, 'aborted.mp4')));
 }

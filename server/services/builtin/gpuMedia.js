@@ -716,6 +716,7 @@ export async function createProgressReporter(toolName, explicit = null) {
 
   const callId = explicit?.callId ?? ctx?.activeToolCallId ?? null;
   const emit = typeof (explicit?.emit ?? ctx?.emit) === 'function' ? (explicit?.emit ?? ctx?.emit) : null;
+  const rawLogs = explicit?.rawLogs === true;
   let signal = null;
   if (explicit?.signal) {
     signal = explicit.signal;
@@ -732,7 +733,7 @@ export async function createProgressReporter(toolName, explicit = null) {
   const lastState = {
     phase: 'starting',
     progress: 0,
-    status: 'Preparing…',
+    status: rawLogs ? '' : 'Preparing…',
     stage: '',
     step: null,
     total: null,
@@ -764,10 +765,10 @@ export async function createProgressReporter(toolName, explicit = null) {
       if (closed || !emit || !callId) return;
       const clean = String(line || '').replace(ANSI_RE, '').trimEnd();
       if (!clean.trim()) return;
-      const stamped = LOG_TIMESTAMP_RE.test(clean)
+      const entry = (rawLogs || LOG_TIMESTAMP_RE.test(clean))
         ? clean
         : `${formatLogTimestamp()} ${clean}`;
-      pendingLogs.push(stamped);
+      pendingLogs.push(entry);
       if (pendingLogs.length >= 20) {
         emitNow();
       } else if (!timer) {

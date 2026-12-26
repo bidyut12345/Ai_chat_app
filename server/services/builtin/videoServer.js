@@ -645,9 +645,6 @@ export async function startVideoServer({ variant = 'original', s3Corrector = fal
   if (musicModelDir) args.push('--music-model', musicModelDir);
   for (const entry of loraArgs) args.push('--lora', entry);
 
-  reporter?.progress({ phase: 'loading', progress: 5, status: musicModelDir ? 'Starting MiniMax H3 + ACE-Music server…' : 'Starting MiniMax H3 video server…' });
-  reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant}${s3Corrector === true ? ', +s3-corrector' : ', --no-s3-corrector'}${musicModelDir ? ', +ace-music' : ''})`);
-
   const gufoCwd = resolveGufoCwd(vcfg.gufoExe);
   const child = spawnExecutable(vcfg.gufoExe, args, {
     ...(gufoCwd ? { cwd: gufoCwd } : {}),
@@ -677,7 +674,6 @@ export async function startVideoServer({ variant = 'original', s3Corrector = fal
     try {
       const { status } = await httpGetJson(port, '/ready');
       if (status === 200) {
-        reporter?.log('[video] Video server ready.');
         return { child, port };
       }
     } catch { /* not up yet */ }
@@ -795,9 +791,7 @@ function errorFromResponse(status, text) {
   return new Error(`video API ${status}: ${String(msg).slice(0, 500)}`);
 }
 
-export async function submitVideoJob(port, { payload, files }, reporter = null) {
-  reporter?.progress({ phase: 'queued', progress: 10, status: 'Submitting video job…' });
-  reporter?.log('[video] Submitting POST /v1/videos…');
+export async function submitVideoJob(port, { payload, files }, _reporter = null) {
   let res;
   if (files.length > 0) {
     const { body, contentType } = buildVideoMultipart(payload, files);
@@ -815,7 +809,6 @@ export async function submitVideoJob(port, { payload, files }, reporter = null) 
   if (res.status < 200 || res.status >= 300) throw errorFromResponse(res.status, res.text);
   const job = JSON.parse(res.text);
   if (!job?.id) throw new Error('Video server did not return a job id.');
-  reporter?.log(`[video] Job accepted: ${job.id}`);
   return job.id;
 }
 
@@ -866,7 +859,6 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
   const pausePath = `${pollPath}/pause`;
   const resumePath = `${pollPath}/resume`;
   const startedAt = Date.now();
-  let lastLogSig = '';
   let pauseSent = false;
   if (ctrl) {
     ctrl.port = port;
@@ -877,7 +869,6 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
 
   while (true) {
     if (reporter?.signal?.aborted) {
-      reporter.log(`[video] Cancelling job ${jobId}…`);
       await httpDelete(port, pollPath);
       throw makeAbortError();
     }
@@ -891,12 +882,10 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
       try {
         const pr = await httpPostEmpty(port, pausePath);
         if (pr.status < 200 || pr.status >= 300) {
-          reporter?.log(`[video] Pause request returned HTTP ${pr.status}: ${pr.text.slice(0, 200)}`);
           pauseSent = false;
           ctrl.pauseSent = false;
         }
-      } catch (err) {
-        reporter?.log(`[video] Pause request error: ${err.message}`);
+      } catch {
         pauseSent = false;
         ctrl.pauseSent = false;
       }
@@ -905,29 +894,30 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
     const { status, text, json } = await httpGetJson(port, pollPath);
     if (status < 200 || status >= 300) throw errorFromResponse(status, text);
 
-    const pct = typeof json?.progress === 'number' ? Math.max(0, Math.min(100, Math.round(json.progress))) : 0;
-    const stage = json?.checkpoint_stage || '';
-    const step = typeof json?.checkpoint_step === 'number' ? json.checkpoint_step : null;
-    const total = typeof json?.checkpoint_total === 'number' ? json.checkpoint_total : null;
-    const jobStatus = json?.status || 'in_progress';
+    const hasPct = typeof json?.progress === 'number' && Number.isFinite(json.progress);
+    const pct = hasPct ? Math.max(0, Math.min(100, Math.round(json.progress))) : null;
+    const stage = json?.checkpoint_stage || json?.stage || '';
+    const step = typeof json?.checkpoint_step === 'number'
+      ? json.checkpoint_step
+      : (typeof json?.step === 'number' ? json.step : null);
+    const total = typeof json?.checkpoint_total === 'number'
+      ? json.checkpoint_total
+      : (typeof json?.total === 'number' ? json.total : null);
+    const jobStatus = json?.status || '';
+    const gufoMessage = typeof json?.message === 'string' ? json.message : '';
     const elapsedMs = Date.now() - startedAt;
-    const etaMs = pct >= 2 && elapsedMs >= 500 ? Math.round((elapsedMs * (100 - pct)) / pct) : null;
-    const stageLabel = stage ? `${stage}${total ? ` ${step ?? 0}/${total}` : ''}` : jobStatus;
-
-    const sig = `${jobStatus}:${pct}:${stageLabel}`;
-    if (sig !== lastLogSig) {
-      lastLogSig = sig;
-      reporter?.log(`[video] ${jobId}: ${stageLabel} (${pct}%)`);
-    }
+    const gufoEtaMs = typeof json?.eta_ms === 'number' && Number.isFinite(json.eta_ms) ? json.eta_ms : null;
+    const stageLabel = stage
+      ? `${stage}${total ? ` (${step ?? 0}/${total})` : ''}`
+      : (gufoMessage || jobStatus);
 
     if (jobStatus === 'paused') {
       if (ctrl?.pauseMode === 'now') {
         ctrl.pauseState = 'paused_gufo';
-        reporter?.log(`[video] Job ${jobId} paused in gufo engine at ${stageLabel} (${pct}%). Waiting for Resume…`);
         reporter?.progress({
           phase: 'paused',
-          progress: pct,
-          status: `Paused in gufo (${stageLabel}, ${pct}%) — click Resume to continue`,
+          ...(pct !== null ? { progress: pct } : {}),
+          status: stageLabel,
           stage,
           step,
           total,
@@ -941,14 +931,12 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
           await waitForResume(ctrl, reporter?.signal, child);
         } catch (e) {
           if (reporter?.signal?.aborted || e?.name === 'AbortError') {
-            reporter?.log(`[video] Cancelling paused job ${jobId}…`);
             await httpDelete(port, pollPath);
           }
           throw e;
         }
       }
       if (reporter?.signal?.aborted) {
-        reporter.log(`[video] Cancelling paused job ${jobId}…`);
         await httpDelete(port, pollPath);
         throw makeAbortError();
       }
@@ -959,17 +947,16 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
         ctrl.pauseSent = false;
         if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
       }
-      reporter?.log(`[video] Resumed job ${jobId} from gufo checkpoint.`);
       reporter?.progress({
         phase: 'generating',
-        progress: Math.max(10, Math.min(96, pct)),
-        status: 'Resumed from checkpoint…',
+        ...(pct !== null ? { progress: pct } : {}),
+        status: stageLabel,
         stage,
         step,
         total,
         job_id: jobId,
         elapsed_ms: elapsedMs,
-        eta_ms: etaMs,
+        eta_ms: gufoEtaMs,
         pause_mode: ctrl?.pauseMode || null,
         pause_state: ctrl?.pauseState || 'running'
       });
@@ -986,14 +973,14 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
 
     reporter?.progress({
       phase: 'generating',
-      progress: jobStatus === 'completed' ? 96 : Math.max(10, Math.min(96, pct)),
-      status: stage ? `${stage}${total ? ` (${step ?? 0}/${total})` : ''}` : jobStatus,
+      ...(pct !== null ? { progress: pct } : {}),
+      status: stageLabel,
       stage,
       step,
       total,
       job_id: jobId,
       elapsed_ms: elapsedMs,
-      eta_ms: etaMs
+      eta_ms: gufoEtaMs
     });
 
     if (jobStatus === 'completed') return json;
@@ -1004,7 +991,6 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
     try {
       await abortableSleep(pollSleepMs, reporter?.signal);
     } catch (e) {
-      reporter?.log(`[video] Cancelling job ${jobId}…`);
       await httpDelete(port, pollPath);
       throw e;
     }
@@ -1014,8 +1000,6 @@ export async function pollVideoJob(port, jobId, child, reporter = null, ctrl = n
 export function downloadVideoContent(port, jobId, outAbs, reporter = null) {
   const contentPath = `/v1/videos/${encodeURIComponent(jobId)}/content`;
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
-  reporter?.progress({ phase: 'saving', progress: 98, status: 'Saving MP4…' });
-  reporter?.log(`[video] Downloading ${contentPath} -> ${path.basename(outAbs)}`);
   return new Promise((resolve, reject) => {
     if (reporter?.signal?.aborted) return reject(makeAbortError());
     let settled = false;
@@ -1065,7 +1049,7 @@ export function downloadVideoContent(port, jobId, outAbs, reporter = null) {
 async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
   const absOut = resolvePath(outRel, { mustExist: false });
   const { scopeKey, conversationId } = await currentBatchScope();
-  const reporter = await createProgressReporter(toolName);
+  const reporter = await createProgressReporter(toolName, { rawLogs: true });
   const ctrlKey = reporter.callId || `vid-${stamp()}-${Math.random().toString(36).slice(2, 7)}`;
   const ctrl = {
     callId: ctrlKey,
@@ -1085,8 +1069,8 @@ async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
   activeVideoRuns.set(ctrlKey, ctrl);
   reporter.progress({
     phase: 'starting',
-    progress: 2,
-    status: 'Preparing video job…',
+    progress: 0,
+    status: '',
     prompts: [{
       kind: 'single',
       label: toolName === 'edit_video' ? 'Edit Video Prompt' : 'Video Prompt',
@@ -1126,8 +1110,7 @@ async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
         ctrl.jobId = null;
         const bytes = await downloadVideoContent(port, jobId, absOut, jobReporter);
         recordLastVideo(absOut);
-        reporter.progress({ phase: 'done', progress: 100, pause_mode: null, pause_state: 'done', status: 'Completed' });
-        reporter.log(`[video] Saved ${outRel} (${Math.round(bytes / 1024)} KB)`);
+        reporter.progress({ phase: 'done', pause_mode: null, pause_state: 'done' });
         return { abs: absOut, rel: outRel, bytes, jobId };
       } finally {
         ctrl.jobId = null;
@@ -1135,7 +1118,7 @@ async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
         ctrl.child = null;
         await killChild(child);
       }
-    }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+    }, { signal: reporter.signal });
   } finally {
     activeVideoRuns.delete(ctrlKey);
     reporter.flush();
@@ -1198,8 +1181,6 @@ export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, tar
   args.push(variant);
 
   fs.mkdirSync(out.dir, { recursive: true });
-  reporter?.progress({ phase: 'upscaling', progress: 10, status: `Running SeedVR2 ${variant} (${scaleNum}x)…` });
-  reporter?.log(`[upscale] Spawning SeedVR2 ${variant} (${scaleNum}x)`);
 
   const child = spawnExecutable(gufoExe, args, {
     env: envWithFfmpeg(),
@@ -1215,14 +1196,14 @@ export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, tar
     const mPct = /(\d{1,3})%/.exec(line);
     const mFrac = /(\d+)\s*\/\s*(\d+)/.exec(line);
     if (mPct) {
-      const pct = Math.max(10, Math.min(98, parseInt(mPct[1], 10)));
-      reporter?.progress({ phase: 'upscaling', progress: pct, status: `Upscaling (${pct}%)` });
+      const pct = Math.max(0, Math.min(100, parseInt(mPct[1], 10)));
+      reporter?.progress({ phase: 'upscaling', progress: pct, status: line });
     } else if (mFrac) {
       const num = parseInt(mFrac[1], 10);
       const den = parseInt(mFrac[2], 10);
       if (den > 0) {
-        const pct = Math.max(10, Math.min(98, Math.round((num * 100) / den)));
-        reporter?.progress({ phase: 'upscaling', progress: pct, status: `Upscaling (${num}/${den})` });
+        const pct = Math.max(0, Math.min(100, Math.round((num * 100) / den)));
+        reporter?.progress({ phase: 'upscaling', progress: pct, step: num, total: den, status: line });
       }
     }
   };
@@ -1235,7 +1216,6 @@ export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, tar
 
   const onAbort = () => {
     cancelled = true;
-    reporter?.log('[upscale] Cancelling SeedVR2 upscale…');
     killChild(child);
     try { if (fs.existsSync(outAbs)) fs.unlinkSync(outAbs); } catch {}
   };
@@ -1256,7 +1236,7 @@ export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, tar
     throw new Error(`SeedVR2 ${variant} video upscale failed (exit ${code}). ${stderrTail.slice(-800)}`);
   }
   recordLastVideo(outAbs);
-  reporter?.progress({ phase: 'done', progress: 100, status: 'Completed' });
+  reporter?.progress({ phase: 'done' });
   return { abs: outAbs, rel: out.rel, bytes: fs.statSync(outAbs).size, scale: scaleNum, variant };
 }
 
@@ -1269,7 +1249,7 @@ export async function upscaleVideo({ srcAbs, model = '3b', scale = 2, targetHeig
   assertUpscalerReady();
   return withGpuExclusive(
     () => runUpscaleVideoOnce({ srcAbs, model, scale, targetHeight, steps, seed, outDir, outRel, reporter }),
-    { onLog: (line) => reporter?.log(line), signal: reporter?.signal }
+    { signal: reporter?.signal }
   );
 }
 
@@ -2225,28 +2205,23 @@ export function requestBatchPause({ conversationId = null, callId = null, scopeK
     if (ctrl.pauseState === 'pause_after_queued') {
       ctrl.pauseMode = null;
       ctrl.pauseState = 'running';
-      ctrl.reporter?.log('[video-batch] Pause-after-current cancelled; batch will continue.');
-      ctrl.reporter?.progress({ pause_mode: null, pause_state: 'running', status: ctrl.lastClipStatus || 'Continuing batch…' });
+      ctrl.reporter?.progress({ pause_mode: null, pause_state: 'running' });
     } else if (ctrl.pauseState === 'paused_gufo' || ctrl.pauseState === 'pausing_now') {
       ctrl.pauseMode = null;
       ctrl.pauseState = 'resuming';
-      ctrl.reporter?.log('[video] Resuming video generation in gufo engine…');
       ctrl.reporter?.progress({
         phase: 'resuming',
         pause_mode: null,
-        pause_state: 'resuming',
-        status: 'Resuming video from gufo checkpoint…'
+        pause_state: 'resuming'
       });
       resolveResume(ctrl);
     } else if (ctrl.pauseState === 'paused_between_clips' || ctrl.pauseState === 'restarting_llm') {
       ctrl.pauseMode = null;
       ctrl.pauseState = 'resuming';
-      ctrl.reporter?.log('[video-batch] Resuming batch: closing LLM server and restarting MiniMax H3…');
       ctrl.reporter?.progress({
         phase: 'resuming',
         pause_mode: null,
-        pause_state: 'resuming',
-        status: 'Closing LLM server and restarting MiniMax H3…'
+        pause_state: 'resuming'
       });
       resolveResume(ctrl);
     }
@@ -2267,11 +2242,9 @@ export function requestBatchPause({ conversationId = null, callId = null, scopeK
     }
     ctrl.pauseMode = 'after_current';
     ctrl.pauseState = 'pause_after_queued';
-    ctrl.reporter?.log('[video-batch] Pause after current requested: current clip will finish cleanly, then LLM server will start while waiting for Resume.');
     ctrl.reporter?.progress({
       pause_mode: 'after_current',
-      pause_state: 'pause_after_queued',
-      status: ctrl.lastClipStatus ? `${ctrl.lastClipStatus} · Pausing after current clip` : 'Pausing after current clip finishes…'
+      pause_state: 'pause_after_queued'
     });
     return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
   }
@@ -2282,12 +2255,10 @@ export function requestBatchPause({ conversationId = null, callId = null, scopeK
   }
   ctrl.pauseMode = 'now';
   ctrl.pauseState = 'pausing_now';
-  ctrl.reporter?.log('[video] Pause current requested: pausing active job in gufo engine…');
   ctrl.reporter?.progress({
     phase: 'pausing',
     pause_mode: 'now',
-    pause_state: 'pausing_now',
-    status: 'Pausing current video in gufo engine…'
+    pause_state: 'pausing_now'
   });
   if (ctrl.port && ctrl.jobId && !ctrl.pauseSent) {
     ctrl.pauseSent = true;
@@ -2296,12 +2267,10 @@ export function requestBatchPause({ conversationId = null, callId = null, scopeK
       .then((pr) => {
         if (pr.status < 200 || pr.status >= 300) {
           ctrl.pauseSent = false;
-          ctrl.reporter?.log(`[video] Pause request returned HTTP ${pr.status}: ${pr.text.slice(0, 200)}`);
         }
       })
-      .catch((err) => {
+      .catch(() => {
         ctrl.pauseSent = false;
-        ctrl.reporter?.log(`[video] Pause request error: ${err.message}`);
       });
   }
   return { applied: true, pause_mode: ctrl.pauseMode, pause_state: ctrl.pauseState };
@@ -2623,7 +2592,7 @@ export const videoTools = [
         outDir = path.dirname(outAbs);
         outRel = path.basename(outAbs);
       }
-      const reporter = await createProgressReporter('upscale_video');
+      const reporter = await createProgressReporter('upscale_video', { rawLogs: true });
       try {
         const res = await upscaleVideo({
           srcAbs,
@@ -3074,7 +3043,7 @@ export const videoTools = [
       const mergedRelBase = cleanOptionalString(args.merged_path) || `ai_videos/merged-video-${batchStamp}.mp4`;
       const mergedRel = /\.mp4$/i.test(mergedRelBase) ? mergedRelBase : `${mergedRelBase}.mp4`;
 
-      const reporter = await createProgressReporter('process_video_batch');
+      const reporter = await createProgressReporter('process_video_batch', { rawLogs: true });
       const ctrlKey = reporter.callId || `batch-${batchStamp}-${Math.random().toString(36).slice(2, 7)}`;
       const ctrl = {
         callId: ctrlKey,
@@ -3116,8 +3085,8 @@ export const videoTools = [
       }
       reporter.progress({
         phase: 'starting',
-        progress: 2,
-        status: `Preparing batch (${resolvedEntries.length} item(s))…`,
+        progress: 0,
+        status: '',
         prompts: batchPrompts,
         prompt_meta: {
           mode: 'video_batch',
@@ -3225,14 +3194,12 @@ export const videoTools = [
           const anchorAbs = which === 'last' && restoreLast ? await getChainAnchorAbs(srcAbs) : null;
           if (which === 'last' && onLastFrameChain) onLastFrameChain(srcAbs);
           const f = await extractVideoFrame({ video: srcAbs, which, anchor: anchorAbs, restore: restoreLast });
-          reporter.log(`[video-batch] Extracted ${which} frame from item #${match.seq} -> ${f.outRel}`);
           return f.outAbs;
         }
         const s = str(raw).trim();
         if (!s) return '';
         if (!expectVideo && isVideoPath(s)) {
           const f = await extractVideoFrame({ video: s, which: 'last', restore: restoreLast });
-          reporter.log(`[video-batch] Extracted last frame from video ${s} -> ${f.outRel}`);
           return f.outAbs;
         }
         return s;
@@ -3284,15 +3251,10 @@ export const videoTools = [
 
                   if (ctrl.pauseMode === 'now') {
                     ctrl.pauseState = 'paused_gufo';
-                    reporter.log(`[video-batch] Paused before ${isLongVideo ? 'long video' : 'clip'} #${seq}. Waiting for Resume…`);
                     reporter.progress({
                       phase: 'paused',
-                      progress: Math.round((completedThisRun.size / Math.max(1, resolvedEntries.length)) * 88),
-                      step: seq,
-                      total: resolvedEntries.length,
                       pause_mode: 'now',
-                      pause_state: 'paused_gufo',
-                      status: `Paused before ${isLongVideo ? 'long video' : 'clip'} #${seq} — click Resume to continue`
+                      pause_state: 'paused_gufo'
                     });
                     await waitForResume(ctrl, reporter.signal, child);
                     ctrl.pauseState = 'running';
@@ -3321,7 +3283,6 @@ export const videoTools = [
                           lvCfg.first_frame = '$PREV_LAST_FRAME';
                         } else {
                           const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to long-video first_frame)`);
                           lvCfg.first_frame = f.outAbs;
                         }
                       }
@@ -3330,7 +3291,6 @@ export const videoTools = [
                           lvCfg.last_frame = '$PREV_LAST_FRAME';
                         } else {
                           const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to long-video last_frame)`);
                           lvCfg.last_frame = f.outAbs;
                         }
                       }
@@ -3403,29 +3363,19 @@ export const videoTools = [
                         signal: reporter.signal,
                         log: (line) => reporter.log(line),
                         progress(info = {}) {
-                          const itemPct = Number(info.progress) || 0;
-                          const doneBefore = resolvedEntries.slice(0, idx).length;
-                          const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
-                          const baseStatus = `Long Video #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''} (${lvSegs.length} segs): ${info.status || 'Running'}`;
-                          ctrl.lastClipStatus = baseStatus;
-                          const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current item' : '';
                           const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
                           const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
+                          if (info.status) ctrl.lastClipStatus = info.status;
                           reporter.progress({
                             ...info,
-                            progress: overall,
-                            step: seq,
-                            total: resolvedEntries.length,
                             pause_mode: pMode,
-                            pause_state: pState,
-                            status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
+                            pause_state: pState
                           });
                         }
                       };
 
                       if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
                       ctrl.apiPrefix = '/v1/long-videos';
-                      reporter.log(`[video-batch] Starting long video #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} (${lvSegs.length} seg(s), ~${lvReqSpec.totals.total_seconds}s) -> ${clipRel}`);
                       const lvJob = await submitLongVideoJob(port, lvReqSpec, itemReporter);
                       jobId = lvJob.id;
                       ctrl.jobId = jobId;
@@ -3438,7 +3388,6 @@ export const videoTools = [
                           item.first_frame = '$PREV_LAST_FRAME';
                         } else {
                           const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
                           item.first_frame = f.outAbs;
                         }
                       }
@@ -3447,7 +3396,6 @@ export const videoTools = [
                           item.last_frame = '$PREV_LAST_FRAME';
                         } else {
                           const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
                           item.last_frame = f.outAbs;
                         }
                       }
@@ -3513,29 +3461,19 @@ export const videoTools = [
                         signal: reporter.signal,
                         log: (line) => reporter.log(line),
                         progress(info = {}) {
-                          const itemPct = Number(info.progress) || 0;
-                          const doneBefore = resolvedEntries.slice(0, idx).length;
-                          const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
-                          const baseStatus = `Clip #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''}: ${info.status || 'Running'}`;
-                          ctrl.lastClipStatus = baseStatus;
-                          const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
                           const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
                           const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
+                          if (info.status) ctrl.lastClipStatus = info.status;
                           reporter.progress({
                             ...info,
-                            progress: overall,
-                            step: seq,
-                            total: resolvedEntries.length,
                             pause_mode: pMode,
-                            pause_state: pState,
-                            status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
+                            pause_state: pState
                           });
                         }
                       };
 
                       if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
                       ctrl.apiPrefix = '/v1/videos';
-                      reporter.log(`[video-batch] Starting clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} -> ${clipRel}`);
                       jobId = await submitVideoJob(port, reqSpec, itemReporter);
                       ctrl.jobId = jobId;
                       await pollVideoJob(port, jobId, child, itemReporter, ctrl);
@@ -3558,7 +3496,6 @@ export const videoTools = [
                       if (shouldMerge && path.resolve(exported.abs) !== path.resolve(clipAbs)) {
                         batchIntermTemps.push(exported.abs);
                       }
-                      reporter.log(`[video-batch] Exported ${batchInterCodec} intermediate for item #${seq} -> ${exported.rel}`);
                     }
 
                     recordLastVideo(clipAbs);
@@ -3573,7 +3510,6 @@ export const videoTools = [
                     completedThisRun.add(seq);
                     newlyGeneratedSeqs.push(seq);
                     updateRowStatus.run('done', clipRel, null, null, row.id);
-                    reporter.log(`[video-batch] ${isLongVideo ? 'Long video' : 'Clip'} #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} saved (${Math.round(bytes / 1024)} KB)`);
 
                     const hasMorePending = resolvedEntries.slice(idx + 1).some(
                       ({ row: r }) => !completedThisRun.has(r.seq_index) && (reprocessDone || !clipBySeq.has(r.seq_index))
@@ -3581,15 +3517,10 @@ export const videoTools = [
                     if (ctrl.pauseMode === 'after_current' && (hasMorePending || shouldUpscale)) {
                       pausedBetweenClips = { afterSeq: seq, reason: 'clip' };
                       ctrl.pauseState = 'restarting_llm';
-                      reporter.log(`[video-batch] Clip #${seq} completed. Stopping video server & starting LLM while waiting for Resume…`);
                       reporter.progress({
                         phase: 'pausing',
-                        progress: Math.round((clipBySeq.size / Math.max(1, resolvedEntries.length)) * 88),
-                        step: seq,
-                        total: resolvedEntries.length,
                         pause_mode: 'after_current',
-                        pause_state: 'restarting_llm',
-                        status: `Clip #${seq} finished · Starting LLM server…`
+                        pause_state: 'restarting_llm'
                       });
                       break;
                     }
@@ -3624,15 +3555,10 @@ export const videoTools = [
                 if (reporter.signal?.aborted) throw makeAbortError();
                 if (ctrl.pauseMode === 'now') {
                   ctrl.pauseState = 'paused_gufo';
-                  reporter.log(`[video-batch] Paused before upscaling clip #${toUpscale[u].clip.seq}. Waiting for Resume…`);
                   reporter.progress({
                     phase: 'paused',
-                    progress: 85,
-                    step: u + 1,
-                    total: toUpscale.length,
                     pause_mode: 'now',
-                    pause_state: 'paused_gufo',
-                    status: `Paused before upscaling clip #${toUpscale[u].clip.seq} — click Resume to continue`
+                    pause_state: 'paused_gufo'
                   });
                   await waitForResume(ctrl, reporter.signal);
                   ctrl.pauseState = 'running';
@@ -3642,23 +3568,14 @@ export const videoTools = [
                   signal: reporter.signal,
                   log: (line) => reporter.log(line),
                   progress(info = {}) {
-                    const subPct = Number(info.progress) || 0;
-                    const overall = Math.min(94, Math.round(80 + ((u + subPct / 100) / toUpscale.length) * 14));
-                    const baseStatus = `Upscaling #${clip.seq} (${u + 1}/${toUpscale.length})${clip.id ? ` [${clip.id}]` : ''}: ${info.status || 'Running'}`;
-                    ctrl.lastClipStatus = baseStatus;
-                    const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+                    if (info.status) ctrl.lastClipStatus = info.status;
                     reporter.progress({
                       ...info,
-                      progress: overall,
-                      step: u + 1,
-                      total: toUpscale.length,
                       pause_mode: ctrl.pauseMode,
-                      pause_state: ctrl.pauseState,
-                      status: `${baseStatus}${suffix}`
+                      pause_state: ctrl.pauseState
                     });
                   }
                 };
-                reporter.log(`[video-batch] Upscaling clip #${clip.seq} before merge (${args.upscale_model || '3b'} ${Number(args.upscale_scale) === 4 ? 4 : 2}x)…`);
                 const upRes = await runUpscaleVideoOnce({
                   srcAbs: clip.workAbs || clip.abs,
                   model: args.upscale_model,
@@ -3673,19 +3590,13 @@ export const videoTools = [
                 clip.upscaled = { abs: upRes.abs, rel: upRel, bytes: upRes.bytes, scale: upRes.scale, variant: upRes.variant };
                 upscaledThisRun.add(clip.seq);
                 updateRowStatus.run('done', clip.rel, upRel, null, row.id);
-                reporter.log(`[video-batch] Upscaled clip #${clip.seq} -> ${upRel} (${Math.round(upRes.bytes / 1024)} KB)`);
                 if (ctrl.pauseMode === 'after_current' && u + 1 < toUpscale.length) {
                   pausedBetweenClips = { afterSeq: clip.seq, reason: 'upscale' };
                   ctrl.pauseState = 'restarting_llm';
-                  reporter.log(`[video-batch] Finished upscaling #${clip.seq}. Starting LLM while waiting for Resume…`);
                   reporter.progress({
                     phase: 'pausing',
-                    progress: Math.round(80 + ((u + 1) / toUpscale.length) * 14),
-                    step: u + 1,
-                    total: toUpscale.length,
                     pause_mode: 'after_current',
-                    pause_state: 'restarting_llm',
-                    status: `Upscaled clip #${clip.seq} · Starting LLM server…`
+                    pause_state: 'restarting_llm'
                   });
                   break;
                 }
@@ -3694,8 +3605,6 @@ export const videoTools = [
 
             // Phase 3: Merge if opted and not pausing between clips
             if (!pausedBetweenClips && shouldMerge && orderedClips.length > 0) {
-              reporter.progress({ phase: 'merging', progress: 96, pause_mode: null, pause_state: 'running', status: `Merging ${orderedClips.length} clip(s) into ${mergedRel}…` });
-              reporter.log(`[video-batch] Merging ${orderedClips.length} clip(s) -> ${mergedRel}`);
               mergedInfo = await mergeVideoFiles({
                 videos: orderedClips.map(({ clip }) => clip.upscaled?.abs || clip.workAbs || clip.abs),
                 path: mergedRel,
@@ -3705,46 +3614,31 @@ export const videoTools = [
             }
 
             return { pausedBetweenClips, orderedClips };
-          }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+          }, { signal: reporter.signal });
 
           if (sessionOut.pausedBetweenClips) {
             if (ctrl.pauseState === 'resuming' && ctrl.pauseMode !== 'after_current') {
               ctrl.pauseState = 'running';
               continue;
             }
-            const { afterSeq } = sessionOut.pausedBetweenClips;
-            const latestRows = listVideoBatchRows(scopeKey);
-            const doneCount = latestRows.filter((r) => r.status === 'done').length;
-            const totalCount = latestRows.length;
             ctrl.pauseState = 'paused_between_clips';
-            reporter.log(`[video-batch] Paused after clip #${afterSeq} (${doneCount}/${totalCount} done). LLM server is running; waiting for Resume…`);
             reporter.progress({
               phase: 'paused',
-              progress: Math.round((doneCount / Math.max(1, totalCount)) * 100),
-              step: doneCount,
-              total: totalCount,
               pause_mode: 'after_current',
-              pause_state: 'paused_between_clips',
-              status: `Paused after clip #${afterSeq} (${doneCount}/${totalCount} done) · LLM running — click Resume to continue`
+              pause_state: 'paused_between_clips'
             });
             await waitForResume(ctrl, reporter.signal);
             ctrl.pauseState = 'running';
-            reporter.log('[video-batch] Resumed by user: closing LLM server and restarting MiniMax H3…');
             reporter.progress({
               phase: 'resuming',
-              progress: Math.round((doneCount / Math.max(1, totalCount)) * 100),
-              step: doneCount,
-              total: totalCount,
               pause_mode: null,
-              pause_state: 'resuming',
-              status: 'Closing LLM server and restarting MiniMax H3…'
+              pause_state: 'resuming'
             });
             continue;
           }
 
           const orderedClips = sessionOut.orderedClips;
-          const latestRows = listVideoBatchRows(scopeKey);
-          reporter.progress({ phase: 'done', progress: 100, step: latestRows.length, total: latestRows.length, pause_mode: null, pause_state: 'done', status: 'Completed' });
+          reporter.progress({ phase: 'done', pause_mode: null, pause_state: 'done' });
           const clipLines = orderedClips.map(({ clip }) =>
             `#${clip.seq}. ${clip.id ? `[${clip.id}] ` : ''}${clip.rel} (${Math.round(clip.bytes / 1024)} KB)${clip.skipped ? ' [previously done]' : ''}` +
             (clip.upscaled ? ` -> upscaled: ${clip.upscaled.rel} (${Math.round(clip.upscaled.bytes / 1024)} KB)` : '')
@@ -3825,7 +3719,7 @@ export const videoTools = [
       });
       assertUpscalerReady();
 
-      const reporter = await createProgressReporter('merge_videos');
+      const reporter = await createProgressReporter('merge_videos', { rawLogs: true });
       try {
         return await withGpuExclusive(async () => {
           const upscaled = [];
@@ -3839,18 +3733,9 @@ export const videoTools = [
               signal: reporter.signal,
               log: (line) => reporter.log(line),
               progress(info = {}) {
-                const subPct = Number(info.progress) || 0;
-                const overall = Math.min(90, Math.round(10 + ((i + subPct / 100) / absInputs.length) * 80));
-                reporter.progress({
-                  ...info,
-                  progress: overall,
-                  step: i + 1,
-                  total: absInputs.length,
-                  status: `Upscaling ${i + 1}/${absInputs.length}: ${info.status || 'Running'}`
-                });
+                reporter.progress(info);
               }
             };
-            reporter.log(`[merge_videos] Upscaling input ${i + 1}/${absInputs.length} (${args.upscale_model || '3b'} ${Number(args.upscale_scale) === 4 ? 4 : 2}x)…`);
             const upRes = await runUpscaleVideoOnce({
               srcAbs,
               model: args.upscale_model,
@@ -3865,8 +3750,6 @@ export const videoTools = [
             upscaled.push({ abs: upRes.abs, rel: upRel, bytes: upRes.bytes, variant: upRes.variant, scale: upRes.scale });
           }
 
-          reporter.progress({ phase: 'merging', progress: 93, status: `Merging ${upscaled.length} upscaled clip(s)…` });
-          reporter.log(`[merge_videos] Merging ${upscaled.length} upscaled clip(s)…`);
           const merged = await mergeVideoFiles({
             videos: upscaled.map((u) => u.abs),
             path: args.path,
@@ -3875,12 +3758,12 @@ export const videoTools = [
             intermediate: isIntermediate,
             crf: args.crf
           });
-          reporter.progress({ phase: 'done', progress: 100, step: absInputs.length, total: absInputs.length, status: 'Completed' });
+          reporter.progress({ phase: 'done' });
           const upLines = upscaled.map((u, idx) => `${idx + 1}. ${u.rel} (${Math.round(u.bytes / 1024)} KB)`);
           return `Upscaled ${upscaled.length} clip(s) with SeedVR2 (${upscaled[0]?.variant || 'seedvr2-3b'}, ${upscaled[0]?.scale || 2}x) and merged into ${merged.rel} (${Math.round(merged.bytes / 1024)} KB) [${merged.method}]:\n` +
             upLines.join('\n') +
             `\nThe LLM server was restarted.`;
-        }, { onLog: (line) => reporter.log(line), signal: reporter.signal });
+        }, { signal: reporter.signal });
       } finally {
         reporter.flush();
       }

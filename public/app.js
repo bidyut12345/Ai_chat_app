@@ -2223,7 +2223,7 @@ function upscaleBtn(f, model) {
       const isVid = isVideoFile(f);
       const toolName = isVid ? 'upscale_video' : 'upscale_image';
       const job = ensureVideoJob(jobId, toolName);
-      job.stage = isVid ? 'Preparing video upscale…' : 'Preparing image upscale…';
+      job.stage = isVid ? '' : 'Preparing image upscale…';
       recordTerminalRunStart(job);
       job.cancelFn = () => api(`/conversations/${convId}/fs/upscale/cancel`, {
         method: 'POST',
@@ -2313,7 +2313,7 @@ function upscaleBtn(f, model) {
           job.done = true;
           job.cancelled = true;
           job.stage = 'Cancelled by user';
-          appendVideoJobLogs(job, ['[cancelled] Upscale cancelled by user.']);
+          if (!isVid) appendVideoJobLogs(job, ['[cancelled] Upscale cancelled by user.']);
           updateUpscaleVisual(visualEl, termBtn, job);
           if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
           toast('Upscale cancelled');
@@ -2334,7 +2334,7 @@ function upscaleBtn(f, model) {
         job.done = true;
         job.error = true;
         job.stage = 'Failed';
-        appendVideoJobLogs(job, [`[error] ${err?.message || err}`]);
+        if (!isVid) appendVideoJobLogs(job, [`[error] ${err?.message || err}`]);
         updateUpscaleVisual(visualEl, termBtn, job);
         if (activeVideoModalId === jobId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
         toast(err.message || String(err), true);
@@ -3266,8 +3266,19 @@ function formatTerminalRunTime(ts) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+const VIDEO_GEN_TOOLS = new Set([
+  'generate_video', 'edit_video', 'upscale_video', 'process_video_batch',
+  'process_long_video', 'merge_videos', 'generate_shots'
+]);
+
+function isVideoGenTool(name) {
+  const s = String(name || '');
+  const base = s.includes('__') ? s.split('__').pop() : s;
+  return VIDEO_GEN_TOOLS.has(base);
+}
+
 function recordTerminalRunStart(job) {
-  if (!job || job.isLlmTerminal || job.runHeaderLogged) return;
+  if (!job || job.isLlmTerminal || job.runHeaderLogged || isVideoGenTool(job.tool)) return;
   job.runHeaderLogged = true;
   if (sharedTerminalLogs.length > 0) {
     sharedTerminalLogs.push(`─── [${formatTerminalRunTime(job.startedAt)}] ${formatVideoToolTitle(job.tool)} ───`);
@@ -3358,7 +3369,7 @@ function ensureVideoJob(callId, toolName) {
       phase: 'queued',
       progress: 0,
       status: 'running',
-      stage: 'Starting…',
+      stage: isVideoGenTool(toolName) ? '' : 'Starting…',
       step: null,
       total: null,
       jobId: '',
@@ -3589,10 +3600,11 @@ async function fetchLongVideoPromptsForJob(job) {
 function appendVideoJobLogs(job, lines) {
   if (!job || !Array.isArray(lines) || !lines.length) return;
   const nonEmpty = [];
+  const rawOnly = job.isLlmTerminal || isVideoGenTool(job.tool);
   for (const line of lines) {
     const raw = String(line ?? '');
     if (!raw) continue;
-    const text = (job.isLlmTerminal || TERMINAL_LOG_TS_RE.test(raw) || raw.startsWith('───'))
+    const text = (rawOnly || TERMINAL_LOG_TS_RE.test(raw) || raw.startsWith('───'))
       ? raw
       : `${formatTerminalRunTime(Date.now())} ${raw}`;
     job.logs.push(text);
@@ -3844,7 +3856,7 @@ function renderVideoProgressModal() {
     badge.textContent = 'Running';
   }
 
-  $('#vp-stage').textContent = job.stage || (job.done ? (job.paused ? 'Paused' : 'Completed') : 'Running…');
+  $('#vp-stage').textContent = job.stage || (job.done ? (job.paused ? 'Paused' : 'Completed') : (isVideoGenTool(job.tool) ? 'Waiting for gufo…' : 'Running…'));
   $('#vp-pct').textContent = `${pct}%`;
 
   const barWrap = dlg.querySelector('.vp-bar');
@@ -3923,7 +3935,7 @@ function renderVideoProgressModal() {
           ? sharedTerminalLogs.join('\n')
           : (sharedTerminalCleared
             ? '(Terminal cleared. New logs will appear here.)'
-            : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…')));
+            : (job.done ? '(No terminal logs recorded for this call.)' : (isVideoGenTool(job.tool) ? 'Waiting for gufo output…' : 'Waiting for server output…'))));
       term.textContent = nextText;
       term.dataset.logKey = logKey;
       if (nearBottom) term.scrollTop = term.scrollHeight;
@@ -4001,7 +4013,7 @@ function openVideoProgressModal(callId, opts = {}) {
       job.denied = !!isDenied;
       job.progress = isDone ? 100 : 0;
       job.stage = isCancelled ? 'Cancelled' : (isDenied ? 'Denied' : 'Completed');
-      if (outPre) appendVideoJobLogs(job, outPre.split(/\r?\n/));
+      if (outPre && !isVideoGenTool(job.tool)) appendVideoJobLogs(job, outPre.split(/\r?\n/));
     }
   }
   if (!job.isLlmTerminal && (!job.prompts || !job.prompts.length)) {
@@ -6669,7 +6681,7 @@ function handleRunEvent(r, event, d) {
       job.cancelled = true;
       job.durationMs = d.duration_ms ?? job.durationMs;
       job.stage = 'Cancelled by user';
-      appendVideoJobLogs(job, ['[cancelled] Generation cancelled by user.']);
+      if (!isVideoGenTool(job.tool)) appendVideoJobLogs(job, ['[cancelled] Generation cancelled by user.']);
       updateToolChipVideoBtn(d.id, chip);
       if (!r.inReplay && activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     }
