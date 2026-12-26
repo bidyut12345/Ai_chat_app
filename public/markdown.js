@@ -132,7 +132,7 @@
         ? `<a class="md-audio-dl" href="${escapeHtml(dlUrl)}" download title="Download">⬇</a>`
         : `<a class="md-audio-dl" href="${escapeHtml(dlUrl)}" target="_blank" rel="noreferrer" title="Open audio">↗</a>`)
       : '';
-    return `<span class="md-audio-embed"><span class="md-audio-head"><span class="md-audio-ico" aria-hidden="true">🔊</span><span class="md-audio-label">${displayLabel}</span>${dlLink}</span><audio class="md-audio" src="${escapeHtml(playUrl)}" controls preload="metadata"></audio></span>`;
+    return `<span class="md-audio-embed"><span class="md-audio-head"><span class="md-audio-ico" aria-hidden="true">🔊</span><span class="md-audio-label">${displayLabel}</span>${dlLink}</span><audio class="md-audio" src="${escapeHtml(playUrl)}" controls preload="none"></audio></span>`;
   }
 
   function inline(md) {

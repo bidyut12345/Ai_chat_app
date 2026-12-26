@@ -572,6 +572,17 @@ export function describeCall(qualifiedName, args) {
         detail: str(a.prompt).slice(0, 260),
         extra: [a.id ? `[${a.id}]` : '', videoCallExtra(a)].filter(Boolean).join(' · ')
       };
+    case 'minimax_video__add_long_video_to_batch':
+      return {
+        kind: 'file',
+        title: a.index != null ? `Insert long video into video batch at #${a.index}` : 'Add long video to video batch queue',
+        detail: str(a.path || a.id || 'Snapshot current long-video plan into video batch'),
+        extra: [
+          a.id ? `[${a.id}]` : '',
+          a.first_frame_from_last_video ? 'first_frame_from_last_video' : (a.first_frame != null && str(a.first_frame).trim() ? `first:${a.first_frame}` : ''),
+          a.clear_plan ? 'clear plan after queuing' : ''
+        ].filter(Boolean).join(' · ')
+      };
     case 'minimax_video__view_video_batch':
       return {
         kind: 'file',
@@ -641,6 +652,32 @@ export function describeCall(qualifiedName, args) {
         extra: parts.join(' · ')
       };
     }
+    case 'minimax_video__insert_long_video_segment': {
+      const parts = [];
+      if (a.seconds != null) parts.push(`${a.seconds}s`);
+      if (a.cut_transition) parts.push('cut_transition');
+      if (Array.isArray(a.reference_images) && a.reference_images.length) parts.push(`${a.reference_images.length} ref image(s)`);
+      if (Array.isArray(a.reference_audios) && a.reference_audios.length) parts.push(`${a.reference_audios.length} ref audio(s)`);
+      if (a.negative_prompt) parts.push('custom negative_prompt');
+      return {
+        kind: 'file',
+        title: `Insert long video segment at #${a.index ?? '?'}`,
+        detail: str(a.prompt).slice(0, 260),
+        extra: parts.join(' · ')
+      };
+    }
+    case 'minimax_video__remove_long_video_segment':
+      return {
+        kind: 'file',
+        title: `Remove long video segment #${a.index ?? '?'}`,
+        detail: `Remove segment #${a.index ?? '?'} and renumber remaining segments`
+      };
+    case 'minimax_video__clear_long_video':
+      return {
+        kind: 'file',
+        title: a.segments_only ? 'Clear all long video segments' : 'Clear long video plan',
+        detail: a.segments_only ? 'Remove all segments (keep shared settings)' : 'Clear entire long video plan and all segments'
+      };
     case 'minimax_video__view_long_video':
       return {
         kind: 'file',
@@ -871,6 +908,32 @@ export function describeCall(qualifiedName, args) {
         title: a.index != null ? `Insert Video Agent long video segment at #${a.index}` : 'Add segment to Video Agent long video',
         detail: str(a.title || a.action_description || a.prompt).slice(0, 260),
         extra: [a.seconds != null ? `${a.seconds}s` : '', a.cut_transition ? 'cut_transition' : ''].filter(Boolean).join(' · ')
+      };
+    case 'video_agent__insert_long_video_segment':
+      return {
+        kind: 'file',
+        title: `Insert Video Agent long video segment at #${a.index ?? '?'}`,
+        detail: str(a.title || a.action_description || a.prompt).slice(0, 260),
+        extra: [a.seconds != null ? `${a.seconds}s` : '', a.cut_transition ? 'cut_transition' : ''].filter(Boolean).join(' · ')
+      };
+    case 'video_agent__remove_long_video_segment':
+      return {
+        kind: 'file',
+        title: `Remove Video Agent long video segment #${a.index ?? '?'}`,
+        detail: 'studio/project.json long_video'
+      };
+    case 'video_agent__clear_long_video':
+      return {
+        kind: 'file',
+        title: a.segments_only ? 'Clear Video Agent long video segments' : 'Clear Video Agent long video plan',
+        detail: 'studio/project.json long_video'
+      };
+    case 'video_agent__add_long_video_to_batch':
+      return {
+        kind: 'file',
+        title: a.index != null ? `Insert Video Agent long video into video batch at #${a.index}` : 'Add Video Agent long video to video batch',
+        detail: str(a.path || a.id || 'Queue studio/project.json long_video in video batch'),
+        extra: [a.id ? `[${a.id}]` : '', a.clear_plan ? 'clear plan after queuing' : ''].filter(Boolean).join(' · ')
       };
     case 'video_agent__view_long_video':
       return {

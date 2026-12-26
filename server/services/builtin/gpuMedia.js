@@ -691,6 +691,15 @@ export function parseProgressFromLine(line) {
   return { progress, step, total };
 }
 
+const LOG_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\b/;
+
+/** Local YYYY-MM-DD HH:MM:SS timestamp matching gufo.exe's logger format. */
+export function formatLogTimestamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /**
  * Create a throttled SSE progress/terminal-log reporter bound either to the
  * active chat turn's tool call (`currentTurnContext()`) or an explicit
@@ -755,7 +764,10 @@ export async function createProgressReporter(toolName, explicit = null) {
       if (closed || !emit || !callId) return;
       const clean = String(line || '').replace(ANSI_RE, '').trimEnd();
       if (!clean.trim()) return;
-      pendingLogs.push(clean);
+      const stamped = LOG_TIMESTAMP_RE.test(clean)
+        ? clean
+        : `${formatLogTimestamp()} ${clean}`;
+      pendingLogs.push(stamped);
       if (pendingLogs.length >= 20) {
         emitNow();
       } else if (!timer) {

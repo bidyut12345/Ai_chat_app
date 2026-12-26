@@ -630,7 +630,8 @@ export async function listIdeConversations(rawHwnd, { expand = false } = {}) {
 $hwnd = [long]$env:RI_HWND
 $doExpand = ($env:RI_EXPAND -eq '1')
 if ($doExpand) {
-  $win = Focus-IdeWindow -Hwnd $hwnd
+  $win = Assert-IdeWindow -Hwnd $hwnd
+  Try-FocusIdeWindow -Hwnd $hwnd | Out-Null
   $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 } else {
   $win = Assert-IdeWindow -Hwnd $hwnd
@@ -684,7 +685,7 @@ $hwnd = [long]$env:RI_HWND
 $targetTitle = [string]$env:RI_TITLE
 $targetIdx = if ($env:RI_INDEX -ne '') { [int]$env:RI_INDEX } else { -1 }
 
-Focus-IdeWindow -Hwnd $hwnd | Out-Null
+$focused = Try-FocusIdeWindow -Hwnd $hwnd
 $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 $snapBefore = Read-AgentSnapshot -Hwnd $hwnd
 
@@ -711,7 +712,18 @@ $match = Pick-HistTarget $hist.items
 
 # If not in the initial visible page, filter using the Search Conversations input box
 if ($null -eq $match -and $targetTitle) {
-  Paste-TextViaClipboard -Text $targetTitle
+  $searchEdit = $null
+  $condEdit = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Edit
+  )
+  $edits = $agentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condEdit)
+  foreach ($e in $edits) {
+    try { if (Try-SetUiaValue -El $e -Text $targetTitle) { $searchEdit = $e; break } } catch {}
+  }
+  if ($null -eq $searchEdit -and $focused) {
+    Paste-TextViaClipboard -Text $targetTitle
+  }
   Start-Sleep -Milliseconds 500
   $winRoot2 = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
   $agentDoc2 = Get-AgentRootDoc -WinRoot $winRoot2
@@ -722,16 +734,21 @@ if ($null -eq $match -and $targetTitle) {
 }
 
 $clicked = $false
-if ($null -ne $match -and $match.x -gt 0 -and $match.y -gt 0) {
-  Click-AtPoint -X ([int]$match.x) -Y ([int]$match.y)
-  $clicked = $true
-} elseif ($targetTitle) {
+if ($null -ne $match) {
+  if ($null -ne $match.el -and (Invoke-UiaElement -El $match.el -NoMouseFallback:(-not $focused))) {
+    $clicked = $true
+  } elseif ($focused -and $match.x -gt 0 -and $match.y -gt 0) {
+    Click-AtPoint -X ([int]$match.x) -Y ([int]$match.y)
+    $clicked = $true
+  }
+}
+if (-not $clicked -and $focused -and $targetTitle) {
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
   $clicked = $true
 }
 
 if (-not $clicked) {
-  [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+  if ($focused) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') }
   Throw-IdeJsonError -Code 'conversation_not_found' -Message ('Could not find conversation "' + $targetTitle + '" in this Antigravity IDE window.')
 }
 
@@ -783,12 +800,23 @@ $hwnd = [long]$env:RI_HWND
 $query = [string]$env:RI_QUERY
 $moreSteps = [int]$env:RI_MORE
 
-Focus-IdeWindow -Hwnd $hwnd | Out-Null
+$focused = Try-FocusIdeWindow -Hwnd $hwnd
 $snapBefore = Read-AgentSnapshot -Hwnd $hwnd
 $agentDoc = Open-SearchConversations -Hwnd $hwnd
 
 if ($query) {
-  Paste-TextViaClipboard -Text $query
+  $didSet = $false
+  $condEdit = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Edit
+  )
+  $edits = $agentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condEdit)
+  foreach ($e in $edits) {
+    try { if (Try-SetUiaValue -El $e -Text $query) { $didSet = $true; break } } catch {}
+  }
+  if (-not $didSet -and $focused) {
+    Paste-TextViaClipboard -Text $query
+  }
   Start-Sleep -Milliseconds 500
 }
 
@@ -796,16 +824,26 @@ for ($step = 0; $step -lt $moreSteps; $step++) {
   $curDoc = Get-AgentRootDoc -WinRoot ([System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd))
   $curHist = Read-HistoryList -AgentDoc $curDoc -ActiveTitle $snapBefore.activeConversation
   if (-not $curHist.hasMore -or $curHist.moreX -le 0) { break }
-  Click-AtPoint -X ([int]$curHist.moreX) -Y ([int]$curHist.moreY)
-  Start-Sleep -Milliseconds 500
+  if ($focused) {
+    Click-AtPoint -X ([int]$curHist.moreX) -Y ([int]$curHist.moreY)
+    Start-Sleep -Milliseconds 500
+  } else {
+    break
+  }
 }
 
 $finalDoc = Get-AgentRootDoc -WinRoot ([System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd))
 $hist = Read-HistoryList -AgentDoc $finalDoc -ActiveTitle $snapBefore.activeConversation
 
-# Close the Search Conversations overlay cleanly
-[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-Start-Sleep -Milliseconds 120
+# Close the Search Conversations overlay cleanly (if focused, Escape; otherwise invoke Search button toggle)
+if ($focused) {
+  [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+  Start-Sleep -Milliseconds 120
+} else {
+  $toggleBack = Find-AgentButton -AgentDoc $finalDoc -ExactName 'Search Conversations'
+  if ($null -eq $toggleBack) { $toggleBack = Find-AgentButton -AgentDoc $finalDoc -LikeName '*Search Conversations*' }
+  if ($null -ne $toggleBack) { Invoke-UiaElement -El $toggleBack -NoMouseFallback | Out-Null }
+}
 
 [pscustomobject]@{
   hwnd = $hwnd
@@ -844,7 +882,8 @@ export async function createIdeConversation(rawHwnd, { initialMessage = '' } = {
     runPsAsync(
       `${IDE_PS_HELPERS}
 $hwnd = [long]$env:RI_HWND
-Focus-IdeWindow -Hwnd $hwnd | Out-Null
+Assert-IdeWindow -Hwnd $hwnd | Out-Null
+$focused = Try-FocusIdeWindow -Hwnd $hwnd
 $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 $snapBefore = Read-AgentSnapshot -Hwnd $hwnd
 
@@ -855,7 +894,10 @@ if ($null -eq $newBtn) {
 if ($null -eq $newBtn) {
   Throw-IdeJsonError -Code 'new_button_not_found' -Message 'Could not find the "New Conversation" button in the Antigravity Agent panel.'
 }
-Invoke-UiaElement $newBtn | Out-Null
+$invoked = Invoke-UiaElement -El $newBtn -NoMouseFallback:(-not $focused)
+if (-not $invoked) {
+  Throw-IdeJsonError -Code 'new_button_invoke_failed' -Message 'Could not activate the "New Conversation" button while the desktop is locked.'
+}
 
 for ($i = 0; $i -lt 12; $i++) {
   Start-Sleep -Milliseconds 250
@@ -900,7 +942,8 @@ $hwnd = [long]$env:RI_HWND
 $msg = [string]$env:RI_MESSAGE
 $doSubmit = ($env:RI_SUBMIT -ne '0')
 
-Focus-IdeWindow -Hwnd $hwnd | Out-Null
+Assert-IdeWindow -Hwnd $hwnd | Out-Null
+$focused = Try-FocusIdeWindow -Hwnd $hwnd
 $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 
 # Locate Message input (ComboBox "Message input" or fallback Edit)
@@ -934,21 +977,42 @@ if ($null -eq $inputEl) {
   Throw-IdeJsonError -Code 'input_not_found' -Message 'Could not locate the "Message input" box in the Antigravity Agent panel.'
 }
 
-try { $inputEl.SetFocus() } catch {}
-Click-UiaElementCenter $inputEl | Out-Null
-Start-Sleep -Milliseconds 120
-
-Paste-TextViaClipboard -Text $msg
+# Prefer UIA ValuePattern.SetValue (works even when PC is locked / over RDP with no foreground focus)
+$setViaUia = Try-SetUiaValue -El $inputEl -Text $msg
+if (-not $setViaUia) {
+  if (-not $focused) {
+    # Require real focus before clipboard paste fallback
+    Focus-IdeWindow -Hwnd $hwnd | Out-Null
+    $focused = $true
+  }
+  try { $inputEl.SetFocus() } catch {}
+  Click-UiaElementCenter $inputEl | Out-Null
+  Start-Sleep -Milliseconds 120
+  Paste-TextViaClipboard -Text $msg
+} else {
+  Start-Sleep -Milliseconds 200
+}
 
 if ($doSubmit) {
-  Start-Sleep -Milliseconds 100
-  $winRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
-  $agentDoc2 = Get-AgentRootDoc -WinRoot $winRoot
-  $sendBtn = if ($null -ne $agentDoc2) { Find-AgentButton -AgentDoc $agentDoc2 -ExactName 'Send message' } else { $null }
-  if ($null -ne $sendBtn -and $sendBtn.Current.IsEnabled) {
-    Invoke-UiaElement $sendBtn | Out-Null
-  } else {
+  $submitted = $false
+  for ($attempt = 0; $attempt -lt 8; $attempt++) {
+    $winRoot = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    $agentDoc2 = Get-AgentRootDoc -WinRoot $winRoot
+    $sendBtn = if ($null -ne $agentDoc2) { Find-AgentButton -AgentDoc $agentDoc2 -ExactName 'Send message' } else { $null }
+    if ($null -ne $sendBtn -and $sendBtn.Current.IsEnabled) {
+      if (Invoke-UiaElement -El $sendBtn -NoMouseFallback:(-not $focused)) {
+        $submitted = $true
+        break
+      }
+    }
+    Start-Sleep -Milliseconds 150
+  }
+  if (-not $submitted -and $focused) {
     [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    $submitted = $true
+  } elseif (-not $submitted) {
+    # If ValuePattern didn't enable Send message without focus, report clearly
+    Throw-IdeJsonError -Code 'desktop_locked' -Message 'Typed message into the Agent input via UIA, but Send could not trigger while the desktop is locked. Keep the RDP window active and try again.'
   }
   Start-Sleep -Milliseconds 500
 }
@@ -978,7 +1042,8 @@ export async function cancelIdeTurn(rawHwnd) {
     runPsAsync(
       `${IDE_PS_HELPERS}
 $hwnd = [long]$env:RI_HWND
-Focus-IdeWindow -Hwnd $hwnd | Out-Null
+Assert-IdeWindow -Hwnd $hwnd | Out-Null
+$focused = Try-FocusIdeWindow -Hwnd $hwnd
 $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 $cancelBtn = Find-AgentButton -AgentDoc $agentDoc -LikeName 'Cancel*'
 if ($null -eq $cancelBtn) {
@@ -986,7 +1051,7 @@ if ($null -eq $cancelBtn) {
 }
 $cancelled = $false
 if ($null -ne $cancelBtn) {
-  Invoke-UiaElement $cancelBtn | Out-Null
+  Invoke-UiaElement -El $cancelBtn -NoMouseFallback:(-not $focused) | Out-Null
   $cancelled = $true
   Start-Sleep -Milliseconds 400
 }
@@ -1069,7 +1134,8 @@ export async function getIdeChangedFiles(rawHwnd, { expand = false } = {}) {
 $hwnd = [long]$env:RI_HWND
 $doExpand = ($env:RI_EXPAND -eq '1')
 if ($doExpand) {
-  $win = Focus-IdeWindow -Hwnd $hwnd
+  $win = Assert-IdeWindow -Hwnd $hwnd
+  Try-FocusIdeWindow -Hwnd $hwnd | Out-Null
   $agentDoc = Ensure-AgentOpen -Hwnd $hwnd
 } else {
   $win = Assert-IdeWindow -Hwnd $hwnd

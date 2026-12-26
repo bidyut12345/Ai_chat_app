@@ -27,6 +27,22 @@ function Assert-IdeWindow {
   return $win
 }
 
+function Try-FocusIdeWindow {
+  param([long]$Hwnd)
+  $win = Assert-IdeWindow -Hwnd $Hwnd
+  $h = [IntPtr]$Hwnd
+  try {
+    if ([RWin]::ForceForeground($h)) {
+      Start-Sleep -Milliseconds 100
+    }
+    $fg = [RWin]::Foreground()
+    if ($fg -eq $Hwnd) { return $true }
+    $fgTitle = [RWin]::ForegroundTitle()
+    if ($fgTitle -and $win.Title -and $fgTitle -ieq $win.Title) { return $true }
+  } catch {}
+  return $false
+}
+
 function Focus-IdeWindow {
   param([long]$Hwnd)
   $win = Assert-IdeWindow -Hwnd $Hwnd
@@ -42,7 +58,7 @@ function Focus-IdeWindow {
   if ($fg -ne $Hwnd) {
     $fgTitle = [RWin]::ForegroundTitle()
     if ($fg -eq 0) {
-      Throw-IdeJsonError -Code 'desktop_locked' -Message 'Cannot focus Antigravity IDE because the Windows desktop appears locked or no window has focus. Unlock Windows and try again.'
+      Throw-IdeJsonError -Code 'desktop_locked' -Message 'Cannot focus Antigravity IDE because the Windows desktop appears locked or no window has focus. Unlock Windows (or keep the RDP window active) and try again.'
     }
     if (-not ($fgTitle -and $win.Title -and $fgTitle -ieq $win.Title)) {
       Throw-IdeJsonError -Code 'focus_failed' -Message ('Could not bring "' + $win.Title + '" to the foreground (current foreground: "' + $fgTitle + '").')
@@ -91,7 +107,10 @@ function Click-AtPoint {
 }
 
 function Invoke-UiaElement {
-  param([System.Windows.Automation.AutomationElement]$El)
+  param(
+    [System.Windows.Automation.AutomationElement]$El,
+    [switch]$NoMouseFallback
+  )
   if ($null -eq $El) { return $false }
   try {
     $pat = $null
@@ -108,12 +127,40 @@ function Invoke-UiaElement {
     }
   } catch {}
   try {
-    $r = $El.Current.BoundingRectangle
-    if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
-      $cx = [int]($r.X + ($r.Width / 2))
-      $cy = [int]($r.Y + ($r.Height / 2))
-      Click-AtPoint -X $cx -Y $cy
+    $spat = $null
+    if ($El.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$spat)) {
+      $spat.Select()
       return $true
+    }
+  } catch {}
+  if (-not $NoMouseFallback -and [RWin]::Foreground() -ne 0) {
+    try {
+      $r = $El.Current.BoundingRectangle
+      if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
+        $cx = [int]($r.X + ($r.Width / 2))
+        $cy = [int]($r.Y + ($r.Height / 2))
+        Click-AtPoint -X $cx -Y $cy
+        return $true
+      }
+    } catch {}
+  }
+  return $false
+}
+
+function Try-SetUiaValue {
+  param([System.Windows.Automation.AutomationElement]$El, [string]$Text)
+  if ($null -eq $El) { return $false }
+  try {
+    $vpat = $null
+    if ($El.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vpat)) {
+      if (-not $vpat.Current.IsReadOnly) {
+        $vpat.SetValue($Text)
+        Start-Sleep -Milliseconds 80
+        $after = [string]$vpat.Current.Value
+        if ($Text.Length -eq 0 -or ($after -and $after.Contains($Text.Substring(0, [Math]::Min($Text.Length, 16))))) {
+          return $true
+        }
+      }
     }
   } catch {}
   return $false
@@ -153,7 +200,7 @@ function Ensure-AgentOpen {
   }
   if ($null -ne $toggleBtn) {
     Invoke-UiaElement $toggleBtn | Out-Null
-  } else {
+  } elseif ([RWin]::Foreground() -ne 0) {
     [System.Windows.Forms.SendKeys]::SendWait('^%b')
   }
 
@@ -998,7 +1045,7 @@ function Read-HistoryList {
         $seen[$key] = $true
         $cx = if (-not $r.IsEmpty -and $r.Width -gt 0) { [int]($r.X + ($r.Width / 2)) } else { 0 }
         $cy = if (-not $r.IsEmpty -and $r.Height -gt 0) { [int]($r.Y + ($r.Height / 2)) } else { 0 }
-        $isActive = ($ActiveTitle -and $title -ieq $ActiveTitle)
+          $isActive = ($ActiveTitle -and $title -ieq $ActiveTitle)
         [void]$items.Add([pscustomobject]@{
           index = $items.Count
           title = $title
@@ -1008,6 +1055,7 @@ function Read-HistoryList {
           active = [bool]$isActive
           x = $cx
           y = $cy
+          el = $li
         })
       }
     } catch {}

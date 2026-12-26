@@ -82,7 +82,15 @@ initDb();
 const { BUILTIN_SERVERS } = await import('../server/services/builtin/index.js');
 const { describeCall, runWithPolicy, PolicyError } = await import('../server/services/builtin/policy.js');
 const { withGpuExclusive, resolveLlmStartCmd } = await import('../server/services/builtin/gpuMedia.js');
-const { discoverVideoLoras, buildVideoRequest, resolveVideoConfig } = await import('../server/services/builtin/videoServer.js');
+const {
+  discoverVideoLoras,
+  buildVideoRequest,
+  resolveVideoConfig,
+  buildDefaultVideoParams,
+  GENERATE_VIDEO_PARAM_SPECS,
+  EDIT_VIDEO_PARAM_SPECS,
+  UPSCALE_VIDEO_PARAM_SPECS
+} = await import('../server/services/builtin/videoServer.js');
 const { resolveImageConfig } = await import('../server/services/builtin/imageServer.js');
 
 let passed = 0;
@@ -376,29 +384,44 @@ try {
     && imgGenTool?.inputSchema?.properties?.size?.description?.includes('auto'));
 
   const vidGenTool = mod.tools.find((t) => t.name === 'generate_video');
-  check('generate_video schema documents all gufo options (face_refine, hf_detail_boost, lock_resolution, vae_fp32, disable_teacache, active_blocks)',
-    ['face_refine', 'hf_detail_boost', 'lock_resolution', 'vae_fp32', 'disable_teacache', 'active_blocks', 'reuse_interval', 'ref_min_long_edge']
-      .every((k) => !!vidGenTool?.inputSchema?.properties?.[k]));
+  check('generate_video schema documents canonical gufo options without duplicate/redundant params',
+    ['face_refine', 'hf_detail_boost', 'lock_resolution', 'vae_fp32', 'enable_teacache', 'active_blocks', 'reuse_interval', 'ref_min_long_edge']
+      .every((k) => !!vidGenTool?.inputSchema?.properties?.[k])
+    && ['cfg', 'disable_teacache', 'resolution', 'duration', 'frames', 'preset', 'step_reuse', 'high_quality', 'output_format', 'selected_frame', 'save_latents']
+      .every((k) => !(k in vidGenTool.inputSchema.properties)));
 
   await runWithPolicy(policy, async () => {
     const defSpec = buildVideoRequest({ prompt: 'Default flags test' });
-    check('TeaCache, vae_fp32, ref_token_upscale, dense_attention are all disabled by default',
-      defSpec.payload.gufo.disable_teacache === true
+    check('TeaCache defaults ON while vae_fp32, ref_token_upscale, dense_attention default OFF',
+      defSpec.payload.gufo.disable_teacache === false
       && defSpec.payload.gufo.vae_fp32 === false
       && defSpec.payload.gufo.ref_token_upscale === false
       && defSpec.payload.gufo.dense_attention === false,
       JSON.stringify(defSpec.payload.gufo));
 
-    const tcSpec = buildVideoRequest({ prompt: 'TeaCache enabled', enable_teacache: true });
-    check('enable_teacache=true sets disable_teacache=false', tcSpec.payload.gufo.disable_teacache === false);
+    const tcOffSpec = buildVideoRequest({ prompt: 'TeaCache disabled', disable_teacache: true });
+    check('disable_teacache=true sets disable_teacache=true', tcOffSpec.payload.gufo.disable_teacache === true);
 
     const hqSpec = buildVideoRequest({ prompt: 'High quality mode', high_quality: true });
-    check('high_quality=true force-enables vae_fp32, ref_token_upscale, and dense_attention',
-      hqSpec.payload.gufo.vae_fp32 === true
+    check('high_quality=true enables ref_token_upscale & dense_attention while keeping BF16 VAE default',
+      hqSpec.payload.gufo.vae_fp32 === false
       && hqSpec.payload.gufo.ref_token_upscale === true
       && hqSpec.payload.gufo.dense_attention === true
-      && hqSpec.payload.gufo.disable_teacache === true,
+      && hqSpec.payload.gufo.disable_teacache === false,
       JSON.stringify(hqSpec.payload.gufo));
+
+    const fp32Spec = buildVideoRequest({ prompt: 'Explicit FP32 VAE', vae_fp32: true });
+    check('explicit vae_fp32=true enables FP32 VAE', fp32Spec.payload.gufo.vae_fp32 === true);
+
+    const turboDir = path.join(loraDir, 'MiniMax-H3-Turbo-Lora');
+    fs.mkdirSync(turboDir, { recursive: true });
+    fs.writeFileSync(path.join(turboDir, 'minimax_h3_turbo_v4_step600_ema.safetensors'), Buffer.from('stub-turbo'));
+    const turboSpec = buildVideoRequest({ prompt: 'Turbo test', turbo: true, cfg_scale: 3.0 });
+    check('turbo=true sets steps=8, disables CFG, and attaches turbo LoRA if present',
+      turboSpec.payload.gufo.steps === 8
+      && turboSpec.payload.gufo.cfg_scale === undefined
+      && turboSpec.loraArgs.some((l) => l.toLowerCase().includes('turbo')),
+      JSON.stringify(turboSpec));
 
     const fullSpec = buildVideoRequest({
       prompt: 'Portrait close-up',
@@ -479,6 +502,118 @@ try {
         && vidGenTool.inputSchema.properties.path.description.includes('ai_videos/'));
     });
   }
+
+  console.log('\n== 8. Strict video generation parameter supply (missing params error with accepted & default values) ==');
+  await runWithPolicy(policy, async () => {
+    // 8a. generate_video missing default parameters returns PolicyError naming every missing param + accepted + default
+    let genMissingErr = null;
+    try {
+      await genTool.handler({ prompt: 'Only prompt supplied' });
+    } catch (e) {
+      genMissingErr = e;
+    }
+    check('generate_video rejects call missing default parameters with PolicyError',
+      genMissingErr instanceof PolicyError
+      && genMissingErr.message.includes('Missing')
+      && genMissingErr.message.includes('- size') && genMissingErr.message.includes('default: "512x512"')
+      && genMissingErr.message.includes('- seconds') && genMissingErr.message.includes('default: 5')
+      && genMissingErr.message.includes('- steps') && genMissingErr.message.includes('default: 35')
+      && genMissingErr.message.includes('- cfg_scale') && genMissingErr.message.includes('default: 1')
+      && genMissingErr.message.includes('- seed') && genMissingErr.message.includes('default: 42')
+      && genMissingErr.message.includes('- decode_audio') && genMissingErr.message.includes('default: true')
+      && genMissingErr.message.includes('- enable_teacache') && genMissingErr.message.includes('default: true')
+      && genMissingErr.message.includes('- variant') && genMissingErr.message.includes('default: "original"')
+      && genMissingErr.message.includes('accepted:'),
+      genMissingErr?.message);
+
+    // 8b. Omitting just ONE default parameter (e.g. seed) reports only that parameter with accepted values & default
+    const almostFull = buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, { prompt: 'Almost full' });
+    delete almostFull.seed;
+    let oneMissingErr = null;
+    try {
+      await genTool.handler(almostFull);
+    } catch (e) {
+      oneMissingErr = e;
+    }
+    check('generate_video missing a single default param reports exactly 1 missing param with accepted & default',
+      oneMissingErr instanceof PolicyError
+      && oneMissingErr.message.includes('Missing 1 parameter(s):')
+      && oneMissingErr.message.includes('- seed: accepted:')
+      && oneMissingErr.message.includes('| default: 42'),
+      oneMissingErr?.message);
+
+    // 8c. edit_video missing video & defaults reports both required-no-default and default params
+    let editMissingErr = null;
+    try {
+      await editTool.handler({ prompt: 'Edit without video or defaults' });
+    } catch (e) {
+      editMissingErr = e;
+    }
+    check('edit_video reports missing video (no default) + missing default params',
+      editMissingErr instanceof PolicyError
+      && editMissingErr.message.includes('- video: accepted:') && editMissingErr.message.includes('(required, no default)')
+      && editMissingErr.message.includes('- size') && editMissingErr.message.includes('default: "512x512"'),
+      editMissingErr?.message);
+
+    // 8d. upscale_video missing default parameters reports accepted values & defaults
+    let upMissingErr = null;
+    try {
+      await upTool.handler({ video: 'clip.mp4' });
+    } catch (e) {
+      upMissingErr = e;
+    }
+    check('upscale_video rejects call missing default parameters with accepted & default values',
+      upMissingErr instanceof PolicyError
+      && upMissingErr.message.includes('Missing 6 parameter(s):')
+      && upMissingErr.message.includes('- model: accepted: "3b" | "7b" | default: "3b"')
+      && upMissingErr.message.includes('- scale: accepted: 2 | 4 | default: 2')
+      && upMissingErr.message.includes('- target_height')
+      && upMissingErr.message.includes('- steps')
+      && upMissingErr.message.includes('- seed')
+      && upMissingErr.message.includes('- path'),
+      upMissingErr?.message);
+
+    // 8e. inputSchema.required matches inputSchema.properties 1-to-1 across all video gen tools (no duplicate/redundant properties)
+    const videoGenToolsToCheck = [
+      ...BUILTIN_SERVERS.minimax_video.tools.filter((t) =>
+        ['generate_video', 'edit_video', 'upscale_video', 'add_to_video_batch', 'insert_to_video_batch', 'process_video_batch', 'init_long_video', 'add_long_video_segment', 'insert_long_video_segment', 'process_long_video'].includes(t.name)
+      ),
+      ...BUILTIN_SERVERS.video_agent.tools.filter((t) =>
+        ['generate_shots', 'init_long_video', 'add_long_video_segment', 'insert_long_video_segment', 'process_long_video'].includes(t.name)
+      )
+    ];
+    const mismatches = videoGenToolsToCheck.filter((t) => {
+      const pKeys = Object.keys(t.inputSchema.properties || {}).sort();
+      const rKeys = [...(t.inputSchema.required || [])].sort();
+      return JSON.stringify(pKeys) !== JSON.stringify(rKeys);
+    }).map((t) => t.name);
+    check('every video gen tool has 1-to-1 inputSchema.properties === required with zero duplicate/redundant params',
+      mismatches.length === 0
+      && GENERATE_VIDEO_PARAM_SPECS.every((s) => genTool.inputSchema.required.includes(s.name))
+      && EDIT_VIDEO_PARAM_SPECS.every((s) => editTool.inputSchema.required.includes(s.name))
+      && UPSCALE_VIDEO_PARAM_SPECS.every((s) => upTool.inputSchema.required.includes(s.name)),
+      `mismatches=${JSON.stringify(mismatches)}`);
+
+    // 8f. String "null" / "none" / "undefined" in optional path fields treated as empty (never looks up file named "null")
+    const nullStringSpec = buildVideoRequest(buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, {
+      prompt: 'Supermarket drama text-to-video',
+      pose_continuation_image: 'null',
+      first_frame: 'null',
+      last_frame: 'NONE',
+      reference_images: ['null', 'none', ''],
+      negative_prompt: 'null'
+    }));
+    check('buildVideoRequest treats string "null"/"none" in optional paths as empty',
+      nullStringSpec.files.length === 0
+      && nullStringSpec.payload.negative_prompt === undefined
+      && Array.isArray(genTool.inputSchema.properties.pose_continuation_image.type)
+      && genTool.inputSchema.properties.pose_continuation_image.type.includes('null')
+      && Array.isArray(genTool.inputSchema.properties.first_frame.type)
+      && genTool.inputSchema.properties.first_frame.type.includes('null')
+      && Array.isArray(genTool.inputSchema.properties.last_frame.type)
+      && genTool.inputSchema.properties.last_frame.type.includes('null'),
+      JSON.stringify({ files: nullStringSpec.files, neg: nullStringSpec.payload.negative_prompt }));
+  });
 } finally {
   killPidFile();
   if (appProc && appProc.exitCode === null) {

@@ -3345,3 +3345,208 @@ Status: **done**.
   - Standing suites: `test/e2e.mjs` (**all passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**).
   - Headless Chrome UI screenshots verified (0 console errors) in dark desktop (`1400×900`), light desktop (`1400×900`), and mobile (`390×844`), confirming single `Active` highlight, workspace filter toggle, project/time chips, and pagination button.
 - **Action needed**: restart the port-3000 RiSriGPT server and reload the page for the new `/history` route, `Click-AtPoint` fix, and History tab to take effect.
+
+### 2026-12-24 — Maximize/normalize terminal windows, clear button, and preserve logs between runs
+> "allow to maximiza and normalize terminal windows. add a clear terminal window.
+> do not auto clear terminal logs between runs, i will manually clear it."
+
+Status: **done**.
+- **Media / Tool Call & LLM Server Terminal (`#dlg-video-progress` in `public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#btn-vp-maximize` (`⛶` ↔ `❐`, `aria-pressed` & tooltip updates) inside `.vp-head-actions` and double-click on `.modal-head` reusing `toggleDialogMaximize()`. Added `.is-maximized` CSS so the dialog, form, `.vp-body`, `.vp-term-wrap`, `.vp-terminal`, and `.vp-prompts` expand cleanly to `100vw × 100dvh` and restore on toggle.
+  - Added `#btn-vp-clear` (**Clear**) beside `Copy logs` in `.vp-term-bar-actions` (hidden on the **Prompts** tab). For tool/media/upscale runs it clears the shared log buffer (`sharedTerminalLogs`). For **LLM Server Terminal** it calls the existing admin-only `POST /api/settings/llm-logs/clear` (disabled with `"Admin only"` tooltip for non-admins) and marks the view cleared until new logs arrive.
+  - Preserved terminal logs across runs with a shared cumulative buffer (`sharedTerminalLogs`, cap `5000`) and timestamped divider lines (`─── [HH:MM:SS] <Tool Title> ───`) before subsequent runs; starting a new tool/upscale run no longer replaces the terminal view with an empty log buffer. `Copy logs` copies the visible buffer (and toasts `"Terminal is empty"` when blank). Server-side `llmLogs` in `gpuMedia.js` already preserves logs across restarts until manually cleared.
+- **Antigravity IDE Integrated Terminal (`#dlg-ide-control` / `#ide-pane-terminal`)**:
+  - Added `#btn-ide-term-maximize` (`⛶` ↔ `❐`) in `.ide-term-acts` toggling `.is-term-maximized` on `#dlg-ide-control` (fills `100vw × 100dvh`, hides sidebar, detail head, open panel, and banner; removes `max-height` cap on `.ide-term-pre`). Switching away from the Terminal tab resets `.is-term-maximized`; clicking `#btn-ide-maximize` clears `.is-term-maximized` cleanly before toggling dialog maximize.
+  - Kept `#btn-ide-term-clear` (now with `"Terminal cleared"` toast feedback) and raised per-window retained command entry limit from `60` to `200` (`t.entries`).
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Standing suites: `test/e2e.mjs` (**All checks passed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**).
+  - Headless Chrome UI checks (`verify-terminals.mjs`, run against scratch server + temp DB): **21/21 functional/layout checks passed** covering cross-run log preservation + separator + clean restart after manual clear, `#dlg-video-progress` maximize/restore (button + header dblclick) at `1400×900` and `390×844`, Prompts-tab hiding of **Clear**, LLM terminal **Clear**, and IDE terminal maximize/restore/clear/tab-switch/handoff; dark, light, and mobile screenshots visually inspected. One pre-existing `AUTH_DISABLED=1` startup console error (`UNIQUE constraint failed: users.username`) appeared on the second run only; zero page errors and zero console errors on the first run.
+- **Action needed**: static-only changes — **reload the page** on port 3000 to pick up the updated terminal controls. No server restart needed.
+
+### 2026-12-24 — Fix slow MiniMax H3 defaults (TeaCache ON, BF16 VisualVAE) & add optional Turbo mode
+> "also a normal 10 secs video gen takes 30 mins and the same long video with 2 segments took 55 mins. is there any solution. ... The user has approved this document [implementation_plan.md]."
+
+Status: **done** (Phases 1–3 complete and verified on Strix Halo gfx1151; uncommitted as requested).
+- **`server/services/builtin/videoServer.js` & `server/services/builtin/longVideo.js`**:
+  - Defaulted TeaCache **ON** (`disable_teacache: false`) unless `disable_teacache: true` or `enable_teacache: false` is explicitly passed.
+  - Decoupled `vae_fp32` from `high_quality` so `vae_fp32` stays `false` (fast BF16 WMMA VisualVAE) unless explicitly `vae_fp32: true`.
+  - Added optional `turbo: true` flag (off by default) on `generate_video`, `edit_video`, `init_long_video`, and `video_agent` attaching `minimax_h3_turbo_v4_step600_ema.safetensors` with `steps: 8` and `cfg_scale: 1.0`.
+- **`server/services/builtin/videoAgentServer.js`**: Added `turbo`, `vae_fp32`, and `disable_teacache` to `AGENT_LONG_SHARED_PROPS` with updated descriptions.
+- **`server/services/chatService.js`**: Updated `videoSystemGuide` to reflect TeaCache ON default, BF16 WMMA VisualVAE default, `steps: 30-35`, `cfg_scale: 1` default (`2.5-3` only when negative prompt guidance is needed), and `turbo: true`.
+- **Verified**: `node --check` clean on all 4 JS files; `test/long-video.mjs` (9/9), `test/video-agent.mjs` (15/15), `test/video-progress-and-prompt.mjs` (16/16), `test/batch-media.mjs` (42/42), `test/video-and-llm-lifecycle.mjs` (52/52). Live `c:\AI\gufo` `320×576` 2×5s GPU benchmark (`long_video_a0cc1b9d38b192c8d74cc32b`, 35 steps, TeaCache ON, BF16 VisualVAE) completed in `626.5 s` (`10.4 min` vs `55.5 min` previously — `5.32×` faster) with `reused_dit_session: true` on Segment 1 and seamless seam continuity (`f=123 → f=124` `MAE = 4.47` vs `35.07` previously; zero ghosting, jump, or skipped frames). Turbo LoRA file confirmed present on disk.
+- **Action needed**: restart the port-3000 RiSriGPT server to pick up the new server-side defaults and `turbo` flag.
+
+### 2026-12-24 — Fix mobile UI of the Antigravity IDE dialog
+> "Fix mobile ui of the antigravity ide dialog"
+
+Status: **done**.
+- **Root causes found in mobile before-screenshots (`390×844` and `360×780`)**:
+  1. Vertical stacking of top header (2–3 rows) + pinned `OPEN IDE WINDOWS` pane (30% height) + 7-line wrapped `.ide-detail-head` left **~0 px** for the Agent transcript preview and ~1 line for Terminal output.
+  2. Workspace name collided with `↗ Focus` at `360 px` and header `✕` wrapped onto a 3rd row.
+  3. Terminal `PS folder>` prompt crowded out the command input to ~90 px.
+  4. `#dlg-ide-files` stayed floating with inset gaps and `Hide diff` wrapped onto 2 lines.
+- **Fixes (`public/index.html`, `public/app.js`, `public/styles.css`)** — desktop (`> 820 px`) completely unchanged:
+  - Added single-pane **Master / Detail** layout on mobile (`≤ 820 px`) with a `← IDEs` button (`#btn-ide-mob-back`) toggling `.is-mob-list` to show the full-screen window list; tapping any IDE card opens it full-screen.
+  - Compact single-row modal header (abbreviated mobile labels via `.ide-mob-hide`/`.ide-mob-only`; hides redundant Maximize button on fullscreen mobile).
+  - Compact 2-row detail header (`display: contents` on `.ide-detail-meta` + `flex: 1 1 0; min-width: 0` on `.ide-detail-title-row`): row 1 = `← IDEs` + truncated workspace name + `↗` `↻` `✕`, row 2 = horizontally scrollable single-line chip strip (`Idle`, model, mode, clickable `N Files With Changes`), redundant folder path hidden on narrow screens.
+  - Equal-width touch-friendly **Agent / History / Terminal** tabs, compact composer with `safe-area-inset-bottom`, full-width Terminal command input with the `PS folder>` prompt line stacked cleanly above it (`#ide-term-prompt` + `#ide-term-prompt-desk`), clean 2-row Open Folder / Workspace bar, and true edge-to-edge fullscreen `#dlg-ide-files` with single-line `Hide diff`.
+  - Preserved user's `#btn-ide-term-maximize` and `.is-term-maximized` rules intact.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome mobile audit (`audit-ide-mobile.mjs`, 0 console errors): inspected before & after screenshots for Agent (`390×844` and `360×780`), Open Folder bar, History tab, Terminal tab, `← IDEs` window list, Changed Files dialog (`390×844`), and Desktop (`1400×900`) confirming desktop layout is unchanged.
+- **Action needed**: static-only change — just reload the browser page.
+
+### 2026-12-24 — New conversation fails with "pc locked" over RDP
+> "New conversation is not working, it says pc locked. The pc is locked but it should work. I am connecting to the pc via rdp."
+
+Status: **done**.
+- **Root cause**: `createIdeConversation()` (and `cancelIdeTurn`, `listIdeConversations`, `getIdeChangedFiles`, `listIdeChatHistory`, `selectIdeConversation`) unconditionally called `Focus-IdeWindow`, which throws `desktop_locked` whenever `GetForegroundWindow() == 0` (common on locked/disconnected RDP sessions) — even though Antigravity IDE's buttons expose UIA `InvokePattern` and work completely in the background without foreground focus!
+- **Fixes (`server/services/antigravityIdeLib.ps1`, `server/services/antigravityIde.js`)**:
+  - Added `Try-FocusIdeWindow` (best-effort focus that never throws `desktop_locked` for UIA-pattern actions), `Try-SetUiaValue` (attempts `ValuePattern.SetValue` and **reads back `ValuePattern.Current.Value`** to verify the text actually stuck instead of reporting false success), and added `-NoMouseFallback` + `SelectionItemPattern` + `[RWin]::Foreground() -ne 0` guard in `Invoke-UiaElement`.
+  - Updated `createIdeConversation`, `cancelIdeTurn`, `listIdeConversations(expand)`, `getIdeChangedFiles(expand)`, `listIdeChatHistory`, and `selectIdeConversation` to run directly via UIA patterns so they work even while `Foreground hwnd == 0` over RDP.
+  - Updated `sendIdeMessage` to try verified `ValuePattern.SetValue` + `InvokePattern` on `Send message` first, falling back to `Focus-IdeWindow` + clipboard paste only when Chromium ignores `ValuePattern` (confirmed live on the rich-text composer when unfocused).
+  - Updated `Focus-IdeWindow` error message to note keeping the RDP window active.
+- **Verified**:
+  - Live probe confirmed `Foreground hwnd == 0` and UIA `InvokePattern` support on `New Conversation`, `Search Conversations`, and `Send message`.
+  - Live `verify-ide-rdp-locked.mjs` against a scratch IDE window while **`Foreground hwnd: 0`**: `createIdeConversation` succeeded (`ok: true`, zero `pc locked` error) and `listIdeChatHistory` loaded 30 conversations cleanly; scratch window closed cleanly.
+  - Live `verify-ide-rdp-send.mjs` honestly caught that Chromium's rich-text `Message input` ignores `ValuePattern.SetValue` while unfocused (`{ value: '', sendEnabled: false }`), so `Try-SetUiaValue` was hardened to read back the value and never report fake success.
+  - `node --check server/services/antigravityIde.js` clean; `test/ide-control.mjs`: **14 passed, 0 failed** (all 4 user IDE windows intact).
+- **Action needed**: restart the port-3000 RiSriGPT server for the backend changes to take effect.
+
+### 2026-12-24 — Require all parameters on video gen tool calls with accepted & default error messages
+> "video gen tool call must supply all paramaters also the defaults one. if anyhing parameter is missing it will send an error message along with accepted values and deafult value."
+
+Status: **done**.
+- **Centralized strict parameter spec & validator (`server/services/builtin/videoParamSpecs.js`)**:
+  - Added `assertRequiredVideoParams(toolName, args, specs)`, `requiredParamNames(specs)`, and alias-aware `buildDefaultVideoParams(specs, overrides)`.
+  - Every parameter in each video generation tool's spec list must be explicitly supplied as an own non-`undefined` key (`null`, `""`, `false`, `0`, and `[]` count as explicitly provided; documented aliases like `cfg`/`cfg_scale`, `resolution`/`size`, `duration`/`seconds`, `disable_teacache`/`enable_teacache`, `use_prev_last_frame`/`first_frame_from_last_video`, `ref_images`/`reference_images` are accepted).
+  - If any parameter is omitted, throws a `PolicyError` listing every missing parameter along with its **accepted** values/type/range and **default** value (`- <name> (aliases: ...): accepted: <accepted> | default: <default>`).
+- **Wired into all video generation tools (`server/services/builtin/videoServer.js`, `longVideo.js`, `videoAgentServer.js`, `server/db.js`)**:
+  - `minimax_video`: `generate_video`, `edit_video`, `upscale_video`, `add_to_video_batch`, `insert_to_video_batch`, `process_video_batch`, `init_long_video`, `add_long_video_segment`, `process_long_video`.
+  - `video_agent`: `generate_shots`, `init_long_video`, `add_long_video_segment`, `process_long_video`.
+  - Updated every tool's `inputSchema.required` and description to advertise all required canonical parameters (with nullable JSON Schema types where `null` is a valid default), preserved batch default inheritance when queued items explicitly pass `null`, fixed `Number(null) === 0` seed coercion in `runUpscaleVideoOnce`, and updated the `Video Production Agent` system persona in `server/db.js`.
+- **Verified**:
+  - `node --check` clean on all modified/new JS/MJS files.
+  - Video suites (with new missing-parameter tests across direct handlers & live MCP/SSE): `test/video-and-llm-lifecycle.mjs` **57/57**, `test/video-progress-and-prompt.mjs` **17/17**, `test/long-video.mjs` **9/9**, `test/batch-media.mjs` **44/44**, `test/video-agent.mjs` **15/15**.
+  - Standing regression suites: `test/e2e.mjs` all checks passed, `test/builtin-tools.mjs` **64/64**, `test/context-compress.mjs` **34/34**, `test/auth.mjs` **46/46**.
+  - Scratch test servers and temp databases cleaned up; changes left uncommitted.
+- **Action needed**: restart the port-3000 RiSriGPT server to load the updated video tool schemas and strict parameter validation.
+
+### 2026-12-25 — Handle string "null" in optional video tool path parameters
+> "minimax_video__generate_video ... \"pose_continuation_image\": \"null\", \"first_frame\": \"null\", \"last_frame\": \"null\" ... Access denied: Path does not exist: C:\\AI\\aitemp\\247 - Bagger_s_Secret_CEO_Identity\\null"
+
+Status: **done**.
+- **Root cause**: Optional string/path properties (`pose_continuation_image`, `first_frame`, `last_frame`, `negative_prompt`, `path`, etc.) declared `type: 'string'` instead of `['string', 'null']`, causing schema-following models to serialize `null` as the literal string `"null"`, which was then resolved as a file path `<workdir>\null`.
+- **Fixes (`server/services/builtin/videoParamSpecs.js`, `videoServer.js`, `longVideo.js`, `videoAgentServer.js`)**:
+  - Added `cleanOptionalString()` and `cleanOptionalRefValue()` treating `null`, `undefined`, empty strings, and literal sentinel strings (`"null"`, `"none"`, `"undefined"`, `"n/a"`, `"nil"`, case-insensitive) as empty across `resolveStandaloneMediaInputs`, `buildVideoRequest`, `sanitizeSingleBatchItemInput`, `upscale_video`, `process_video_batch`, `longVideo.js`, and `videoAgentServer.js`.
+  - Updated `inputSchema.properties` across `generate_video`, `edit_video`, `SINGLE_BATCH_ITEM_PROPS`, `longVideo.js`, and `videoAgentServer.js` so optional string/number fields declare nullable JSON Schema types (`['string', 'null']`, `['number', 'null']`, or `oneOf: [..., { type: 'null' }]`).
+- **Verified**: `node --check` clean on all 4 files; `test/video-and-llm-lifecycle.mjs` **58/58** (including explicit `"null"`/`"none"` path checks), `test/video-progress-and-prompt.mjs` **17/17** (live MCP/SSE `generate_video` call passing `"pose_continuation_image": "null"`, `"first_frame": "null"`, `"last_frame": "null"`), `test/long-video.mjs` **9/9**, `test/video-agent.mjs` **15/15**, `test/batch-media.mjs` **44/44**. Changes left uncommitted.
+- **Action needed**: restart the port-3000 RiSriGPT server to load the updated schemas and path normalization.
+
+### 2026-12-25 — Remove duplicate and redundant params from video gen tool calls
+> "remove duplicate and redundant params from video gen tool calls."
+
+Status: **done**.
+- **Removed duplicate alias parameters** from all video generation tool schemas & strict specs (`videoParamSpecs.js`, `videoServer.js`, `longVideo.js`, `videoAgentServer.js`, `chatService.js`):
+  - `cfg` (kept `cfg_scale`)
+  - `disable_teacache` (kept `enable_teacache`)
+  - `resolution` (kept `size`)
+  - `duration` (kept `seconds`)
+- **Removed redundant / overlapping / diagnostic parameters**:
+  - `frames` (redundant with `seconds`)
+  - `preset` (redundant when `size` and `steps` are explicitly supplied)
+  - `high_quality` (overlapping shorthand for `ref_token_upscale` + `dense_attention`, which are explicit booleans)
+  - `step_reuse` (overlapping shorthand for `active_blocks` + `reuse_interval`)
+  - `output_format` (tools always output `.mp4`)
+  - `selected_frame` (single-frame debug output)
+  - `save_latents` (internal F32 debug dump)
+  - `use_prev_pose_continuation` (redundant with `pose_continuation_image` accepting `"$PREV_LAST_FRAME"` or batch index)
+- **Result**: Every video generation tool now has an exact 1-to-1 match between `inputSchema.properties` and `inputSchema.required` with zero duplicate or redundant parameters (`generate_video`: 42→33, `edit_video`: 43→34, `add_to_video_batch`: 36→28, `insert_to_video_batch`: 37→29, `process_video_batch`: 37→30, `init_long_video`: 36→31, `video_agent__init_long_video`: 31→29). Updated `chatService.js` `videoSystemGuide` to match.
+- **Verified**: `node --check` clean on all modified files; `test/video-and-llm-lifecycle.mjs` **58/58** (including automated 1-to-1 `properties === required` check across all 13 video gen tools), `test/video-progress-and-prompt.mjs` **17/17**, `test/long-video.mjs` **9/9**, `test/video-agent.mjs` **15/15**, `test/batch-media.mjs` **44/44**. Changes left uncommitted.
+- **Action needed**: restart the port-3000 RiSriGPT server to load the cleaned video tool schemas.
+
+### 2026-12-25 — restart-server.bat not staying live on port 3000
+> "restart-server.bat is not staying live. 3000 port is inaccessible after few secs"
+
+Status: **done**.
+- **Root causes identified**:
+  1. `start-server-hidden.vbs` launched `cmd /c ... && node server\index.js >> logs\server.log 2>&1` via `WScript.Shell.Run`, which stays inside the caller's Windows Job Object (so closing `restart-server.bat` or an IDE/terminal job after ~5s terminates `cmd.exe` + `node.exe`) and opens `logs\server.log` via `cmd.exe >>` without `FILE_SHARE_WRITE` (causing silent startup failure if a lingering `cmd.exe` or reader holds the log file).
+  2. `restart-server.bat` used an IPv4-only `findstr` regex, slept a fixed 2s instead of waiting for port release, didn't preserve `%PORT%` or `-Wait` on self-elevation, and never verified `/api/health` stayed alive.
+  3. `server/index.js` and `server/services/mcpManager.js` had no `client.onerror` / `transport.onerror` or `unhandledRejection` / `uncaughtException` handlers, so transient remote MCP errors (e.g. `Exa` HTTP transport) could crash Node 24.
+- **Fixes**:
+  - Created `scripts/launch-server.mjs`: opens `logs/server.log` with shared-append Node fd, writes a timestamped startup line, spawns `node server/index.js` directly (`detached: true`, `windowsHide: true`, no `cmd.exe` wrapper), records `logs/server.pid`, and exits cleanly.
+  - Updated `start-server-hidden.vbs`: resolves `node.exe` explicitly and launches `scripts/launch-server.mjs` via WMI `Win32_Process.Create` (`ShowWindow = 0`), running completely outside any parent console or Job Object (with `WScript.Shell.Run` fallback).
+  - Updated `restart-server.bat`: preserves `%PORT%` + `-Wait` on elevation, stops IPv4 & IPv6 listeners + legacy `cmd.exe` wrappers, polls until the port is freed, launches via `start-server-hidden.vbs`, verifies `/api/health` returns 200 and remains live 3s later with the same PID, and dumps the last 25 lines of `logs/server.log` on any failure.
+  - Hardened `server/index.js` (`server.on('error')`, `unhandledRejection`, `uncaughtException`, timestamped boot log) and `server/services/mcpManager.js` (`client.onerror`, `transport.onerror`).
+- **Verified**:
+  - `node --check` clean on `scripts/launch-server.mjs`, `server/index.js`, `server/services/mcpManager.js`.
+  - Live scratch test on port `3198` (temp DB + temp log) launched from a transient `cmd.exe` that immediately exited: `node.exe` started directly with `ParentExists=False`, answered `/api/health` on `127.0.0.1:3198` and LAN `192.168.0.195:3198`, stayed live past 8s (`uptime 9.34s`), and cleaned up cleanly. Port-3000 instance left untouched.
+- **Action needed**: run the updated `restart-server.bat` once so port 3000 picks up the hardened `server/index.js`, `mcpManager.js`, and cleaned video tool schemas.
+
+### 2026-12-25 — Clear long video, remove/insert segments, and add long video to video batch
+> "Allow to cleaR love video and to remove/insert segments. 
+> Also allow To Add long video in Video batch"
+
+Status: **done**.
+- **Dedicated long-video clear / remove / insert tools** (registered on both `minimax_video` and `video_agent`, keeping `delete_long_video` intact for backward compatibility):
+  - `clear_long_video`: clears the entire long-video plan and all segments by default (`segments_only: false`), or clears only segments while keeping shared settings (`segments_only: true`). Backed by exported `clearLongVideoPlan()` in `server/services/builtin/longVideo.js` (and `project.long_video` in `server/services/builtin/videoAgentServer.js`).
+  - `remove_long_video_segment`: removes ONE segment by required 1-based `index` and renumbers remaining segments `#1..#N`.
+  - `insert_long_video_segment`: inserts ONE segment at a required 1-based `index` (`1..segment_count+1`), shifting subsequent segments down and enforcing strict 1-to-1 parameter specs (`INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS` / `VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS` in `server/services/builtin/videoParamSpecs.js`) and the 10-min / 120-segment limits.
+- **Long video support inside the Video Batch queue** (`server/services/builtin/videoServer.js` & `server/services/builtin/videoAgentServer.js`):
+  - Added `minimax_video__add_long_video_to_batch` and `video_agent__add_long_video_to_batch` (backed by exported `enqueueLongVideoIntoBatch()`), snapshotting the initialized multi-segment long-video plan (`config` + `segments`) into `video_batch_items` with `item_type: 'long_video'` — either appending or inserting at 1-based `index`, with optional `id`, `path`, `first_frame` / `first_frame_from_last_video`, `last_frame` / `last_frame_from_last_video`, `restore_last_frame`, and `clear_plan: true` (to clear the draft plan immediately after queuing).
+  - Updated `view_video_batch`, `getVideoBatchStatus`, and `summarizeBatchItemLine` to display queued `[LONG VIDEO]` items with segment count, total seconds, `audio_continuation`, `ACE-Music`, frame overrides, and segment previews.
+  - Updated `process_video_batch` to run mixed queues of regular clips (`/v1/videos`) and long videos (`/v1/long-videos`) sequentially on **one** `gufo.exe serve video` session: pre-collects LoRAs (including Turbo LoRA) across both item types, passes `--music-model` when any pending long-video item has `ace_music.enabled: true`, resolves batch frame references (`$PREV_LAST_FRAME`, `$<id>_LAST_FRAME`, serial indices, `first_frame_from_last_video`) on shared and per-segment refs, sets `ctrl.apiPrefix` per item for mid-run Pause/Resume, expands long-video segments into `#dlg-video-progress` prompt cards, and supports Phase 2 SeedVR2 upscaling + Phase 3 FFmpeg merging across all outputs.
+- **Approval summaries & system guides**: updated `describeCall()` in `server/services/builtin/policy.js` and `videoSystemGuide` / `videoAgentGuide` in `server/services/chatService.js`.
+- **Verified**:
+  - `node --check` clean on all 8 modified JS/MJS files.
+  - `test/long-video.mjs`: **11/11** passed (including `insert_long_video_segment`, `remove_long_video_segment`, `clear_long_video`, `add_long_video_to_batch` on both `minimax_video` and `video_agent`, and a mixed 3-item `process_video_batch` combining regular clip + 2 long videos with frame chaining, ACE-Music `--music-model`, single gufo session, and merged MP4).
+  - `test/batch-media.mjs`: **44/44** passed.
+  - `test/video-and-llm-lifecycle.mjs`: **58/58** passed (including 1-to-1 `properties === required` check across all video gen tools including `insert_long_video_segment`).
+  - `test/video-agent.mjs`: **15/15** passed.
+  - `test/video-progress-and-prompt.mjs`: **17/17** passed.
+  - Changes left uncommitted as requested.
+- **Action needed**: restart the port-3000 RiSriGPT server to pick up the new server-side tools and batch processing support.
+
+### 2026-12-26 — Make `--no-s3-corrector` the default
+> "make \"--no-s3-corrector\" as default."
+
+Status: **done**.
+- **`server/services/builtin/videoServer.js`**:
+  - Updated `startVideoServer({ variant = 'original', s3Corrector = false, ... })` so `--no-s3-corrector` is passed to `gufo.exe serve video` by default for **all** variants (including `variant: "s3"`), and is only omitted if `s3Corrector: true` is explicitly supplied.
+  - Updated the spawn log line to show `--no-s3-corrector` (or `+s3-corrector` if explicitly enabled).
+- **Verified**:
+  - `node --check` clean on `server/services/builtin/videoServer.js` and `test/long-video.mjs`.
+  - `test/long-video.mjs`: **11/11** passed (including explicit verification that `startVideoServer({ variant: 'original' })` and `startVideoServer({ variant: 's3' })` both pass `--no-s3-corrector`, while `s3Corrector: true` omits it).
+  - `test/video-and-llm-lifecycle.mjs`: **58/58** passed.
+  - Changes left uncommitted as requested.
+- **Action needed**: restart the port-3000 RiSriGPT server to pick up the updated `startVideoServer()` default.
+
+
+
+### 2026-12-26 — Instant loading of conversation messages and running tool terminal logs on browser reload
+> "Reloading the browser it takes a very long for the entire messages of a conversation yo load. It seems like it loads one by one. Same for the terminal logs of a running terminal Of a tool call. It looks like the terminal logs are synced one by one. It should load instantly."
+
+Status: **done**.
+- **Root causes fixed**:
+  1. **Uncompacted per-token / per-log SSE replay (`server/services/runManager.js`)**: Reconnecting to `/api/chat/stream` replayed thousands of individual `delta`, `reasoning`, `tool_generating`, `subagent_thought`, and `tool_progress` events via thousands of separate `res.write()` calls, and the client ran O(N²) `sharedTerminalLogs.join('\n')` + `term.textContent` + forced synchronous layout reflows (`scrollHeight`/`scrollTop`) on every replayed event — visibly crawling logs and messages one by one.
+  2. **HTTP/1.1 6-connection browser pool starvation (`server/routes/events.js`, `server/index.js`, `public/app.js`, `public/markdown.js`, `server/routes/files.js`)**: Every tab opened 2 permanent SSE streams (`/api/approvals/stream` + `/api/questions/stream`) *before* fetching conversation data, `afterLogin()` blocked opening the saved chat until settings/prompts/conversations/MCP all finished and waited until after `openConversation()` to check `/api/chat/running`, and every `<video>`/`<audio>` chip (including hidden ones inside collapsed `.agent-steps`) used `preload="metadata"` with no `Cache-Control`/`ETag` — firing 10–30 simultaneous media range requests that starved API calls and SSE streams across the remaining sockets.
+  3. **Eager rendering of huge collapsed `<details>` subtrees (`public/app.js`)**: Collapsed `.agent-steps` drawers (up to hundreds of historical tool turns) and collapsed `.thinking` boxes (up to 1+ MB of reasoning) were eagerly parsed and inserted into live DOM one node at a time on every reload.
+- **Server changes**:
+  - `server/services/runManager.js`: Added exported `compactReplayEvents()` using binary-search start offset to coalesce consecutive `delta` / `reasoning` / `subagent_thought` / `notice` events, drop superseded `tool_generating` events, and merge all `tool_progress` events per call into **1 single snapshot** preserving latest progress/stage/prompts and concatenating `logs` (capped at 5,000 lines) with strictly monotonically increasing IDs. Flushes `hello` + compacted events + `replay_end` in a **single `res.write()`** burst (live events after attach remain untouched).
+  - `server/routes/events.js` + `server/index.js`: Added unified `GET /api/events/stream` multiplexing both tool approvals and interactive questions onto one SSE connection (existing `/api/approvals/stream` and `/api/questions/stream` preserved for compatibility).
+  - `server/routes/files.js`: Added `ETag`, `Last-Modified`, `Cache-Control: private, max-age=300`, and `304 Not Modified` handling for inline video/audio/image `/fs/raw` responses.
+- **Client changes (`public/app.js`, `public/markdown.js`)**:
+  - **Fast-path `afterLogin()`**: Prefetches saved chat + `/api/chat/running` in parallel while all HTTP/1.1 sockets are free, paints the restored conversation and attaches to any active run immediately without waiting for settings/prompts/MCP/health, and starts the single unified `/api/events/stream` and passive pollers right after.
+  - **Replay batching & rAF-coalesced terminal rendering**: Handles `replay_end` outside the sticky HTML5 `EventSource.lastEventId` duplicate filter (alongside `resync`/`idle`), accumulates replayed state and flushes DOM/terminal/scroll/title ONCE at `replay_end`, tracks monotonic `sharedTerminalVersion`/`job.logVersion` keys to skip O(N) `join('\n')`/`textContent` work when logs haven't changed, and rAF-batches live terminal updates (`scheduleVideoProgressRender()`) and scrolling (`scheduleScrollBottom()`).
+  - **Lazy DOM & media hydration**: Uses `DocumentFragment` in `appendMessagesGrouped()`, lazily hydrates closed `.agent-steps` and persisted closed `.thinking` boxes synchronously on first `toggle` expand (live `sealThinking()` remains synchronous), and sets `<video>`/`<audio>` to `preload="none"` with an `IntersectionObserver` (`observeLazyMedia`) that upgrades only visible media near the viewport to `preload="metadata"`.
+- **Verified**:
+  - `node --check` clean on `server/services/runManager.js`, `server/routes/events.js`, `server/index.js`, `server/routes/files.js`, `public/app.js`, `public/markdown.js`.
+  - Regression suites: `test/auth.mjs` (**46 passed, 0 failed**), `test/context-compress.mjs` (**34 passed, 0 failed**), `test/builtin-tools.mjs` (**64 passed, 0 failed**), `test/video-progress-and-prompt.mjs` (**17 passed, 0 failed**), and isolated `test/e2e.mjs` (**All checks passed**).
+  - Real-DB copy + Headless Chrome reload verification (**21 passed, 0 failed**, 0 JS console errors, inspected dark screenshots):
+    - `compactReplayEvents()`: 7,202 raw events → 5 snapshot events in 18.9 ms.
+    - Conv 247 (163 msgs, 1.07 MB reasoning, 12 videos): full browser reload in **321 ms**; collapsed thinking & `.agent-steps` hydrate cleanly on expand.
+    - Conv 34 (824 msgs in 4 turns): opens in **166 ms** (898 DOM nodes).
+    - Mid-run reload during active `generate_video` with **2,506 buffered terminal log lines**: server compacted all 2,506 lines into **1 `tool_progress` SSE frame**; full browser reload hydrated all 2,506 lines + 62% progress + Prompts tab in **241 ms**.
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** and reload the browser page so both server-side SSE compaction / `/api/events/stream` / media caching and client-side reload optimizations take effect.

@@ -302,12 +302,20 @@ conversationFsRouter.get('/raw', async (req, res) => {
     const videoMime = VIDEO_MIME[ext];
     const audioMime = AUDIO_MIME[ext];
     const streamMime = videoMime || audioMime;
+    const etag = `W/"${st.size}-${Math.trunc(st.mtimeMs)}"`;
+    const lastMod = st.mtime.toUTCString();
     if (streamMime && req.query.download !== '1') {
       const total = st.size;
       const range = req.headers.range;
       res.setHeader('Content-Type', streamMime);
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('ETag', etag);
+      res.setHeader('Last-Modified', lastMod);
       res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(name)}`);
+      if (!range && req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
       if (range) {
         const m = /^bytes=(\d*)-(\d*)$/i.exec(String(range).trim());
         if (!m || (!m[1] && !m[2])) {
@@ -333,12 +341,17 @@ conversationFsRouter.get('/raw', async (req, res) => {
     }
     if (imageMime && req.query.download !== '1') {
       res.setHeader('Content-Type', imageMime);
-      res.setHeader('Content-Length', String(st.size));
-      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('ETag', etag);
+      res.setHeader('Last-Modified', lastMod);
       res.setHeader(
         'Content-Disposition',
         `inline; filename*=UTF-8''${encodeURIComponent(name)}`
       );
+      if (req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
+      res.setHeader('Content-Length', String(st.size));
       await fsp.readFile(abs).then((buf) => res.end(buf));
       return undefined;
     }

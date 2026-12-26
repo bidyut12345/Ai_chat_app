@@ -24,6 +24,171 @@ const runs = new Map();
 // older than what we still hold (they get a 'resync' hint).
 const MAX_EVENTS = 100000;
 
+// Cap per-call terminal log lines replayed in a compacted tool_progress snapshot
+// (matches the browser terminal's TERMINAL_LOG_LIMIT).
+const MAX_REPLAY_LOGS = 5000;
+
+/**
+ * Compact buffered SSE events after `fromSeq` into a minimal equivalent replay
+ * list with strictly increasing event IDs so reconnecting / reloading browsers
+ * hydrate instantly instead of replaying thousands of per-token or per-log events:
+ * - Consecutive `delta`, `reasoning`, `subagent_thought` (same call_id) merge into 1 event.
+ * - Consecutive `notice` events keep only the latest.
+ * - `tool_generating` events are dropped if a later `tool_call`/`tool_unavailable` for the
+ *   same id exists in the slice; otherwise only the latest per id is kept.
+ * - Multiple `tool_progress` events for the same call id coalesce into 1 snapshot carrying
+ *   the latest progress/state, latest non-empty `prompts`/`prompt_meta`, and concatenated
+ *   `logs` (capped at the latest MAX_REPLAY_LOGS lines).
+ * - Already-resolved `question_prompt` events are omitted.
+ */
+export function compactReplayEvents(events, fromSeq = 0, { isPendingQuestion = isQuestionPending } = {}) {
+  if (!Array.isArray(events) || !events.length) return [];
+
+  // Binary search for the first event with id > fromSeq.
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (events[mid].id <= fromSeq) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= events.length) return [];
+
+  // Pre-scan for tool calls that have already started in this slice so obsolete
+  // `tool_generating` updates for those calls can be skipped immediately.
+  const startedToolIds = new Set();
+  for (let i = lo; i < events.length; i++) {
+    const e = events[i];
+    if ((e.event === 'tool_call' || e.event === 'tool_unavailable') && e.data?.id) {
+      startedToolIds.add(e.data.id);
+    }
+  }
+
+  const out = []; // array of entries (may contain null tombstones while coalescing)
+  let lastIdx = -1;
+  const generatingIdxById = new Map(); // callId -> index in `out`
+  const progressIdxById = new Map();   // callId -> index in `out`
+
+  const pushEntry = (entry) => {
+    lastIdx = out.length;
+    out.push(entry);
+    return lastIdx;
+  };
+
+  for (let i = lo; i < events.length; i++) {
+    const e = events[i];
+    const ev = e.event;
+    const d = e.data || {};
+
+    if (ev === 'question_prompt' && !isPendingQuestion(d.id || d.toolCallId)) {
+      continue;
+    }
+
+    if (ev === 'delta' || ev === 'reasoning') {
+      const prev = lastIdx >= 0 ? out[lastIdx] : null;
+      if (prev && prev.event === ev) {
+        prev.id = e.id;
+        prev.data.text = (prev.data.text || '') + (d.text || '');
+      } else {
+        pushEntry({ id: e.id, event: ev, data: { ...d, text: d.text || '' } });
+      }
+      continue;
+    }
+
+    if (ev === 'subagent_thought') {
+      const prev = lastIdx >= 0 ? out[lastIdx] : null;
+      if (prev && prev.event === 'subagent_thought' && prev.data.call_id === d.call_id) {
+        prev.id = e.id;
+        prev.data.text = (prev.data.text || '') + (d.text || '');
+      } else {
+        pushEntry({ id: e.id, event: ev, data: { ...d, text: d.text || '' } });
+      }
+      continue;
+    }
+
+    if (ev === 'notice') {
+      const prev = lastIdx >= 0 ? out[lastIdx] : null;
+      if (prev && prev.event === 'notice') {
+        prev.id = e.id;
+        prev.data = { ...d };
+      } else {
+        pushEntry({ id: e.id, event: ev, data: { ...d } });
+      }
+      continue;
+    }
+
+    if (ev === 'tool_generating') {
+      const callId = d.id;
+      if (callId && startedToolIds.has(callId)) continue;
+      if (callId && generatingIdxById.has(callId)) {
+        out[generatingIdxById.get(callId)] = null;
+      }
+      const idx = pushEntry({ id: e.id, event: ev, data: { ...d } });
+      if (callId) generatingIdxById.set(callId, idx);
+      continue;
+    }
+
+    if (ev === 'tool_progress') {
+      const callId = d.id;
+      if (callId && progressIdxById.has(callId)) {
+        const oldIdx = progressIdxById.get(callId);
+        const existing = out[oldIdx];
+        out[oldIdx] = null;
+        const merged = { ...existing.data, ...d };
+        // Preserve earlier prompts/prompt_meta if the newer event omitted them.
+        if (!(Array.isArray(d.prompts) && d.prompts.length) && Array.isArray(existing.data.prompts) && existing.data.prompts.length) {
+          merged.prompts = existing.data.prompts;
+        }
+        if (!d.prompt_meta && existing.data.prompt_meta) {
+          merged.prompt_meta = existing.data.prompt_meta;
+        }
+        delete merged.logs;
+        const logs = existing._logs || [];
+        if (Array.isArray(d.logs) && d.logs.length) {
+          for (let j = 0; j < d.logs.length; j++) logs.push(d.logs[j]);
+          if (logs.length > MAX_REPLAY_LOGS * 2) {
+            logs.splice(0, logs.length - MAX_REPLAY_LOGS);
+          }
+        }
+        const entry = { id: e.id, event: 'tool_progress', data: merged, _logs: logs };
+        const idx = pushEntry(entry);
+        progressIdxById.set(callId, idx);
+      } else {
+        const copy = { ...d };
+        const logs = Array.isArray(d.logs) && d.logs.length ? d.logs.slice() : [];
+        delete copy.logs;
+        const entry = { id: e.id, event: 'tool_progress', data: copy, _logs: logs };
+        const idx = pushEntry(entry);
+        if (callId) progressIdxById.set(callId, idx);
+      }
+      continue;
+    }
+
+    if ((ev === 'tool_result' || ev === 'tool_cancelled' || ev === 'tool_denied') && d.id) {
+      progressIdxById.delete(d.id);
+      generatingIdxById.delete(d.id);
+    }
+
+    pushEntry({ id: e.id, event: ev, data: d });
+  }
+
+  const result = [];
+  for (let i = 0; i < out.length; i++) {
+    const entry = out[i];
+    if (!entry) continue;
+    if (entry._logs) {
+      if (entry._logs.length) {
+        entry.data.logs = entry._logs.length > MAX_REPLAY_LOGS
+          ? entry._logs.slice(-MAX_REPLAY_LOGS)
+          : entry._logs;
+      }
+      delete entry._logs;
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
 // Keep SSE connections alive during long prompt prefills or multi-minute GPU/video tool calls.
 const KEEPALIVE_MS = 15000;
 
@@ -219,16 +384,6 @@ export function subscribe(conversationId, lastEventId, res, { sinceMsgId = 0, re
   const run = runs.get(Number(conversationId));
   if (!run) return false;
 
-  // Announce where the replay ends before sending it. A reconnecting client
-  // receives the whole backlog in one burst, so it needs to know which events
-  // are history (and when the run really started) to avoid reporting a
-  // nonsensical generation speed. `seq` is the last buffered event id.
-  try {
-    res.write(`event: hello\ndata: ${JSON.stringify({ seq: run.seq, started_at: run.startedAt })}\n\n`);
-  } catch {
-    return false;
-  }
-
   const oldest = run.events.length ? run.events[0].id : run.seq + 1;
   let from = Number(lastEventId) || 0;
   // On a fresh attach (from === 0) or resync after loading persisted rows from
@@ -261,16 +416,24 @@ export function subscribe(conversationId, lastEventId, res, { sinceMsgId = 0, re
     from = Math.max(from, oldest - 1);
   }
 
-  for (const e of run.events) {
-    if (e.id <= from) continue;
-    // Never replay a question prompt that has already been answered/cancelled/timed out,
-    // otherwise switching chats and returning would pop up the old dialog again.
-    if (e.event === 'question_prompt' && !isQuestionPending(e.data?.id || e.data?.toolCallId)) continue;
-    try {
-      res.write(`id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
-    } catch {
-      return false;
-    }
+  // Compact buffered backlog into minimal equivalent snapshots (e.g. merging
+  // thousands of per-token deltas or per-line tool_progress logs into one event
+  // each) and flush in a single write so browser reloads hydrate instantaneously.
+  const replayed = compactReplayEvents(run.events, from);
+  const wireParts = [
+    `event: hello\ndata: ${JSON.stringify({ seq: run.seq, started_at: run.startedAt, replay_count: replayed.length })}\n\n`
+  ];
+  for (let i = 0; i < replayed.length; i++) {
+    const e = replayed[i];
+    wireParts.push(`id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`);
+  }
+  if (replayed.length > 0 || run.seq > from) {
+    wireParts.push(`event: replay_end\ndata: ${JSON.stringify({ seq: run.seq, count: replayed.length })}\n\n`);
+  }
+  try {
+    res.write(wireParts.join(''));
+  } catch {
+    return false;
   }
 
   if (run.finished) {

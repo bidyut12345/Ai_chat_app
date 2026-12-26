@@ -156,7 +156,8 @@ for (let i = 0; i < args.length; i++) {
   if (args[i] === '--music-model' && args[i + 1]) musicModel = args[i + 1];
   if (args[i] === '--manifest' && args[i + 1]) manifest = args[i + 1];
 }
-fs.appendFileSync(${JSON.stringify(startsLog)}, JSON.stringify({ port, musicModel, manifest }) + '\\n');
+const noS3Corrector = args.includes('--no-s3-corrector');
+fs.appendFileSync(${JSON.stringify(startsLog)}, JSON.stringify({ port, musicModel, manifest, noS3Corrector }) + '\\n');
 console.log('[mock-gufo-long] Ready on port ' + port + (musicModel ? ' with music-model' : ''));
 
 let seq = 0;
@@ -232,6 +233,49 @@ const srv = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Buf.length) });
     return res.end(mp4Buf);
   }
+  if (req.method === 'POST' && url.pathname === '/v1/videos') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    const ct = req.headers['content-type'] || '';
+    let parsed = {};
+    let uploadedFields = [];
+    if (ct.includes('application/json')) {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } else {
+      const text = raw.toString('latin1');
+      const field = (name) => {
+        const m = text.match(new RegExp('name="' + name + '"\\\\r\\\\n\\\\r\\\\n([\\\\s\\\\S]*?)\\\\r\\\\n--'));
+        return m ? m[1] : null;
+      };
+      parsed.model = field('model');
+      parsed.size = field('size');
+      parsed.prompt = field('prompt');
+      const matches = [...text.matchAll(/name="([^"]+)"; filename="([^"]+)"/g)];
+      uploadedFields = matches.map((m) => m[1]);
+    }
+    fs.appendFileSync(${JSON.stringify(reqsLog)}, JSON.stringify({
+      endpoint: '/v1/videos',
+      contentType: ct.split(';')[0],
+      parsed,
+      uploadedFields
+    }) + '\\n');
+    const id = 'vid_' + (++seq);
+    jobs.set(id, { id, polls: 0, isSingle: true });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id, status: 'completed', progress: 100 }));
+  }
+  const mVidStatus = /^\\/v1\\/videos\\/([^/]+)$/.exec(url.pathname);
+  if (mVidStatus && req.method === 'GET') {
+    const id = decodeURIComponent(mVidStatus[1]);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ id, status: 'completed', progress: 100, checkpoint_stage: 'done' }));
+  }
+  const mVidContent = /^\\/v1\\/videos\\/([^/]+)\\/content$/.exec(url.pathname);
+  if (mVidContent && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Buf.length) });
+    return res.end(mp4Buf);
+  }
   res.writeHead(404);
   res.end();
 });
@@ -263,8 +307,33 @@ const { initDb, db } = await import('../server/db.js');
 initDb();
 const { BUILTIN_SERVERS } = await import('../server/services/builtin/index.js');
 const { runWithPolicy, describeCall } = await import('../server/services/builtin/policy.js');
-const { videoTools } = await import('../server/services/builtin/videoServer.js');
+const { videoTools, startVideoServer } = await import('../server/services/builtin/videoServer.js');
+const { killChild } = await import('../server/services/builtin/gpuMedia.js');
 const { videoAgentTools } = await import('../server/services/builtin/videoAgentServer.js');
+const {
+  buildDefaultVideoParams,
+  ADD_VIDEO_BATCH_PARAM_SPECS,
+  PROCESS_VIDEO_BATCH_PARAM_SPECS,
+  INIT_LONG_VIDEO_PARAM_SPECS,
+  ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  PROCESS_LONG_VIDEO_PARAM_SPECS,
+  VIDEO_AGENT_INIT_LONG_VIDEO_PARAM_SPECS,
+  VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  VIDEO_AGENT_PROCESS_LONG_VIDEO_PARAM_SPECS
+} = await import('../server/services/builtin/videoParamSpecs.js');
+
+const batchAddArgs = (ov = {}) => buildDefaultVideoParams(ADD_VIDEO_BATCH_PARAM_SPECS, ov);
+const batchProcArgs = (ov = {}) => buildDefaultVideoParams(PROCESS_VIDEO_BATCH_PARAM_SPECS, ov);
+const lvInitArgs = (ov = {}) => buildDefaultVideoParams(INIT_LONG_VIDEO_PARAM_SPECS, ov);
+const lvSegArgs = (ov = {}) => buildDefaultVideoParams(ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS, ov);
+const lvInsSegArgs = (ov = {}) => buildDefaultVideoParams(INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS, ov);
+const lvProcArgs = (ov = {}) => buildDefaultVideoParams(PROCESS_LONG_VIDEO_PARAM_SPECS, ov);
+const vaLvInitArgs = (ov = {}) => buildDefaultVideoParams(VIDEO_AGENT_INIT_LONG_VIDEO_PARAM_SPECS, ov);
+const vaLvSegArgs = (ov = {}) => buildDefaultVideoParams(VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS, ov);
+const vaLvInsSegArgs = (ov = {}) => buildDefaultVideoParams(VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS, ov);
+const vaLvProcArgs = (ov = {}) => buildDefaultVideoParams(VIDEO_AGENT_PROCESS_LONG_VIDEO_PARAM_SPECS, ov);
 
 const vTool = (name) => videoTools.find((t) => t.name === name);
 const vaTool = (name) => videoAgentTools.find((t) => t.name === name);
@@ -335,6 +404,10 @@ try {
     const expected = [
       'init_long_video',
       'add_long_video_segment',
+      'insert_long_video_segment',
+      'remove_long_video_segment',
+      'clear_long_video',
+      'add_long_video_to_batch',
       'view_long_video',
       'edit_long_video',
       'delete_long_video',
@@ -354,17 +427,21 @@ try {
 
   console.log('\n== 2. minimax_video split workflow (init -> add -> view -> edit -> delete -> process) ==');
   await runWithPolicy(policy, async () => {
-    await test('init_long_video defaults audio_continuation=ON, ace_music=OFF, rejects s3_corrector', async () => {
+    await test('init_long_video defaults audio_continuation=ON, ace_music=OFF, rejects s3_corrector and missing defaults', async () => {
       await assert.rejects(
         () => vTool('init_long_video').handler({ s3_corrector: true }),
         /s3_corrector/i
       );
       await assert.rejects(
-        () => vTool('init_long_video').handler({ ace_music: { enabled: true }, driving_audio: 'ref_voice.wav' }),
+        () => vTool('init_long_video').handler({ title: 'Missing Defaults' }),
+        /requires all parameters to be explicitly supplied[\s\S]*audio_continuation[\s\S]*accepted:[\s\S]*default: true/i
+      );
+      await assert.rejects(
+        () => vTool('init_long_video').handler(lvInitArgs({ ace_music: { enabled: true }, driving_audio: 'ref_voice.wav' })),
         /cannot combine/i
       );
 
-      const out = await vTool('init_long_video').handler({
+      const out = await vTool('init_long_video').handler(lvInitArgs({
         title: 'City Walk',
         size: '512x512',
         steps: 10,
@@ -372,68 +449,72 @@ try {
         negative_prompt: 'blurry, lowres',
         reference_images: ['ref_hero.png'],
         reference_audios: ['ref_voice.wav']
-      });
+      }));
       assert.ok(out.includes('audio_continuation=ON (overlap=17f)'));
       assert.ok(out.includes('ace_music=OFF'));
       assert.ok(out.includes('Shared reference_images (1): ref_hero.png'));
       assert.ok(out.includes('Shared reference_audios (1): ref_voice.wav'));
     });
 
-    await test('add_long_video_segment enforces single segment per call, separate refs, and 10-min limit', async () => {
+    await test('add_long_video_segment enforces single segment per call, required defaults, separate refs, and 10-min limit', async () => {
       await assert.rejects(
         () => vTool('add_long_video_segment').handler({ segments: [{ prompt: 'x' }] }),
         /ONE segment per call/i
       );
       await assert.rejects(
-        () => vTool('add_long_video_segment').handler({ prompt: SAMPLE_PROMPT_1, seconds: 20 }),
+        () => vTool('add_long_video_segment').handler({ prompt: SAMPLE_PROMPT_1 }),
+        /requires all parameters to be explicitly supplied[\s\S]*seconds[\s\S]*default: 5/i
+      );
+      await assert.rejects(
+        () => vTool('add_long_video_segment').handler(lvSegArgs({ prompt: SAMPLE_PROMPT_1, seconds: 20 })),
         /between 5 and 14\.375/i
       );
       // 1 shared image + 9 segment images = 10 > 9
       await assert.rejects(
-        () => vTool('add_long_video_segment').handler({
+        () => vTool('add_long_video_segment').handler(lvSegArgs({
           prompt: SAMPLE_PROMPT_1,
           seconds: 5,
           reference_images: Array.from({ length: 9 }, () => 'ref_scene.png')
-        }),
+        })),
         /exceeds limit of 9/i
       );
       // 1 shared audio + 3 segment audios = 4 > 3
       await assert.rejects(
-        () => vTool('add_long_video_segment').handler({
+        () => vTool('add_long_video_segment').handler(lvSegArgs({
           prompt: SAMPLE_PROMPT_1,
           seconds: 5,
           reference_audios: ['ref_sfx.wav', 'ref_sfx.wav', 'ref_sfx.wav']
-        }),
+        })),
         /exceeds limit of 3/i
       );
 
-      const r1 = await vTool('add_long_video_segment').handler({
+      const r1 = await vTool('add_long_video_segment').handler(lvSegArgs({
         title: 'Opening',
         prompt: SAMPLE_PROMPT_1,
         negative_prompt: 'dark shadows',
         seconds: 5,
         reference_images: ['ref_scene.png'],
         reference_audios: ['ref_sfx.wav']
-      });
+      }));
       assert.ok(r1.includes('segment #1'));
 
-      const r2 = await vTool('add_long_video_segment').handler({
+      const r2 = await vTool('add_long_video_segment').handler(lvSegArgs({
         title: 'Cafe Pause',
         prompt: SAMPLE_PROMPT_2,
         seconds: 6,
         cut_transition: true,
         seed: 99
-      });
+      }));
       assert.ok(r2.includes('segment #2'));
       assert.ok(r2.includes('11s'));
 
       // Insert at #2 and verify reordering + deletion
-      const rIns = await vTool('add_long_video_segment').handler({
+      const rIns = await vTool('add_long_video_segment').handler(lvSegArgs({
         index: 2,
         title: 'Temporary Bridge',
         prompt: SAMPLE_PROMPT_1,
         seconds: 5
-      });
+      }));
       assert.ok(rIns.includes('segment #2'));
       assert.ok(rIns.includes('3 segment(s)'));
     });
@@ -470,6 +551,20 @@ try {
 
       const starts = fs.readFileSync(startsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
       assert.equal(starts.at(-1).musicModel, ''); // ACE-Music OFF -> no --music-model
+      assert.equal(starts.at(-1).noS3Corrector, true); // --no-s3-corrector ON by default
+
+      // Verify startVideoServer passes --no-s3-corrector by default even for variant='s3'
+      const s3Srv = await startVideoServer({ variant: 's3' });
+      await killChild(s3Srv.child);
+      const startsAfterS3 = fs.readFileSync(startsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.equal(startsAfterS3.at(-1).manifest, manifestS3);
+      assert.equal(startsAfterS3.at(-1).noS3Corrector, true, 'variant="s3" should still pass --no-s3-corrector by default');
+
+      // Verify explicit s3Corrector: true omits --no-s3-corrector
+      const s3OnSrv = await startVideoServer({ variant: 's3', s3Corrector: true });
+      await killChild(s3OnSrv.child);
+      const startsAfterS3On = fs.readFileSync(startsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.equal(startsAfterS3On.at(-1).noS3Corrector, false, 'explicit s3Corrector=true should omit --no-s3-corrector');
 
       const reqs = fs.readFileSync(reqsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
       const last = reqs.at(-1);
@@ -511,19 +606,159 @@ try {
     });
 
     await test('10-minute (600s) ceiling rejects segment pushing duration past 600s and delete all clears plan', async () => {
-      await vTool('init_long_video').handler({ size: '512x512' });
+      await vTool('init_long_video').handler(lvInitArgs({ size: '512x512' }));
       for (let i = 0; i < 42; i++) {
-        await vTool('add_long_video_segment').handler({ prompt: SAMPLE_PROMPT_1, seconds: 14 });
+        await vTool('add_long_video_segment').handler(lvSegArgs({ prompt: SAMPLE_PROMPT_1, seconds: 14 }));
       }
       // 42 * 14 = 588s; adding 14s -> 602s > 600s MUST throw
       await assert.rejects(
-        () => vTool('add_long_video_segment').handler({ prompt: SAMPLE_PROMPT_2, seconds: 14 }),
+        () => vTool('add_long_video_segment').handler(lvSegArgs({ prompt: SAMPLE_PROMPT_2, seconds: 14 })),
         /10-minute/i
+      );
+      await assert.rejects(
+        () => vTool('process_long_video').handler({}),
+        /requires all parameters to be explicitly supplied[\s\S]*- path: accepted:[\s\S]*default: null/i
       );
       const cleared = await vTool('delete_long_video').handler({ all: true });
       assert.ok(cleared.includes('Deleted this chat'));
       const emptyView = await vTool('view_long_video').handler({});
       assert.ok(emptyView.includes('No long-video plan initialized'));
+    });
+
+    await test('insert_long_video_segment, remove_long_video_segment, and clear_long_video work end-to-end', async () => {
+      await vTool('init_long_video').handler(lvInitArgs({ title: 'Edit Ops', size: '512x512', reference_images: ['ref_hero.png'] }));
+      await vTool('add_long_video_segment').handler(lvSegArgs({ title: 'First', prompt: SAMPLE_PROMPT_1, seconds: 5 }));
+      await vTool('add_long_video_segment').handler(lvSegArgs({ title: 'Third', prompt: SAMPLE_PROMPT_2, seconds: 7 }));
+
+      // Missing required index rejected by strict param validation
+      await assert.rejects(
+        () => vTool('insert_long_video_segment').handler(lvSegArgs({ title: 'NoIndex', prompt: SAMPLE_PROMPT_1, seconds: 5 })),
+        /integer between 1 and 3/i
+      );
+      await assert.rejects(
+        () => vTool('insert_long_video_segment').handler({ index: 2, prompt: SAMPLE_PROMPT_1 }),
+        /requires all parameters to be explicitly supplied/i
+      );
+
+      const ins = await vTool('insert_long_video_segment').handler(lvInsSegArgs({
+        index: 2,
+        title: 'Inserted Middle',
+        prompt: SAMPLE_PROMPT_1,
+        seconds: 6
+      }));
+      assert.ok(ins.includes('Inserted long-video segment at #2'));
+      assert.ok(ins.includes('3 segment(s)'));
+
+      const viewMid = await vTool('view_long_video').handler({});
+      assert.ok(viewMid.includes('Segment #1 (5s · First)'));
+      assert.ok(viewMid.includes('Segment #2 (6s · Inserted Middle)'));
+      assert.ok(viewMid.includes('Segment #3 (7s · Third)'));
+
+      const rem = await vTool('remove_long_video_segment').handler({ index: 2 });
+      assert.ok(rem.includes('Removed segment #2'));
+      assert.ok(rem.includes('2 segment(s) remaining'));
+      const seg2AfterRem = JSON.parse(await vTool('view_long_video').handler({ index: 2 }));
+      assert.equal(seg2AfterRem.title, 'Third');
+
+      // Clear segments only keeps shared config
+      const clrSegs = await vTool('clear_long_video').handler({ segments_only: true });
+      assert.ok(clrSegs.includes('Cleared 2 segment(s)'));
+      const afterSegClear = await vTool('view_long_video').handler({});
+      assert.ok(afterSegClear.includes('Edit Ops'));
+      assert.ok(afterSegClear.includes('Segments: (none yet'));
+
+      // Full clear deletes entire plan
+      const clrAll = await vTool('clear_long_video').handler({});
+      assert.ok(clrAll.includes('Cleared this chat'));
+      const afterFullClear = await vTool('view_long_video').handler({});
+      assert.ok(afterFullClear.includes('No long-video plan initialized'));
+      // Idempotent when already clear
+      const clrAgain = await vTool('clear_long_video').handler({});
+      assert.ok(clrAgain.includes('already clear'));
+    });
+
+    await test('add_long_video_to_batch mixes regular clip + long videos in ONE process_video_batch run with chaining, ACE-Music, and merge', async () => {
+      await vTool('remove_from_video_batch').handler({ all: true });
+      const startsBefore = fs.existsSync(startsLog) ? fs.readFileSync(startsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
+      const reqsBefore = fs.existsSync(reqsLog) ? fs.readFileSync(reqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).length : 0;
+
+      // Batch #1: regular single clip
+      await vTool('add_to_video_batch').handler(batchAddArgs({
+        id: 'intro_clip',
+        prompt: SAMPLE_PROMPT_1,
+        reference_images: ['ref_hero.png'],
+        seconds: 5,
+        size: '512x512',
+        path: 'ai_videos/mixed-1-clip.mp4'
+      }));
+
+      // Build Long Video A (2 segments, native audio) and add as Batch #2 with first_frame_from_last_video + clear_plan
+      await vTool('init_long_video').handler(lvInitArgs({
+        title: 'Act One',
+        size: '512x512',
+        reference_images: ['ref_hero.png'],
+        reference_audios: ['ref_voice.wav']
+      }));
+      await vTool('add_long_video_segment').handler(lvSegArgs({ title: 'A1', prompt: SAMPLE_PROMPT_1, seconds: 5 }));
+      await vTool('add_long_video_segment').handler(lvSegArgs({ title: 'A2', prompt: SAMPLE_PROMPT_2, seconds: 6 }));
+
+      const qA = await vTool('add_long_video_to_batch').handler({
+        id: 'act_one',
+        path: 'ai_videos/mixed-2-long-a.mp4',
+        first_frame_from_last_video: true,
+        clear_plan: true
+      });
+      assert.ok(qA.includes('Added long video (2 segment(s), ~11s) into video batch at #2'));
+      assert.ok(qA.includes('draft long-video plan cleared'));
+      assert.ok((await vTool('view_long_video').handler({})).includes('No long-video plan initialized'));
+
+      // Build Long Video B (ACE-Music enabled) and insert at Batch #2 (shifting Act One to #3)
+      await vTool('init_long_video').handler(lvInitArgs({
+        title: 'Musical Bridge',
+        size: '512x512',
+        ace_music: { enabled: true, caption: 'Bright synth pop', lyrics: '', language: 'en' }
+      }));
+      await vTool('add_long_video_segment').handler(lvSegArgs({ title: 'B1', prompt: SAMPLE_PROMPT_2, seconds: 5, reference_images: ['ref_hero.png'] }));
+
+      const qB = await vTool('add_long_video_to_batch').handler({
+        id: 'music_bridge',
+        index: 2,
+        path: 'ai_videos/mixed-2-music.mp4',
+        first_frame: '$intro_clip_LAST_FRAME',
+        clear_plan: true
+      });
+      assert.ok(qB.includes('Inserted long video (1 segment(s), ~5s) into video batch at #2'));
+
+      const batchView = await vTool('view_video_batch').handler({});
+      assert.ok(batchView.includes('#1 (pending) [intro_clip]'));
+      assert.ok(batchView.includes('#2 (pending) [LONG VIDEO] · [music_bridge] · "Musical Bridge"'));
+      assert.ok(batchView.includes('ACE-Music:ON'));
+      assert.ok(batchView.includes('#3 (pending) [LONG VIDEO] · [act_one] · "Act One"'));
+
+      const procOut = await vTool('process_video_batch').handler(batchProcArgs({
+        merge: true,
+        merged_path: 'ai_videos/mixed-merged.mp4'
+      }));
+      assert.ok(procOut.includes('Processed 3 video batch item(s)'));
+      assert.ok(fs.existsSync(path.join(workDir, 'ai_videos', 'mixed-1-clip.mp4')));
+      assert.ok(fs.existsSync(path.join(workDir, 'ai_videos', 'mixed-2-music.mp4')));
+      assert.ok(fs.existsSync(path.join(workDir, 'ai_videos', 'mixed-2-long-a.mp4')));
+      assert.ok(fs.existsSync(path.join(workDir, 'ai_videos', 'mixed-merged.mp4')));
+
+      // Verify ONE gufo server start with --music-model handled all 3 items (/v1/videos + 2x /v1/long-videos)
+      const starts = fs.readFileSync(startsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+      assert.equal(starts.length - startsBefore, 1, 'mixed batch should start gufo only once');
+      assert.equal(starts.at(-1).musicModel, musicModelDir, 'mixed batch with ACE-Music long video should pass --music-model');
+
+      const reqs = fs.readFileSync(reqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)).slice(reqsBefore);
+      assert.equal(reqs.length, 3);
+      assert.equal(reqs[0].endpoint, '/v1/videos');
+      assert.equal(reqs[1].parsed.ace_music.enabled, true);
+      assert.ok(reqs[1].uploadedFields.includes('first_frame'), 'Batch #2 long video should receive $intro_clip_LAST_FRAME as first_frame');
+      assert.equal(reqs[2].parsed.segments.length, 2);
+      assert.ok(reqs[2].uploadedFields.includes('first_frame'), 'Batch #3 long video should receive prev item last frame via first_frame_from_last_video');
+
+      await vTool('remove_from_video_batch').handler({ all: true });
     });
   });
 
@@ -543,39 +778,49 @@ try {
       proj.audio_assets.aria_ref = { id: 'aria_ref', kind: 'register_reference', role: 'voice_ref', path: 'ref_voice.wav' };
       fs.writeFileSync(projPath, JSON.stringify(proj, null, 2));
 
-      const initRes = JSON.parse(await vaTool('init_long_video').handler({
+      await assert.rejects(
+        () => vaTool('init_long_video').handler({ character_refs: [{ character_id: 'aria', variant_id: 'day' }] }),
+        /requires all parameters to be explicitly supplied[\s\S]*audio_continuation[\s\S]*default: true/i
+      );
+
+      const initRes = JSON.parse(await vaTool('init_long_video').handler(vaLvInitArgs({
         character_refs: [{ character_id: 'aria', variant_id: 'day' }],
         audio_refs: ['aria_ref']
-      }));
+      })));
       assert.equal(initRes.config.size, '416x768');
       assert.equal(initRes.config.audio_continuation, true);
       assert.equal(initRes.config.ace_music.enabled, false);
       assert.deepEqual(initRes.config.reference_images, ['ref_hero.png']);
       assert.deepEqual(initRes.config.reference_audios, ['ref_voice.wav']);
 
-      const s1 = JSON.parse(await vaTool('add_long_video_segment').handler({
+      await assert.rejects(
+        () => vaTool('add_long_video_segment').handler({ title: 'Missing defaults' }),
+        /requires all parameters to be explicitly supplied[\s\S]*seconds[\s\S]*default: 8/i
+      );
+
+      const s1 = JSON.parse(await vaTool('add_long_video_segment').handler(vaLvSegArgs({
         title: 'Scene 1',
         seconds: 8,
         action_description: 'Aria opens the glass door and steps onto the sunlit terrace.',
         dialogue: [{ speaker_id: 'aria', speaker_name: 'Aria', text: 'The morning air feels crisp today.' }],
         negative_prompt: 'dark lighting'
-      }));
+      })));
       assert.equal(s1.added_index, 1);
       assert.ok(s1.segment.prompt.includes('subject_definitions:'));
       assert.ok(s1.segment.prompt.includes('<d>[English] The morning air feels crisp today.</d>'));
 
-      const s2 = JSON.parse(await vaTool('add_long_video_segment').handler({
+      const s2 = JSON.parse(await vaTool('add_long_video_segment').handler(vaLvSegArgs({
         title: 'Scene 2',
         seconds: 8,
         action_description: 'Aria smiles looking out over the harbor.',
         reference_images: ['ref_scene.png'],
         reference_audios: ['ref_sfx.wav']
-      }));
+      })));
       assert.equal(s2.added_index, 2);
       assert.equal(s2.total_seconds, 16);
 
       // Add a 3rd segment then edit and delete it
-      await vaTool('add_long_video_segment').handler({ title: 'Extra', seconds: 5, action_description: 'Temp shot.' });
+      await vaTool('add_long_video_segment').handler(vaLvSegArgs({ title: 'Extra', seconds: 5, action_description: 'Temp shot.' }));
       await vaTool('edit_long_video').handler({ index: 3, title: 'Extra Edited', seconds: 6, action_description: 'Updated temp shot.' });
       const v3 = JSON.parse(await vaTool('view_long_video').handler({ index: 3 }));
       assert.equal(v3.title, 'Extra Edited');
@@ -583,12 +828,75 @@ try {
       const del3 = JSON.parse(await vaTool('delete_long_video').handler({ index: 3 }));
       assert.equal(del3.remaining_segments, 2);
 
-      const proc = JSON.parse(await vaTool('process_long_video').handler({}));
+      // Test dedicated insert_long_video_segment & remove_long_video_segment on video_agent
+      const vaIns = JSON.parse(await vaTool('insert_long_video_segment').handler(vaLvInsSegArgs({
+        index: 2,
+        title: 'Inserted Beat',
+        seconds: 5,
+        action_description: 'Aria pauses to listen to gulls overhead.'
+      })));
+      assert.equal(vaIns.inserted_index, 2);
+      assert.equal(vaIns.segment_count, 3);
+      const vaRem = JSON.parse(await vaTool('remove_long_video_segment').handler({ index: 2 }));
+      assert.equal(vaRem.removed, true);
+      assert.equal(vaRem.remaining_segments, 2);
+
+      // Test video_agent__add_long_video_to_batch queuing project.long_video into the video batch
+      await vTool('remove_from_video_batch').handler({ all: true });
+      const vaQueued = JSON.parse(await vaTool('add_long_video_to_batch').handler({
+        id: 'agent_film',
+        clear_plan: false
+      }));
+      assert.equal(vaQueued.queued, true);
+      assert.equal(vaQueued.batch_index, 1);
+      assert.equal(vaQueued.segment_count, 2);
+      const batchViewAfterVa = await vTool('view_video_batch').handler({});
+      assert.ok(batchViewAfterVa.includes('[LONG VIDEO] · [agent_film]'));
+      await vTool('remove_from_video_batch').handler({ all: true });
+
+      await assert.rejects(
+        () => vaTool('process_long_video').handler({}),
+        /requires all parameters to be explicitly supplied[\s\S]*- upscale: accepted: boolean[\s\S]*default: false/i
+      );
+
+      const proc = JSON.parse(await vaTool('process_long_video').handler(vaLvProcArgs({})));
       assert.equal(proc.segment_count, 2);
       assert.equal(proc.total_seconds, 16);
       assert.equal(proc.audio_continuation, true);
       assert.equal(proc.ace_music_enabled, false);
       assert.ok(fs.existsSync(path.join(workDir, proc.final_video)));
+
+      // Test video_agent__clear_long_video (segments_only then full clear)
+      const vaClrSegs = JSON.parse(await vaTool('clear_long_video').handler({ segments_only: true }));
+      assert.equal(vaClrSegs.cleared, true);
+      assert.equal(vaClrSegs.scope, 'segments_only');
+      assert.equal(vaClrSegs.removed_segments, 2);
+      const vaViewEmptySegs = JSON.parse(await vaTool('view_long_video').handler({}));
+      assert.equal(vaViewEmptySegs.initialized, true);
+      assert.equal(vaViewEmptySegs.segment_count, 0);
+
+      // Re-seed 2 segments for section 4 REST check after verifying full clear works
+      const vaClrAll = JSON.parse(await vaTool('clear_long_video').handler({}));
+      assert.equal(vaClrAll.cleared, true);
+      assert.equal(vaClrAll.scope, 'all');
+      const vaViewGone = JSON.parse(await vaTool('view_long_video').handler({}));
+      assert.equal(vaViewGone.initialized, false);
+
+      await vaTool('init_long_video').handler(vaLvInitArgs({
+        character_refs: [{ character_id: 'aria', variant_id: 'day' }],
+        audio_refs: ['aria_ref']
+      }));
+      await vaTool('add_long_video_segment').handler(vaLvSegArgs({
+        title: 'Scene 1',
+        seconds: 8,
+        action_description: 'Aria opens the glass door and steps onto the sunlit terrace.',
+        dialogue: [{ speaker_id: 'aria', speaker_name: 'Aria', text: 'The morning air feels crisp today.' }]
+      }));
+      await vaTool('add_long_video_segment').handler(vaLvSegArgs({
+        title: 'Scene 2',
+        seconds: 8,
+        action_description: 'Aria smiles looking out over the harbor.'
+      }));
     });
   });
 

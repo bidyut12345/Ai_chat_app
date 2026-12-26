@@ -67,6 +67,14 @@ async function connectRow(row) {
       runtime.delete(row.name);
     }
   };
+  client.onerror = (err) => {
+    console.warn(`[mcp] ${row.name} client error:`, err?.message || err);
+  };
+  if (transport && 'onerror' in transport) {
+    transport.onerror = (err) => {
+      console.warn(`[mcp] ${row.name} transport error:`, err?.message || err);
+    };
+  }
   if (ready) await ready;
   await client.connect(transport);
   let tools = [];

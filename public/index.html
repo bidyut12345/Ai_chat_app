@@ -428,7 +428,7 @@
               </label>
               <label class="field">
                 <span>Video model script / folder</span>
-                <input id="set-video_model_script" type="text" placeholder="C:\AI\gufo\run-minimax-h3-ref2va-int8.cmd" spellcheck="false" />
+                <input id="set-video_model_script" type="text" placeholder="C:\AI\gufo\run-minimax-h3-ref2va-bf16.cmd" spellcheck="false" />
                 <small>MiniMax H3 Ref2VA launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
               </label>
               <label class="field">
@@ -974,7 +974,10 @@
           <h3 id="vp-title">Video Generation</h3>
           <span id="vp-badge" class="vp-badge">Running</span>
         </div>
-        <button type="button" class="icon-btn plain" id="btn-vp-close" title="Hide (keeps running in background)">✕</button>
+        <div class="vp-head-actions">
+          <button type="button" class="icon-btn plain" id="btn-vp-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
+          <button type="button" class="icon-btn plain" id="btn-vp-close" title="Hide (keeps running in background)">✕</button>
+        </div>
       </header>
       <div class="modal-body vp-body">
         <div class="vp-progress-box">
@@ -993,7 +996,10 @@
               <button type="button" class="vp-tab-btn is-active" id="btn-vp-tab-logs" role="tab" aria-selected="true">Terminal Output</button>
               <button type="button" class="vp-tab-btn hidden" id="btn-vp-tab-prompts" role="tab" aria-selected="false">Prompts</button>
             </div>
-            <button type="button" class="btn sm" id="btn-vp-copy">Copy logs</button>
+            <div class="vp-term-bar-actions">
+              <button type="button" class="btn sm" id="btn-vp-clear" title="Clear terminal logs">Clear</button>
+              <button type="button" class="btn sm" id="btn-vp-copy">Copy logs</button>
+            </div>
           </div>
           <pre id="vp-terminal" class="vp-terminal"></pre>
           <div id="vp-prompts" class="vp-prompts hidden" role="tabpanel"></div>
@@ -1136,12 +1142,12 @@
     <div class="ide-shell">
       <header class="modal-head ide-head">
         <div class="ide-head-left">
-          <h3><span aria-hidden="true">🚀</span> Antigravity IDE Control</h3>
+          <h3><span aria-hidden="true">🚀</span> <span class="ide-head-title-text">Antigravity IDE</span><span class="ide-mob-hide"> Control</span></h3>
           <span id="ide-count-pill" class="ide-pill">0 open</span>
         </div>
         <div class="ide-head-actions">
-          <button type="button" class="btn sm" id="btn-ide-toggle-open" title="Open a folder or .code-workspace file in Antigravity IDE">＋ Open Folder / Workspace</button>
-          <button type="button" class="btn sm" id="btn-ide-refresh" title="Refresh open IDE windows and status">↻ Refresh</button>
+          <button type="button" class="btn sm" id="btn-ide-toggle-open" title="Open a folder or .code-workspace file in Antigravity IDE">＋<span class="ide-mob-hide"> Open Folder / Workspace</span><span class="ide-mob-only"> Open</span></button>
+          <button type="button" class="btn sm" id="btn-ide-refresh" title="Refresh open IDE windows and status">↻<span class="ide-mob-hide"> Refresh</span></button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-close" aria-label="Close" title="Close">✕</button>
         </div>
@@ -1199,7 +1205,10 @@
             <div class="ide-detail-head">
               <div class="ide-detail-meta">
                 <div class="ide-detail-title-row">
-                  <strong id="ide-sel-workspace">Workspace</strong>
+                  <button type="button" class="btn sm ghost ide-mob-back" id="btn-ide-mob-back" aria-label="Show open IDE windows" title="Open IDE windows">← IDEs</button>
+                  <strong id="ide-sel-workspace" class="ide-sel-ws-name">Workspace</strong>
+                </div>
+                <div class="ide-detail-tags-row">
                   <span id="ide-sel-status-badge" class="ide-status-badge">Idle</span>
                   <span id="ide-sel-model" class="ide-meta-tag hidden"></span>
                   <span id="ide-sel-perm" class="ide-meta-tag hidden"></span>
@@ -1208,10 +1217,10 @@
                 <div id="ide-sel-folders" class="ide-detail-folders muted"></div>
               </div>
               <div class="ide-detail-acts">
-                <button type="button" class="btn sm" id="btn-ide-focus" title="Bring this IDE window to the front">↗ Focus</button>
-                <button type="button" class="btn sm" id="btn-ide-refresh-state" title="Refresh conversation state">↻ Sync</button>
-                <button type="button" class="btn sm danger hidden" id="btn-ide-cancel" title="Cancel the currently running Agent turn">⏹ Stop</button>
-                <button type="button" class="btn sm danger" id="btn-ide-close-window" title="Close this Antigravity IDE window">✕ Close IDE</button>
+                <button type="button" class="btn sm" id="btn-ide-focus" title="Bring this IDE window to the front">↗<span class="ide-mob-hide"> Focus</span></button>
+                <button type="button" class="btn sm" id="btn-ide-refresh-state" title="Refresh conversation state">↻<span class="ide-mob-hide"> Sync</span></button>
+                <button type="button" class="btn sm danger hidden" id="btn-ide-cancel" title="Cancel the currently running Agent turn">⏹<span class="ide-mob-hide"> Stop</span></button>
+                <button type="button" class="btn sm danger" id="btn-ide-close-window" title="Close this Antigravity IDE window">✕<span class="ide-mob-hide"> Close IDE</span></button>
               </div>
             </div>
 
@@ -1231,8 +1240,8 @@
                   <strong id="ide-active-conv" class="ide-active-conv">—</strong>
                 </div>
                 <div class="ide-conv-acts">
-                  <button type="button" class="btn sm" id="btn-ide-load-convs" title="Expand IDE Agent sidebar and load conversations">📂 Conversations</button>
-                  <button type="button" class="btn sm btn-primary" id="btn-ide-new-conv" title="Start a new conversation in this IDE window">＋ New Conversation</button>
+                  <button type="button" class="btn sm" id="btn-ide-load-convs" title="Expand IDE Agent sidebar and load conversations">📂<span class="ide-mob-hide"> Conversations</span></button>
+                  <button type="button" class="btn sm btn-primary" id="btn-ide-new-conv" title="Start a new conversation in this IDE window">＋<span class="ide-mob-hide"> New Conversation</span><span class="ide-mob-only"> New</span></button>
                 </div>
               </div>
 
@@ -1305,6 +1314,7 @@
                   <button type="button" class="btn sm" id="btn-ide-term-new" title="Create a new Integrated Terminal tab in Antigravity IDE">＋ New</button>
                   <button type="button" class="btn sm danger" id="btn-ide-term-ctrlc" title="Send Ctrl+C to Antigravity IDE terminal">Ctrl+C</button>
                   <button type="button" class="btn sm ghost" id="btn-ide-term-clear" title="Clear terminal output view">Clear</button>
+                  <button type="button" class="btn sm ghost" id="btn-ide-term-maximize" aria-label="Maximize terminal" aria-pressed="false" title="Maximize terminal">⛶</button>
                 </div>
               </div>
 
@@ -1321,9 +1331,10 @@
               <div id="ide-term-output" class="ide-term-output" aria-live="polite"></div>
 
               <div class="ide-term-composer">
+                <span id="ide-term-prompt" class="ide-term-prompt ide-mob-only" title="Active terminal folder">PS&gt;</span>
                 <div class="ide-term-input-row">
-                  <span id="ide-term-prompt" class="ide-term-prompt" title="Active terminal folder">PS&gt;</span>
-                  <input id="ide-term-input" type="text" autocomplete="off" spellcheck="false" placeholder="Run command via Antigravity IDE terminal (Enter to run, ↑/↓ history)…" />
+                  <span id="ide-term-prompt-desk" class="ide-term-prompt ide-mob-hide" title="Active terminal folder">PS&gt;</span>
+                  <input id="ide-term-input" type="text" autocomplete="off" spellcheck="false" placeholder="Run command via Antigravity IDE terminal…" />
                   <button type="button" class="btn sm btn-primary" id="btn-ide-term-run">▶ Run</button>
                 </div>
                 <div class="ide-term-meta-row">
@@ -1351,7 +1362,7 @@
           <span id="ide-files-totals" class="ide-files-totals"></span>
         </div>
         <div class="ide-head-actions">
-          <button type="button" class="btn sm" id="btn-ide-files-refresh" title="Refresh changed files from Antigravity IDE">↻ Refresh</button>
+          <button type="button" class="btn sm" id="btn-ide-files-refresh" title="Refresh changed files from Antigravity IDE">↻<span class="ide-mob-hide"> Refresh</span></button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-files-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
           <button type="button" class="btn btn-ghost icon-btn" id="btn-ide-files-close" aria-label="Close" title="Close">✕</button>
         </div>

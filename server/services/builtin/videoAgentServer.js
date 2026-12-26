@@ -49,9 +49,20 @@ import {
   normalizeLongVideoConfig,
   normalizeLongVideoSegment,
   validateLongVideoPlanTotals,
-  runLongVideoFromPlan
+  runLongVideoFromPlan,
+  enqueueLongVideoIntoBatch
 } from './videoServer.js';
 import { killChild, withGpuExclusive, makeAbortError } from './gpuMedia.js';
+import {
+  assertRequiredVideoParams,
+  requiredParamNames,
+  cleanOptionalString,
+  VIDEO_AGENT_GENERATE_SHOTS_PARAM_SPECS,
+  VIDEO_AGENT_INIT_LONG_VIDEO_PARAM_SPECS,
+  VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  VIDEO_AGENT_PROCESS_LONG_VIDEO_PARAM_SPECS
+} from './videoParamSpecs.js';
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -875,7 +886,6 @@ export const videoAgentTools = [
         variant: { type: 'string', enum: ['original', 's3'], description: 'MiniMax H3 variant (default: "original").' },
         steps: { type: 'number', description: 'MiniMax H3 denoising steps (default: 35).' },
         cfg_scale: { type: 'number', description: 'MiniMax H3 CFG scale (default: 1).' },
-        cfg: { type: 'number', description: 'Alias for cfg_scale.' },
         enable_teacache: { type: 'boolean', description: 'Enable TeaCache on MiniMax H3 (default: true).' },
         shot_seconds: { type: 'number', description: 'Default shot duration in seconds (default: 8).' },
         video_size: { type: 'string', description: 'Default video WIDTHxHEIGHT resolution (default: "416x768" portrait).' },
@@ -1970,18 +1980,21 @@ export const videoAgentTools = [
     description:
       'Generate all planned shots sequentially using MiniMax H3 (defaults: variant="original", steps=35, cfg=1, teacache=true, 8s, 416x768 portrait). ' +
       'For any shot with `continue_previous: true`, automatically extracts the previous shot\'s last frame as lossless PNG and passes it as `first_frame`. ' +
-      'After video generation finishes, mixes any attached `reference_audios` (dialogue, SFX, BGM) via FFmpeg.',
+      'After video generation finishes, mixes any attached `reference_audios` (dialogue, SFX, BGM) via FFmpeg. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
-        shot_ids: { type: 'array', items: { type: 'string' }, description: 'Optional subset of shot IDs to generate (default: all).' },
+        shot_ids: { type: ['array', 'null'], items: { type: 'string' }, description: 'Optional subset of shot IDs to generate ([] or null for all).' },
         only_pending: { type: 'boolean', description: 'Skip already-generated shots (default: true).' },
         upscale: { type: 'boolean', description: 'Upscale each generated shot with SeedVR2 (default: false).' },
         upscale_model: { type: 'string', enum: ['3b', '7b'] },
         upscale_scale: { type: 'number', enum: [2, 4] }
-      }
+      },
+      required: requiredParamNames(VIDEO_AGENT_GENERATE_SHOTS_PARAM_SPECS)
     },
     async handler(args = {}) {
+      assertRequiredVideoParams('generate_shots', args, VIDEO_AGENT_GENERATE_SHOTS_PARAM_SPECS);
       const project = loadProject({ createIfMissing: false });
       const shots = project.shots || [];
       if (!shots.length) throw new PolicyError('No shots planned yet. Call `video_agent__plan_shots` first.');
@@ -2433,29 +2446,33 @@ function buildAgentLongSegment(project, args, { existing = null, sharedConfig, s
   const prev = existing && typeof existing === 'object' ? { ...existing } : {};
   const defaultSec = Math.min(LONG_VIDEO_LIMITS.MAX_SEG_SECONDS, Math.max(LONG_VIDEO_LIMITS.MIN_SEG_SECONDS, Number(project.config.shot_seconds) || 8));
   const mergedRaw = {
-    title: args.title !== undefined ? args.title : prev.title,
+    title: args.title !== undefined ? cleanOptionalString(args.title) : prev.title,
     seconds: args.seconds !== undefined ? args.seconds : (args.duration !== undefined ? args.duration : (prev.seconds ?? defaultSec)),
-    negative_prompt: args.negative_prompt !== undefined ? args.negative_prompt : prev.negative_prompt,
+    negative_prompt: args.negative_prompt !== undefined ? cleanOptionalString(args.negative_prompt) : prev.negative_prompt,
     seed: args.seed !== undefined ? args.seed : prev.seed,
     cut_transition: args.cut_transition !== undefined ? args.cut_transition : prev.cut_transition,
-    first_frame: args.first_frame !== undefined ? args.first_frame : prev.first_frame,
-    last_frame: args.last_frame !== undefined ? args.last_frame : prev.last_frame,
+    first_frame: args.first_frame !== undefined ? cleanOptionalString(args.first_frame) : prev.first_frame,
+    last_frame: args.last_frame !== undefined ? cleanOptionalString(args.last_frame) : prev.last_frame,
     character_refs: args.character_refs !== undefined ? args.character_refs : (prev.character_refs || []),
     object_refs: args.object_refs !== undefined ? args.object_refs : (prev.object_refs || []),
     location_ref: args.location_ref !== undefined ? args.location_ref : (prev.location_ref || null),
     audio_refs: args.audio_refs !== undefined ? args.audio_refs : (prev.audio_refs || []),
-    raw_reference_images: args.reference_images !== undefined ? args.reference_images : (prev.raw_reference_images || []),
-    raw_reference_audios: args.reference_audios !== undefined ? args.reference_audios : (prev.raw_reference_audios || []),
+    raw_reference_images: args.reference_images !== undefined
+      ? (Array.isArray(args.reference_images) ? args.reference_images.map(cleanOptionalString).filter(Boolean) : [cleanOptionalString(args.reference_images)].filter(Boolean))
+      : (prev.raw_reference_images || []),
+    raw_reference_audios: args.reference_audios !== undefined
+      ? (Array.isArray(args.reference_audios) ? args.reference_audios.map(cleanOptionalString).filter(Boolean) : [cleanOptionalString(args.reference_audios)].filter(Boolean))
+      : (prev.raw_reference_audios || []),
     dialogue: args.dialogue !== undefined ? args.dialogue : (prev.dialogue || null),
     allow_over_budget: args.allow_over_budget === true,
     sub_shots: args.sub_shots !== undefined ? args.sub_shots : (prev.sub_shots || []),
-    visual_style: args.visual_style !== undefined ? args.visual_style : (prev.visual_style || ''),
-    summary: args.summary !== undefined ? args.summary : (prev.summary || ''),
-    action_description: args.action_description !== undefined ? args.action_description : (prev.action_description || ''),
-    camera_motion: args.camera_motion !== undefined ? args.camera_motion : (prev.camera_motion || ''),
-    soundscape: args.soundscape !== undefined ? args.soundscape : (prev.soundscape || ''),
-    music_prompt: args.music_prompt !== undefined ? args.music_prompt : (prev.music_prompt || ''),
-    prompt: args.prompt !== undefined ? args.prompt : (prev.raw_prompt || '')
+    visual_style: args.visual_style !== undefined ? cleanOptionalString(args.visual_style) : (prev.visual_style || ''),
+    summary: args.summary !== undefined ? cleanOptionalString(args.summary) : (prev.summary || ''),
+    action_description: args.action_description !== undefined ? cleanOptionalString(args.action_description) : (prev.action_description || ''),
+    camera_motion: args.camera_motion !== undefined ? cleanOptionalString(args.camera_motion) : (prev.camera_motion || ''),
+    soundscape: args.soundscape !== undefined ? cleanOptionalString(args.soundscape) : (prev.soundscape || ''),
+    music_prompt: args.music_prompt !== undefined ? cleanOptionalString(args.music_prompt) : (prev.music_prompt || ''),
+    prompt: args.prompt !== undefined ? cleanOptionalString(args.prompt) : (prev.raw_prompt || '')
   };
 
   const { refImages: segImgs, refDescriptions: segRefDescs } = resolveLongVideoImageRefs(project, {
@@ -2547,59 +2564,60 @@ function buildAgentLongSegment(project, args, { existing = null, sharedConfig, s
 }
 
 const AGENT_LONG_SHARED_PROPS = {
-  title: { type: 'string', description: 'Optional long-video title (defaults to project title).' },
+  title: { type: ['string', 'null'], description: 'Optional long-video title (defaults to project title; "" or null for none).' },
   size: { type: 'string', description: 'Resolution WIDTHxHEIGHT (defaults to project video_size, e.g. "416x768").' },
   variant: { type: 'string', enum: ['original', 's3'], description: 'MiniMax H3 manifest variant (default from project: "original").' },
-  preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'] },
-  steps: { type: 'number', description: 'Denoising steps (defaults to project steps = 35).' },
+  steps: { type: ['number', 'null'], description: 'Denoising steps (defaults to project steps = 35).' },
   cfg_scale: { type: 'number', description: 'CFG scale 1.0..20.0 (defaults to project cfg_scale = 1).' },
-  cfg: { type: 'number', description: 'Alias for cfg_scale.' },
-  seed: { type: 'number', description: 'Base non-negative integer RNG seed.' },
-  negative_prompt: { type: 'string', description: 'Shared default negative prompt (segments can override individually).' },
+  seed: { type: ['number', 'null'], description: 'Base non-negative integer RNG seed.' },
+  negative_prompt: { type: ['string', 'null'], description: 'Shared default negative prompt ("" or null for none).' },
   audio_continuation: { type: 'boolean', description: 'Continuous audio across segments (optional; ON / true by default).' },
   overlap_frames: { type: 'number', enum: [0, 17, 34], description: 'Cross-segment overlap frames: 0, 17 (default), or 34.' },
   ace_music: LONG_VIDEO_ACE_MUSIC_SCHEMA,
-  driving_audio: { type: 'string', description: 'Optional external driving audio file for lip-sync (mutually exclusive with ace_music.enabled=true).' },
-  driving_audio_asset_id: { type: 'string', description: 'Optional project audio asset ID from create_audio_asset to use as driving_audio.' },
-  first_frame: { type: 'string', description: 'Optional shared opening keyframe image path for segment 1.' },
-  last_frame: { type: 'string', description: 'Optional shared closing keyframe image path for the final segment.' },
-  character_refs: { type: 'array', description: 'Shared project character sheets applied to all segments.' },
-  object_refs: { type: 'array', description: 'Shared project object sheets applied to all segments.' },
-  location_ref: { description: 'Shared project location sheet applied to all segments.' },
-  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference image paths (separate from reference_audios; combined <= 9).' },
-  audio_refs: { type: 'array', description: 'Shared project audio asset IDs applied to all segments (separate from reference_images; combined <= 3).' },
-  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference audio file paths (separate from reference_images; combined <= 3).' },
-  enable_teacache: { type: 'boolean' },
-  high_quality: { type: 'boolean' },
+  driving_audio: { type: ['string', 'null'], description: 'Optional external driving audio file for lip-sync ("" or null for none; mutually exclusive with ace_music.enabled=true).' },
+  driving_audio_asset_id: { type: ['string', 'null'], description: 'Optional project audio asset ID from create_audio_asset to use as driving_audio ("" or null for none).' },
+  first_frame: { type: ['string', 'null'], description: 'Optional shared opening keyframe image path for segment 1 ("" or null for none).' },
+  last_frame: { type: ['string', 'null'], description: 'Optional shared closing keyframe image path for the final segment ("" or null for none).' },
+  character_refs: { type: 'array', description: 'Shared project character sheets applied to all segments ([] for none).' },
+  object_refs: { type: 'array', description: 'Shared project object sheets applied to all segments ([] for none).' },
+  location_ref: { description: 'Shared project location sheet applied to all segments (null for none).' },
+  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference image paths (separate from reference_audios; combined <= 9; [] for none).' },
+  audio_refs: { type: 'array', description: 'Shared project audio asset IDs applied to all segments (separate from reference_images; combined <= 3; [] for none).' },
+  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional shared reference audio file paths (separate from reference_images; combined <= 3; [] for none).' },
+  enable_teacache: { type: 'boolean', description: 'Enable TeaCache block skipping (default: true).' },
+  ref_token_upscale: { type: 'boolean', description: 'Preserve high-res reference latents (default: false).' },
+  dense_attention: { type: 'boolean', description: 'Force dense attention every step (default: false).' },
+  vae_fp32: { type: 'boolean', description: 'Force slow FP32 3D VAE Decoder (default: false; BF16 WMMA is default).' },
+  turbo: { type: 'boolean', description: 'Optional fast Turbo mode (default: false): attaches Turbo LoRA with steps=8 and cfg_scale=1.0.' },
   pin_driven_audio_clean: { type: 'boolean' },
   loras: { type: 'array' },
-  path: { type: 'string', description: 'Optional output MP4 path (default: studio/final/<project>-long.mp4).' }
+  path: { type: ['string', 'null'], description: 'Optional output MP4 path ("" or null for default studio/final/<project>-long.mp4).' }
 };
 
 const AGENT_LONG_SEGMENT_PROPS = {
-  title: { type: 'string', description: 'Short title for this segment.' },
+  title: { type: ['string', 'null'], description: 'Short title for this segment ("" or null for none).' },
   seconds: { type: 'number', description: 'Segment duration in seconds: 5..14.375 (default: project shot_seconds = 8; or 1 for dev). Total across all segments <= 600s (10 min).' },
-  prompt: { type: 'string', description: 'Optional explicit Ref2VA 6-section prompt (if omitted, compiled automatically from character/object/location refs + action/dialogue fields).' },
-  negative_prompt: { type: 'string', description: 'Optional per-segment negative prompt overriding shared negative_prompt.' },
-  seed: { type: 'number', description: 'Optional per-segment RNG seed.' },
+  prompt: { type: ['string', 'null'], description: 'Optional explicit Ref2VA 6-section prompt ("" or null to compile automatically from refs + action/dialogue fields).' },
+  negative_prompt: { type: ['string', 'null'], description: 'Optional per-segment negative prompt overriding shared negative_prompt ("" or null for none).' },
+  seed: { type: ['number', 'null'], description: 'Optional per-segment RNG seed (or null).' },
   cut_transition: { type: 'boolean', description: 'Hard scene cut at start of this segment instead of visual continuation (default false).' },
-  first_frame: { type: 'string', description: 'Optional segment opening keyframe image path.' },
-  last_frame: { type: 'string', description: 'Optional segment closing keyframe image path.' },
-  character_refs: { type: 'array', description: 'Additional per-segment character sheet refs from studio/project.json.' },
-  object_refs: { type: 'array', description: 'Additional per-segment object sheet refs from studio/project.json.' },
-  location_ref: { description: 'Additional per-segment location sheet ref from studio/project.json.' },
-  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference image paths (separate from reference_audios; combined <= 9).' },
-  audio_refs: { type: 'array', description: 'Additional per-segment audio asset IDs from studio/project.json (separate from reference_images; combined <= 3).' },
-  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference audio file paths (separate from reference_images; combined <= 3).' },
-  dialogue: { oneOf: [{ type: 'string' }, { type: 'array' }], description: 'Optional spoken dialogue (validated at 3-5 words/sec).' },
+  first_frame: { type: ['string', 'null'], description: 'Optional segment opening keyframe image path ("" or null for none).' },
+  last_frame: { type: ['string', 'null'], description: 'Optional segment closing keyframe image path ("" or null for none).' },
+  character_refs: { type: 'array', description: 'Additional per-segment character sheet refs from studio/project.json ([] for none).' },
+  object_refs: { type: 'array', description: 'Additional per-segment object sheet refs from studio/project.json ([] for none).' },
+  location_ref: { description: 'Additional per-segment location sheet ref from studio/project.json (null for none).' },
+  reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference image paths (separate from reference_audios; combined <= 9; [] for none).' },
+  audio_refs: { type: 'array', description: 'Additional per-segment audio asset IDs from studio/project.json (separate from reference_images; combined <= 3; [] for none).' },
+  reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional per-segment reference audio file paths (separate from reference_images; combined <= 3; [] for none).' },
+  dialogue: { oneOf: [{ type: 'string' }, { type: 'array' }, { type: 'null' }], description: 'Optional spoken dialogue (validated at 3-5 words/sec; "" or [] for silent).' },
   allow_over_budget: { type: 'boolean' },
   sub_shots: { type: 'array', items: { type: 'object' } },
-  visual_style: { type: 'string' },
-  summary: { type: 'string' },
-  action_description: { type: 'string' },
-  camera_motion: { type: 'string' },
-  soundscape: { type: 'string' },
-  music_prompt: { type: 'string' }
+  visual_style: { type: ['string', 'null'] },
+  summary: { type: ['string', 'null'] },
+  action_description: { type: ['string', 'null'] },
+  camera_motion: { type: ['string', 'null'] },
+  soundscape: { type: ['string', 'null'] },
+  music_prompt: { type: ['string', 'null'] }
 };
 
 videoAgentTools.push(
@@ -2610,23 +2628,30 @@ videoAgentTools.push(
       'Step 1 of the split Video Agent long-video workflow (up to 10 minutes / 600s / 120 segments via MiniMax H3 `/v1/long-videos`). ' +
       'Initializes `project.long_video` inheriting project defaults (`video_size`, `variant`, `steps`, `cfg_scale`, `enable_teacache`), ' +
       'with `audio_continuation` ON by default, optional `ace_music` (ACE-Music V1 + lip-sync) OFF by default, and separate shared image/audio references. ' +
-      'Follow with `add_long_video_segment` (once per segment), optionally `view_long_video` / `edit_long_video` / `delete_long_video`, and finally `process_long_video`.',
+      'Follow with `add_long_video_segment` (once per segment), optionally `view_long_video` / `edit_long_video` / `delete_long_video`, and finally `process_long_video`. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
         ...AGENT_LONG_SHARED_PROPS,
         keep_segments: { type: 'boolean', description: 'Keep existing long-video segments when re-initializing (default: false).' }
-      }
+      },
+      required: requiredParamNames(VIDEO_AGENT_INIT_LONG_VIDEO_PARAM_SPECS)
     },
     async handler(args = {}) {
+      if (args?.s3_corrector === true) {
+        throw new PolicyError('"s3_corrector" is not supported for long video generation.');
+      }
+      assertRequiredVideoParams('init_long_video', args, VIDEO_AGENT_INIT_LONG_VIDEO_PARAM_SPECS);
       const project = loadProject({ createIfMissing: true });
       const keepSegments = args.keep_segments === true;
       const existingLv = keepSegments ? project.long_video : null;
 
-      let drivingAudio = args.driving_audio;
-      if (args.driving_audio_asset_id) {
-        const asset = project.audio_assets?.[slugify(args.driving_audio_asset_id)];
-        if (!asset?.path) throw new PolicyError(`Audio asset "${args.driving_audio_asset_id}" not found in studio/project.json.`);
+      let drivingAudio = cleanOptionalString(args.driving_audio);
+      const drivingAudioAssetId = cleanOptionalString(args.driving_audio_asset_id);
+      if (drivingAudioAssetId) {
+        const asset = project.audio_assets?.[slugify(drivingAudioAssetId)];
+        if (!asset?.path) throw new PolicyError(`Audio asset "${drivingAudioAssetId}" not found in studio/project.json.`);
         drivingAudio = asset.path;
       }
 
@@ -2699,15 +2724,24 @@ videoAgentTools.push(
     description:
       'Step 2 of the split Video Agent long-video workflow: add ONE segment to `project.long_video` (call once per segment; do not pass a segments array). ' +
       'Resolves `character_refs`, `object_refs`, `location_ref` + `reference_images` separately from `audio_refs` + `reference_audios`, validates dialogue pacing (3-5 words/sec), ' +
-      'compiles the Ref2VA 6-section prompt, and enforces the 10-minute (600s / 14,400 frames) limit. Pass optional 1-based `index` to insert.',
+      'compiles the Ref2VA 6-section prompt, and enforces the 10-minute (600s / 14,400 frames) limit. Pass optional 1-based `index` to insert. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
-        index: { type: 'number', description: 'Optional 1-based position to insert at (default: append).' },
+        index: { type: ['number', 'null'], description: 'Optional 1-based position to insert at (pass null to append).' },
         ...AGENT_LONG_SEGMENT_PROPS
-      }
+      },
+      required: requiredParamNames(VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS)
     },
     async handler(args = {}) {
+      if (Array.isArray(args?.segments)) {
+        throw new PolicyError(
+          'add_long_video_segment accepts ONE segment per call (do not pass a "segments" array). ' +
+          'Use init_long_video -> add_long_video_segment (one per segment) -> process_long_video.'
+        );
+      }
+      assertRequiredVideoParams('add_long_video_segment', args, VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS);
       const project = loadProject({ createIfMissing: false });
       if (!project.long_video) {
         throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` first.');
@@ -2751,6 +2785,201 @@ videoAgentTools.push(
           prompt: seg.prompt
         },
         ...totals
+      }, null, 2);
+    }
+  },
+  {
+    name: 'insert_long_video_segment',
+    destructive: true,
+    description:
+      'Insert ONE segment at a specific 1-based `index` (`1..segment_count+1`) in `project.long_video`, shifting subsequent segments down and renumbering them #1..#N. ' +
+      'Resolves `character_refs`, `object_refs`, `location_ref` + `reference_images` separately from `audio_refs` + `reference_audios`, validates dialogue pacing (3-5 words/sec), ' +
+      'compiles the Ref2VA 6-section prompt, and enforces the 10-minute (600s / 14,400 frames) limit. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: 'Required 1-based position to insert at (1 = beginning, up to segment_count + 1).' },
+        ...AGENT_LONG_SEGMENT_PROPS
+      },
+      required: requiredParamNames(VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS)
+    },
+    async handler(args = {}) {
+      if (Array.isArray(args?.segments)) {
+        throw new PolicyError(
+          'insert_long_video_segment accepts ONE segment per call (do not pass a "segments" array).'
+        );
+      }
+      assertRequiredVideoParams('insert_long_video_segment', args, VIDEO_AGENT_INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS);
+      const project = loadProject({ createIfMissing: false });
+      if (!project.long_video) {
+        throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` first.');
+      }
+      const lv = project.long_video;
+      const list = Array.isArray(lv.segments) ? [...lv.segments] : [];
+      const rawIdx = Number(args.index);
+      if (!Number.isInteger(rawIdx) || rawIdx < 1 || rawIdx > list.length + 1) {
+        throw new PolicyError(`"index" must be an integer between 1 and ${list.length + 1}.`);
+      }
+      const seg = buildAgentLongSegment(project, args, {
+        sharedConfig: lv.config,
+        sharedRefDescriptions: lv.shared_ref_descriptions || []
+      });
+      list.splice(rawIdx - 1, 0, seg);
+      const totals = validateLongVideoPlanTotals(lv.config, list);
+
+      lv.segments = list;
+      lv.status = 'draft';
+      lv.error = null;
+      lv.updated_at = new Date().toISOString();
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+
+      return JSON.stringify({
+        inserted_index: rawIdx,
+        segment: {
+          index: rawIdx,
+          title: seg.title,
+          seconds: seg.seconds,
+          cut_transition: seg.cut_transition,
+          reference_images: seg.reference_images,
+          reference_audios: seg.reference_audios,
+          negative_prompt: seg.negative_prompt || '',
+          dialogue_pacing: seg.dialogue_pacing,
+          prompt: seg.prompt
+        },
+        ...totals
+      }, null, 2);
+    }
+  },
+  {
+    name: 'remove_long_video_segment',
+    destructive: true,
+    description:
+      'Remove ONE segment by 1-based `index` from `project.long_video`, renumbering remaining segments #1..#N.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: { type: 'number', description: 'Required 1-based segment index to remove (1..segment_count).' }
+      },
+      required: ['index']
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        throw new PolicyError('No long-video plan initialized in this project.');
+      }
+      const segs = Array.isArray(lv.segments) ? lv.segments : [];
+      const idx = Number(args?.index);
+      if (!Number.isInteger(idx) || idx < 1 || idx > segs.length) {
+        throw new PolicyError(`Provide a valid 1-based segment "index" to remove (1..${segs.length}).`);
+      }
+      segs.splice(idx - 1, 1);
+      lv.segments = segs;
+      lv.status = 'draft';
+      lv.error = null;
+      lv.updated_at = new Date().toISOString();
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+      const totalSeconds = Number(segs.reduce((a, s) => a + (Number(s.seconds) || 8), 0).toFixed(2));
+      return JSON.stringify({
+        removed: true,
+        removed_index: idx,
+        remaining_segments: segs.length,
+        total_seconds: totalSeconds
+      }, null, 2);
+    }
+  },
+  {
+    name: 'clear_long_video',
+    destructive: true,
+    description:
+      'Clear `project.long_video` in studio/project.json. By default (`segments_only: false`), deletes the entire long-video plan and all segments; pass `segments_only: true` to clear only the segments while keeping shared settings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        segments_only: {
+          type: 'boolean',
+          description: 'If true, clear only the segments while keeping shared settings. Default false clears the entire long-video plan.'
+        }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        return JSON.stringify({ cleared: true, already_empty: true, removed_segments: 0 }, null, 2);
+      }
+      const count = (lv.segments || []).length;
+      if (args?.segments_only === true) {
+        lv.segments = [];
+        lv.status = 'draft';
+        lv.error = null;
+        lv.updated_at = new Date().toISOString();
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+        return JSON.stringify({ cleared: true, scope: 'segments_only', removed_segments: count }, null, 2);
+      }
+      project.long_video = null;
+      saveProject(project);
+      writeStoryboardMarkdown(project);
+      return JSON.stringify({ cleared: true, scope: 'all', removed_segments: count }, null, 2);
+    }
+  },
+  {
+    name: 'add_long_video_to_batch',
+    destructive: true,
+    description:
+      'Snapshot `project.long_video` into this chat\'s isolated video batch queue (`minimax_video__process_video_batch`) as one queued item (appended at the end, or inserted at 1-based `index`). ' +
+      'Allows queuing multiple long videos and/or mixing clips and long videos in a single batch run. Set `clear_plan: true` to clear `project.long_video` immediately after queuing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['string', 'null'], description: 'Optional batch item label (e.g. "act_1").' },
+        index: { type: ['number', 'null'], description: 'Optional 1-based position in the video batch queue (omit or null to append).' },
+        path: { type: ['string', 'null'], description: 'Optional output MP4 path override for this batch item.' },
+        first_frame: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }], description: 'Optional opening keyframe override (image path, video path, or earlier batch index like 1 / "$PREV_LAST_FRAME").' },
+        first_frame_from_last_video: { type: 'boolean', description: 'Set segment 1\'s opening frame from the previous batch item\'s last frame.' },
+        last_frame: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }], description: 'Optional closing keyframe override.' },
+        last_frame_from_last_video: { type: 'boolean', description: 'Set final segment\'s closing frame from the previous video\'s last frame.' },
+        restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames (default true).' },
+        clear_plan: { type: 'boolean', description: 'If true, clear `project.long_video` after queuing into the video batch (default false).' }
+      }
+    },
+    async handler(args = {}) {
+      const project = loadProject({ createIfMissing: false });
+      const lv = project.long_video;
+      if (!lv) {
+        throw new PolicyError('No long-video plan initialized. Call `video_agent__init_long_video` and `video_agent__add_long_video_segment` first.');
+      }
+      const segments = Array.isArray(lv.segments) ? lv.segments : [];
+      const defaultPath = cleanOptionalString(args.path) || cleanOptionalString(lv.config?.path) || `${STUDIO_DIR}/final/${slugify(project.title, 'video')}-long-${stamp()}.mp4`;
+      const res = await enqueueLongVideoIntoBatch({
+        config: lv.config || {},
+        segments,
+        id: args.id,
+        index: args.index,
+        path: defaultPath,
+        first_frame: args.first_frame,
+        first_frame_from_last_video: args.first_frame_from_last_video === true,
+        last_frame: args.last_frame,
+        last_frame_from_last_video: args.last_frame_from_last_video === true,
+        restore_last_frame: args.restore_last_frame !== false
+      });
+      if (args.clear_plan === true) {
+        project.long_video = null;
+        saveProject(project);
+        writeStoryboardMarkdown(project);
+      }
+      return JSON.stringify({
+        queued: true,
+        inserted: res.inserted,
+        batch_index: res.seqIndex,
+        batch_total: res.rows.length,
+        cleared_plan: args.clear_plan === true,
+        ...res.totals,
+        note: 'Inspect with minimax_video__view_video_batch and run with minimax_video__process_video_batch.'
       }, null, 2);
     }
   },
@@ -2872,10 +3101,11 @@ videoAgentTools.push(
       }
 
       // Edit shared settings
-      let drivingAudio = args.driving_audio;
-      if (args.driving_audio_asset_id) {
-        const asset = project.audio_assets?.[slugify(args.driving_audio_asset_id)];
-        if (!asset?.path) throw new PolicyError(`Audio asset "${args.driving_audio_asset_id}" not found in studio/project.json.`);
+      let drivingAudio = cleanOptionalString(args.driving_audio);
+      const drivingAudioAssetId = cleanOptionalString(args.driving_audio_asset_id);
+      if (drivingAudioAssetId) {
+        const asset = project.audio_assets?.[slugify(drivingAudioAssetId)];
+        if (!asset?.path) throw new PolicyError(`Audio asset "${drivingAudioAssetId}" not found in studio/project.json.`);
         drivingAudio = asset.path;
       }
       const touchesImgs = args.character_refs !== undefined || args.object_refs !== undefined || args.location_ref !== undefined || args.reference_images !== undefined;
@@ -2973,17 +3203,20 @@ videoAgentTools.push(
     destructive: true,
     description:
       'Step 3 of the split Video Agent long-video workflow: render `project.long_video` via MiniMax H3 `/v1/long-videos` (single-pass batched prompt encoding, resident DiT reuse, continuous audio by default, optional ACE-Music V1 + lip-sync). ' +
-      'Saves the stitched MP4 into `studio/final/<project>-long.mp4`, optionally upscales with SeedVR2 (`upscale: true`), updates `studio/project.json`, and restarts the LLM server.',
+      'Saves the stitched MP4 into `studio/final/<project>-long.mp4`, optionally upscales with SeedVR2 (`upscale: true`), updates `studio/project.json`, and restarts the LLM server. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Optional output MP4 path relative to chat folder. Default: studio/final/<project>-long.mp4.' },
+        path: { type: ['string', 'null'], description: 'Optional output MP4 path relative to chat folder ("" or null for default studio/final/<project>-long.mp4).' },
         upscale: { type: 'boolean', description: 'Optional SeedVR2 upscale after long-video generation (default: false).' },
         upscale_model: { type: 'string', enum: ['3b', '7b'] },
         upscale_scale: { type: 'number', enum: [2, 4] }
-      }
+      },
+      required: requiredParamNames(VIDEO_AGENT_PROCESS_LONG_VIDEO_PARAM_SPECS)
     },
     async handler(args = {}) {
+      assertRequiredVideoParams('process_long_video', args, VIDEO_AGENT_PROCESS_LONG_VIDEO_PARAM_SPECS);
       const project = loadProject({ createIfMissing: false });
       const lv = project.long_video;
       if (!lv) {
@@ -2995,7 +3228,7 @@ videoAgentTools.push(
       }
       if (args.upscale === true) assertUpscalerReady();
 
-      const baseRel = str(args.path).trim() || str(lv.config?.path).trim() || `${STUDIO_DIR}/final/${slugify(project.title, 'video')}-long.mp4`;
+      const baseRel = cleanOptionalString(args.path) || cleanOptionalString(lv.config?.path) || `${STUDIO_DIR}/final/${slugify(project.title, 'video')}-long.mp4`;
       const outRel = /\.mp4$/i.test(baseRel) ? baseRel : `${baseRel}.mp4`;
 
       lv.status = 'running';

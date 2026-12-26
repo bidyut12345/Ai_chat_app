@@ -271,6 +271,10 @@ const {
   analyzeDialoguePacing,
   videoAgentTools
 } = await import('../server/services/builtin/videoAgentServer.js');
+const {
+  buildDefaultVideoParams,
+  VIDEO_AGENT_GENERATE_SHOTS_PARAM_SPECS
+} = await import('../server/services/builtin/videoParamSpecs.js');
 
 const tool = (name) => videoAgentTools.find((t) => t.name === name);
 const policy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: workDir };
@@ -290,9 +294,9 @@ async function test(label, fn) {
 
 try {
   console.log('\n== 1. Registration, defaults, persona & approval descriptions ==');
-  await test('video_agent registered in BUILTIN_SERVERS with 15 tools & transport works', () => {
+  await test('video_agent registered in BUILTIN_SERVERS with 19 tools & transport works', () => {
     assert.ok(BUILTIN_KEYS.includes('video_agent'));
-    assert.equal(BUILTIN_SERVERS.video_agent.tools.length, 15);
+    assert.equal(BUILTIN_SERVERS.video_agent.tools.length, 19);
     assert.ok(createBuiltinTransport('video_agent'));
   });
 
@@ -650,8 +654,12 @@ try {
       assert.ok(sb.includes('top-left quadrant') && sb.includes('top-right quadrant'));
     });
 
-    await test('generate_shots runs MiniMax H3 original (35 steps, CFG 1, TeaCache ON, 8s, 416x768) & chains last frame -> first_frame', async () => {
-      const genRes = JSON.parse(await tool('generate_shots').handler({}));
+    await test('generate_shots rejects missing default params and runs MiniMax H3 original (35 steps, CFG 1, TeaCache ON, 8s, 416x768) & chains last frame -> first_frame', async () => {
+      await assert.rejects(
+        () => tool('generate_shots').handler({}),
+        /requires all parameters to be explicitly supplied[\s\S]*- only_pending: accepted: boolean[\s\S]*default: true[\s\S]*- upscale: accepted: boolean[\s\S]*default: false/i
+      );
+      const genRes = JSON.parse(await tool('generate_shots').handler(buildDefaultVideoParams(VIDEO_AGENT_GENERATE_SHOTS_PARAM_SPECS)));
       assert.equal(genRes.generated, 2);
       assert.ok(fs.existsSync(path.join(workDir, 'studio', 'shots', 'shot_01.mp4')));
       assert.ok(fs.existsSync(path.join(workDir, 'studio', 'shots', 'shot_02.mp4')));

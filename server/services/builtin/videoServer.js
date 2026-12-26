@@ -26,10 +26,33 @@ import {
   validateLongVideoPlanTotals,
   buildLongVideoPromptEntries,
   buildLongVideoRequest,
+  submitLongVideoJob,
+  pollLongVideoJob,
+  downloadLongVideoContent,
+  resolveMusicModelDirForLongVideo,
+  loadLongVideoPlan,
+  clearLongVideoPlan,
   executeLongVideoJob,
   getLongVideoStatus,
   createLongVideoTools
 } from './longVideo.js';
+import {
+  assertRequiredVideoParams,
+  requiredParamNames,
+  buildDefaultVideoParams,
+  cleanOptionalString,
+  cleanOptionalRefValue,
+  GENERATE_VIDEO_PARAM_SPECS,
+  EDIT_VIDEO_PARAM_SPECS,
+  UPSCALE_VIDEO_PARAM_SPECS,
+  ADD_VIDEO_BATCH_PARAM_SPECS,
+  INSERT_VIDEO_BATCH_PARAM_SPECS,
+  PROCESS_VIDEO_BATCH_PARAM_SPECS,
+  INIT_LONG_VIDEO_PARAM_SPECS,
+  ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  PROCESS_LONG_VIDEO_PARAM_SPECS
+} from './videoParamSpecs.js';
 
 export {
   LONG_VIDEO_LIMITS,
@@ -40,7 +63,20 @@ export {
   validateLongVideoPlanTotals,
   buildLongVideoPromptEntries,
   buildLongVideoRequest,
-  getLongVideoStatus
+  getLongVideoStatus,
+  assertRequiredVideoParams,
+  requiredParamNames,
+  buildDefaultVideoParams,
+  GENERATE_VIDEO_PARAM_SPECS,
+  EDIT_VIDEO_PARAM_SPECS,
+  UPSCALE_VIDEO_PARAM_SPECS,
+  ADD_VIDEO_BATCH_PARAM_SPECS,
+  INSERT_VIDEO_BATCH_PARAM_SPECS,
+  PROCESS_VIDEO_BATCH_PARAM_SPECS,
+  INIT_LONG_VIDEO_PARAM_SPECS,
+  ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  PROCESS_LONG_VIDEO_PARAM_SPECS
 };
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
@@ -52,9 +88,11 @@ const VIDEO_JOBS_ROOT = process.env.RISRIGPT_VIDEO_JOBS_ROOT ||
 const VIDEO_MANIFEST_S3 = process.env.RISRIGPT_VIDEO_MANIFEST ||
   'C:\\AI\\gufo-video-ref2va-models-int8\\MINIMAX_H3_REF2VA_S3_INT8.source-manifest.json';
 const VIDEO_MANIFEST_ORIG = process.env.RISRIGPT_VIDEO_MANIFEST_ORIG ||
-  'C:\\AI\\gufo-video-ref2va-models-int8\\MINIMAX_H3_REF2VA_FP8.source-manifest.json';
+  'C:\\AI\\gufo-video-ref2va-models-int8\\MINIMAX_H3_REF2VA_BF16.source-manifest.json';
 const VIDEO_LORA_DIR = process.env.RISRIGPT_VIDEO_LORA_DIR ||
   'C:\\AI\\gufo-video-ref2va-models-int8\\loras';
+const TURBO_LORA_DEFAULT_PATH = process.env.RISRIGPT_VIDEO_TURBO_LORA ||
+  path.join(VIDEO_LORA_DIR, 'MiniMax-H3-Turbo-Lora', 'minimax_h3_turbo_v4_step600_ema.safetensors');
 const UPSCALER_DIR = process.env.RISRIGPT_UPSCALER_DIR ||
   'C:\\AI\\gufo-upscaler-seedvr';
 
@@ -388,7 +426,8 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   const rawCfg = args.cfg_scale !== undefined && args.cfg_scale !== null && args.cfg_scale !== ''
     ? args.cfg_scale
     : args.cfg;
-  if (rawCfg !== undefined && rawCfg !== null && rawCfg !== '') {
+  const turbo = args.turbo === true;
+  if (!turbo && rawCfg !== undefined && rawCfg !== null && rawCfg !== '') {
     const cfg = Number(rawCfg);
     if (!Number.isFinite(cfg) || cfg < 1 || cfg > 20) {
       throw new PolicyError('cfg_scale must be a number from 1 to 20.');
@@ -396,7 +435,7 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
     if (cfg > 1) gufo.cfg_scale = cfg;
   }
 
-  const preset = str(args.preset).trim();
+  const preset = cleanOptionalString(args.preset);
   if (preset) {
     if (!VALID_PRESETS.has(preset)) {
       throw new PolicyError(`Unknown preset "${preset}". Use one of: ${[...VALID_PRESETS].join(', ')}.`);
@@ -405,11 +444,12 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   }
 
   if (steps !== undefined) gufo.steps = steps;
+  else if (turbo) { steps = 8; gufo.steps = 8; }
   addBoundedInt('frames', 'frames', 1, 10000);
   if (args.selected_frame !== undefined && args.selected_frame !== null && args.selected_frame !== '') {
     addBoundedInt('selected_frame', 'selected_frame', 0, 10000);
   }
-  const outFmt = str(args.output_format).trim();
+  const outFmt = cleanOptionalString(args.output_format);
   if (outFmt) gufo.output_format = outFmt;
 
   if (args.seed !== undefined && args.seed !== null && args.seed !== '') {
@@ -428,13 +468,14 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   addBoundedInt('active_blocks', 'active_blocks', 3, 50);
   addBoundedInt('reuse_interval', 'reuse_interval', 1, 32);
   const hq = args.high_quality === true;
-  gufo.vae_fp32 = typeof args.vae_fp32 === 'boolean' ? args.vae_fp32 : hq;
+  // Keep BF16 WMMA VisualVAE as default even when high_quality is set; only
+  // enable slow FP32 VisualVAE when explicitly requested with vae_fp32: true.
+  gufo.vae_fp32 = args.vae_fp32 === true;
   gufo.ref_token_upscale = typeof args.ref_token_upscale === 'boolean' ? args.ref_token_upscale : hq;
   addBoundedInt('ref_min_long_edge', 'ref_min_long_edge', 256, 2048);
   addBoundedInt('ref_max_vision_tokens', 'ref_max_vision_tokens', 256, 16384);
-  if (args.enable_teacache === true) gufo.disable_teacache = false;
-  else if (typeof args.disable_teacache === 'boolean') gufo.disable_teacache = args.disable_teacache;
-  else gufo.disable_teacache = true;
+  if (args.enable_teacache === false || args.disable_teacache === true) gufo.disable_teacache = true;
+  else gufo.disable_teacache = false;
   gufo.dense_attention = typeof args.dense_attention === 'boolean' ? args.dense_attention : hq;
   addBoundedFloat('hf_detail_boost', 'hf_detail_boost', 0.0, 2.0);
   addBoundedFloat('hf_detail_start_ratio', 'hf_detail_start_ratio', 0.0, 1.0);
@@ -444,13 +485,29 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   addBoundedInt('face_refine_size', 'face_refine_size', 128, 1024);
   addBool('save_latents');
 
-  const negativePrompt = str(args.negative_prompt).trim();
+  const negativePrompt = cleanOptionalString(args.negative_prompt);
   const variant = str(args.variant).trim().toLowerCase() === 's3' ? 's3' : 'original';
-  const { requestLoras, cliArgs } = resolveVideoLoras(args.loras);
+  const rawLoraInput = Array.isArray(args.loras)
+    ? args.loras.filter((e) => typeof e !== 'string' || cleanOptionalString(e) !== '')
+    : (args.loras && (typeof args.loras !== 'string' || cleanOptionalString(args.loras) !== '') ? [args.loras] : []);
+  if (turbo) {
+    const turboName = sanitizeLoraName(TURBO_LORA_DEFAULT_PATH);
+    const hasTurbo = rawLoraInput.some((e) => {
+      const s = typeof e === 'string' ? e : str(e?.name || e?.path);
+      return s.toLowerCase().includes('turbo');
+    });
+    if (!hasTurbo) {
+      if (!fs.existsSync(TURBO_LORA_DEFAULT_PATH)) {
+        throw new PolicyError(`Turbo LoRA not found at "${TURBO_LORA_DEFAULT_PATH}" (set RISRIGPT_VIDEO_TURBO_LORA).`);
+      }
+      rawLoraInput.push({ name: turboName, path: TURBO_LORA_DEFAULT_PATH, scale: 1.0 });
+    }
+  }
+  const { requestLoras, cliArgs } = resolveVideoLoras(rawLoraInput);
 
   const files = [];
   const addFileField = (field, rawPath) => {
-    const p = str(rawPath).trim();
+    const p = cleanOptionalString(rawPath);
     if (!p) return;
     const abs = resolvePath(p, { mustExist: true });
     files.push({
@@ -462,20 +519,20 @@ export function buildVideoRequest(args = {}, { sourceVideoPath } = {}) {
   };
 
   if (sourceVideoPath !== undefined) {
-    const vp = str(sourceVideoPath).trim();
+    const vp = cleanOptionalString(sourceVideoPath);
     if (!vp) throw new PolicyError('A source "video" path is required for edit_video.');
     addFileField('reference_video_0', vp);
   }
-  const ffPath = args.first_frame ?? args.firstFrame;
-  const lfPath = args.last_frame ?? args.lastFrame;
+  const ffPath = cleanOptionalString(args.first_frame ?? args.firstFrame);
+  const lfPath = cleanOptionalString(args.last_frame ?? args.lastFrame);
   if (ffPath) addFileField('first_frame', ffPath);
   if (lfPath) addFileField('last_frame', lfPath);
 
   const rawRefInput = args.reference_images ?? args.ref_images;
   const rawRefs = Array.isArray(rawRefInput)
-    ? rawRefInput.map((p) => str(p).trim()).filter(Boolean)
-    : (rawRefInput ? [str(rawRefInput).trim()].filter(Boolean) : []);
-  const posePath = str(args.pose_continuation_image ?? args.pose_image ?? args.pose_continuation).trim();
+    ? rawRefInput.map((p) => cleanOptionalString(p)).filter(Boolean)
+    : (rawRefInput ? [cleanOptionalString(rawRefInput)].filter(Boolean) : []);
+  const posePath = cleanOptionalString(args.pose_continuation_image ?? args.pose_image ?? args.pose_continuation);
 
   let finalPrompt = prompt;
   const effectiveRefs = [...rawRefs];
@@ -556,7 +613,7 @@ export function resolveGufoCwd(gufoExe) {
 }
 
 /** Start `gufo.exe serve video` one-shot and wait until /ready answers 200. */
-export async function startVideoServer({ variant = 'original', loraArgs = [], musicModelDir = null, timeoutMs = 300000, reporter = null } = {}) {
+export async function startVideoServer({ variant = 'original', s3Corrector = false, loraArgs = [], musicModelDir = null, timeoutMs = 300000, reporter = null } = {}) {
   const vcfg = resolveVideoConfig();
   if (!fs.existsSync(vcfg.gufoExe)) {
     throw new PolicyError(`gufo video server not found at "${vcfg.gufoExe}" (set RISRIGPT_VIDEO_EXE or Video model script in Settings).`);
@@ -584,11 +641,12 @@ export async function startVideoServer({ variant = 'original', loraArgs = [], mu
     '--root', vcfg.jobsRoot,
     '--ttl', '3600'
   ];
+  if (s3Corrector !== true) args.push('--no-s3-corrector');
   if (musicModelDir) args.push('--music-model', musicModelDir);
   for (const entry of loraArgs) args.push('--lora', entry);
 
   reporter?.progress({ phase: 'loading', progress: 5, status: musicModelDir ? 'Starting MiniMax H3 + ACE-Music server…' : 'Starting MiniMax H3 video server…' });
-  reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant}${musicModelDir ? ', +ace-music' : ''})`);
+  reporter?.log(`[video] Spawning ${path.basename(vcfg.gufoExe)} on port ${port} (${variant}${s3Corrector === true ? ', +s3-corrector' : ', --no-s3-corrector'}${musicModelDir ? ', +ace-music' : ''})`);
 
   const gufoCwd = resolveGufoCwd(vcfg.gufoExe);
   const child = spawnExecutable(vcfg.gufoExe, args, {
@@ -1134,7 +1192,9 @@ export async function runUpscaleVideoOnce({ srcAbs, model = '3b', scale = 2, tar
   const stepsNum = Number(steps);
   if (Number.isFinite(stepsNum) && stepsNum > 0) args.push('--steps', String(Math.floor(stepsNum)));
   const seedNum = Number(seed);
-  if (Number.isFinite(seedNum)) args.push('--seed', String(Math.floor(seedNum)));
+  if (seed !== undefined && seed !== null && seed !== '' && Number.isFinite(seedNum)) {
+    args.push('--seed', String(Math.floor(seedNum)));
+  }
   args.push(variant);
 
   fs.mkdirSync(out.dir, { recursive: true });
@@ -1783,91 +1843,77 @@ const BATCH_UPSCALE_PROPS = {
   upscale: { type: 'boolean', description: 'Upscale each clip with SeedVR2 before merging (default false; set true when requested).' },
   upscale_model: { type: 'string', enum: ['3b', '7b'], description: 'SeedVR2 model variant when upscale=true: "3b" (faster, default) or "7b" (more detail).' },
   upscale_scale: { type: 'number', enum: [2, 4], description: 'SeedVR2 upscale factor when upscale=true: 2 (default) or 4.' },
-  upscale_target_height: { type: 'number', description: 'Optional explicit output height in pixels when upscale=true.' },
-  upscale_steps: { type: 'number', description: 'Optional SeedVR2 diffusion steps (1-50) when upscale=true.' },
-  upscale_seed: { type: 'number', description: 'Optional RNG seed when upscale=true.' }
+  upscale_target_height: { type: ['number', 'null'], description: 'Optional explicit output height in pixels when upscale=true (pass null if unused).' },
+  upscale_steps: { type: ['number', 'null'], description: 'Optional SeedVR2 diffusion steps (1-50) when upscale=true (pass null for default).' },
+  upscale_seed: { type: ['number', 'null'], description: 'Optional RNG seed when upscale=true (pass null for default).' }
 };
 
 const GUFO_VIDEO_EXTRA_PROPS = {
-  frames: { type: 'number', description: 'Explicit legal frame count (22+17n, e.g. 22, 39, 56, 73, 90, 107, 124). Overrides `seconds`.' },
   lock_resolution: { type: 'boolean', description: 'If true with first_frame/last_frame, cover-crop keyframes to `size` instead of adapting aspect ratio (default false).' },
-  active_blocks: { type: 'number', description: 'Active DiT prefix blocks (integer 3-50).' },
-  reuse_interval: { type: 'number', description: 'Denoiser step reuse interval (integer 1-32; 1 disables reuse).' },
-  step_reuse: { type: 'boolean', description: 'Shorthand enabling step reuse (sets reuse_interval=2, active_blocks=45; default false).' },
-  vae_fp32: { type: 'boolean', description: 'FP32 3D VAE Decoder (slow; BF16 default). Disabled by default (false); set true when higher quality is needed.' },
+  active_blocks: { type: ['number', 'null'], description: 'Active DiT prefix blocks (integer 3-50, or null for all blocks / model default).' },
+  reuse_interval: { type: ['number', 'null'], description: 'Denoiser step reuse interval (integer 1-32; 1 disables reuse; default 1).' },
+  vae_fp32: { type: 'boolean', description: 'Force FP32 3D VAE Decoder (very slow; BF16 WMMA is default). Only set true when explicitly requested.' },
   ref_token_upscale: { type: 'boolean', description: 'Preserve High-Res Reference Latents (>=768px long edge). Disabled by default (false); set true when higher reference fidelity is needed.' },
   ref_min_long_edge: { type: 'number', description: 'Minimum long edge for Ref2VA reference images in pixels (integer 256-2048, default 768).' },
   ref_max_vision_tokens: { type: 'number', description: 'Total vision token budget across all Ref2VA references (integer 256-16384, default 4096).' },
-  enable_teacache: { type: 'boolean', description: 'Enable TeaCache block skipping for faster generation (disabled by default: false). Choose true only if speed is prioritized over exact fidelity.' },
-  disable_teacache: { type: 'boolean', description: 'Disable TeaCache block skipping (default true; kept for compatibility — prefer enable_teacache).' },
+  enable_teacache: { type: 'boolean', description: 'Enable TeaCache block skipping for faster generation (default: true). Pass false to disable.' },
   dense_attention: { type: 'boolean', description: 'Force Dense Attention every step (bypass sparse attention screening). Disabled by default (false); set true for higher quality.' },
-  high_quality: { type: 'boolean', description: 'Force-enable all higher-quality flags together (vae_fp32=true, ref_token_upscale=true, dense_attention=true). Disabled by default (false); set true whenever higher quality is requested.' },
+  turbo: { type: 'boolean', description: 'Fast Turbo mode (default: false): attaches minimax_h3_turbo_v4_step600_ema.safetensors LoRA with steps=8 and cfg_scale=1.0.' },
   hf_detail_boost: { type: 'number', description: 'High-frequency velocity boost in late steps (0.0-2.0, default 0.18).' },
   hf_detail_start_ratio: { type: 'number', description: 'Normalized step ratio where HF boost begins (0.0-1.0, default 0.70).' },
   face_refine: { type: 'boolean', description: 'Run Face RoI refinement pass after decoding (default false).' },
   face_refine_denoise: { type: 'number', description: 'Denoise strength for Face RoI pass (0.05-0.95, default 0.45).' },
   face_refine_steps: { type: 'number', description: 'Steps for Face RoI refinement pass (integer 2-32, default 6).' },
-  face_refine_size: { type: 'number', description: 'Crop resolution for Face RoI refinement pass (integer 128-1024, default 384).' },
-  output_format: { type: 'string', description: 'Optional gufo output format (e.g. "mp4", or "ppm" required when preset="dev" with size="256x256").' },
-  selected_frame: { type: 'number', description: 'Optional non-negative frame index for single-frame diagnostic output.' },
-  save_latents: { type: 'boolean', description: 'Save final F32 latents alongside the output (default false).' }
+  face_refine_size: { type: 'number', description: 'Crop resolution for Face RoI refinement pass (integer 128-1024, default 384).' }
 };
 
 const SINGLE_BATCH_ITEM_PROPS = {
-  id: { type: 'string', description: 'Optional clip label (e.g. "clip_1"; referenced later via $<id>_LAST_FRAME, $<id>_FIRST_FRAME, or $<id>_VIDEO).' },
+  id: { type: ['string', 'null'], description: 'Optional clip label (e.g. "clip_1"; referenced later via $<id>_LAST_FRAME, $<id>_FIRST_FRAME, or $<id>_VIDEO; pass "" or null for none).' },
   prompt: { type: 'string', description: 'Required MiniMax H3 Ref2VA 6-section prompt plain text: "subject_definitions:\\n...\\n\\nsummary:\\n...\\n\\nretention_analysis:\\n...\\n\\ndetailed_description:\\n...\\n\\noverall_soundscape:\\n...\\n\\nnon_diegetic_music:\\n..." (no standalone item fields).' },
   reference_images: {
-    type: 'array',
-    items: { oneOf: [{ type: 'string' }, { type: 'number' }] },
-    description: 'Reference images (1-8). Each entry can be an image path, a video path (auto-extracts its lossless .png last frame), or an earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME").'
+    oneOf: [{ type: 'array', items: { oneOf: [{ type: 'string' }, { type: 'number' }] } }, { type: 'null' }],
+    description: 'Reference images (1-8). Each entry can be an image path, a video path (auto-extracts its lossless .png last frame), or an earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME"). Pass [] for none or null to inherit.'
   },
   first_frame: {
-    oneOf: [{ type: 'string' }, { type: 'number' }],
-    description: 'Optional starting (FIRST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), or earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME"). Only anchors the first frame.'
+    oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+    description: 'Optional starting (FIRST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), earlier batch serial index, or "" / null for none. Only anchors the first frame.'
   },
   first_frame_from_last_video: {
     type: 'boolean',
     description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video (previous queued clip for #2+, or the last generated video in the chat folder for #1). Never sets last_frame.'
   },
   last_frame: {
-    oneOf: [{ type: 'string' }, { type: 'number' }],
-    description: 'Optional ending (LAST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), or earlier batch serial index. Only anchors the ending frame; do NOT use this for continuing from the previous video\'s last frame (use first_frame or first_frame_from_last_video instead).'
+    oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+    description: 'Optional ending (LAST) keyframe of the CURRENT video: image path, video path (auto-extracts its last frame as lossless .png), earlier batch serial index, or "" / null for none. Only anchors the ending frame; do NOT use this for continuing from the previous video\'s last frame (use first_frame or first_frame_from_last_video instead).'
   },
   last_frame_from_last_video: {
     type: 'boolean',
     description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video (previous queued clip for #2+, or the last generated video in the chat folder for #1). Separate from first_frame_from_last_video; never sets first_frame.'
   },
   pose_continuation_image: {
-    oneOf: [{ type: 'string' }, { type: 'number' }],
-    description: 'Optional pose continuation reference: pass an image path, a video path (auto-extracts its lossless .png last frame), or an earlier batch serial index (e.g. 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME"). Attached as a reference image after reference_images.'
+    oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+    description: 'Optional pose continuation reference: pass an image path, a video path (auto-extracts its lossless .png last frame), earlier batch serial index (e.g. 1, "#1", "$PREV_LAST_FRAME"), or "" / null for none. Attached as a reference image after reference_images.'
   },
-  use_prev_pose_continuation: { type: 'boolean', description: 'Auto-extract the previous queued clip\'s last frame as lossless .png and attach it as pose_continuation_image.' },
-  video: { type: 'string', description: 'Optional source video path for edit mode (also supports "$PREV_VIDEO", "$ITEM_1_VIDEO", or "$<id>_VIDEO").' },
-  path: { type: 'string', description: 'Optional output MP4 save path. Default: ai_videos/batch-video-<timestamp>-<index>.mp4 (or ai_videos/<id>-<timestamp>.mp4).' },
-  seconds: { type: 'number', description: 'Duration in seconds (1, or 5..60.417).' },
-  duration: { type: 'number', description: 'Alias for seconds (1, or 5..60.417).' },
-  size: { type: 'string', description: '"WIDTHxHEIGHT" resolution (multiples of 32, e.g. "320x576", "480x864", "512x512", "1344x768").' },
-  resolution: { type: 'string', description: 'Alias for size ("WIDTHxHEIGHT").' },
-  steps: { type: 'number', description: 'Denoising steps (3..1001).' },
-  cfg: { type: 'number', description: 'CFG scale (1.0..20.0; 1 disables CFG).' },
-  cfg_scale: { type: 'number', description: 'Alias for cfg (1.0..20.0).' },
-  preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'] },
-  seed: { type: 'number' },
-  decode_audio: { type: 'boolean' },
-  negative_prompt: { type: 'string' },
+  video: { type: ['string', 'null'], description: 'Optional source video path for edit mode (also supports "$PREV_VIDEO", "$ITEM_1_VIDEO", or "$<id>_VIDEO"; pass "" or null for none).' },
+  path: { type: ['string', 'null'], description: 'Optional output MP4 save path ("" or null for default ai_videos/batch-video-<timestamp>-<index>.mp4).' },
+  seconds: { type: ['number', 'null'], description: 'Duration in seconds (1, or 5..60.417; or null to inherit from process_video_batch).' },
+  size: { type: ['string', 'null'], description: '"WIDTHxHEIGHT" resolution (multiples of 32, e.g. "320x576", "480x864", "512x512", "1344x768"; or null to inherit).' },
+  steps: { type: ['number', 'null'], description: 'Denoising steps (3..1001; or null to inherit).' },
+  cfg_scale: { type: ['number', 'null'], description: 'CFG scale (1.0..20.0; 1 disables CFG; or null to inherit).' },
+  seed: { type: ['number', 'null'] },
+  decode_audio: { type: ['boolean', 'null'] },
+  negative_prompt: { type: ['string', 'null'] },
   loras: LORA_SCHEMA,
-  enable_teacache: { type: 'boolean' },
-  disable_teacache: { type: 'boolean' },
-  high_quality: { type: 'boolean', description: 'Force-enable vae_fp32 + ref_token_upscale + dense_attention.' },
+  enable_teacache: { type: ['boolean', 'null'] },
+  turbo: { type: 'boolean', description: 'Optional Turbo LoRA fast mode (8 steps, cfg_scale=1.0; default false).' },
   vae_fp32: { type: 'boolean' },
   ref_token_upscale: { type: 'boolean' },
   dense_attention: { type: 'boolean' },
   face_refine: { type: 'boolean' },
-  hf_detail_boost: { type: 'number' },
+  hf_detail_boost: { type: ['number', 'null'] },
   lock_resolution: { type: 'boolean' },
-  frames: { type: 'number' },
   restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames from previous/video inputs (default true).' },
-  variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (FP8/INT8, default) or "s3" (Sulphur-3 INT8).' }
+  variant: { type: ['string', 'null'], enum: ['original', 's3', null], description: 'Ref2VA manifest variant: "original" (Pruned BF16, default) or "s3" (Sulphur-3 INT8).' }
 };
 
 export function isVideoPath(raw) {
@@ -1897,12 +1943,13 @@ async function resolveImageOrVideoLastFrame(rawPath, { anchor = null, restore = 
 async function resolveStandaloneMediaInputs(args) {
   const out = { ...args };
   const restore = args.restore_last_frame !== false;
-  const hasExplicitFf = (out.first_frame != null && str(out.first_frame).trim() !== '') ||
-    (out.firstFrame != null && str(out.firstFrame).trim() !== '');
-  if (out.first_frame != null && str(out.first_frame).trim()) {
+  out.first_frame = cleanOptionalString(out.first_frame);
+  out.firstFrame = cleanOptionalString(out.firstFrame);
+  const hasExplicitFf = !!(out.first_frame || out.firstFrame);
+  if (out.first_frame) {
     out.first_frame = await resolveImageOrVideoLastFrame(out.first_frame, { restore });
   }
-  if (out.firstFrame != null && str(out.firstFrame).trim()) {
+  if (out.firstFrame) {
     out.firstFrame = await resolveImageOrVideoLastFrame(out.firstFrame, { restore });
   }
   if (!hasExplicitFf && (out.first_frame_from_last_video === true || out.use_prev_last_frame === true)) {
@@ -1910,12 +1957,13 @@ async function resolveStandaloneMediaInputs(args) {
     out.first_frame = f.outAbs;
   }
 
-  const hasExplicitLf = (out.last_frame != null && str(out.last_frame).trim() !== '') ||
-    (out.lastFrame != null && str(out.lastFrame).trim() !== '');
-  if (out.last_frame != null && str(out.last_frame).trim()) {
+  out.last_frame = cleanOptionalString(out.last_frame);
+  out.lastFrame = cleanOptionalString(out.lastFrame);
+  const hasExplicitLf = !!(out.last_frame || out.lastFrame);
+  if (out.last_frame) {
     out.last_frame = await resolveImageOrVideoLastFrame(out.last_frame, { restore });
   }
-  if (out.lastFrame != null && str(out.lastFrame).trim()) {
+  if (out.lastFrame) {
     out.lastFrame = await resolveImageOrVideoLastFrame(out.lastFrame, { restore });
   }
   if (!hasExplicitLf && out.last_frame_from_last_video === true) {
@@ -1923,9 +1971,13 @@ async function resolveStandaloneMediaInputs(args) {
     out.last_frame = f.outAbs;
   }
 
-  const rawPose = out.pose_continuation_image ?? out.pose_image ?? out.pose_continuation;
-  if (rawPose != null && str(rawPose).trim()) {
+  const rawPose = cleanOptionalString(out.pose_continuation_image ?? out.pose_image ?? out.pose_continuation);
+  if (rawPose) {
     out.pose_continuation_image = await resolveImageOrVideoLastFrame(rawPose, { restore });
+    delete out.pose_image;
+    delete out.pose_continuation;
+  } else {
+    out.pose_continuation_image = '';
     delete out.pose_image;
     delete out.pose_continuation;
   }
@@ -1933,14 +1985,18 @@ async function resolveStandaloneMediaInputs(args) {
   if (Array.isArray(rawRefs)) {
     const resolved = [];
     for (const r of rawRefs) {
-      if (r != null && str(r).trim()) {
-        resolved.push(await resolveImageOrVideoLastFrame(r, { restore }));
+      const cleaned = cleanOptionalString(r);
+      if (cleaned) {
+        resolved.push(await resolveImageOrVideoLastFrame(cleaned, { restore }));
       }
     }
     out.reference_images = resolved;
     delete out.ref_images;
-  } else if (rawRefs != null && str(rawRefs).trim()) {
-    out.reference_images = [await resolveImageOrVideoLastFrame(rawRefs, { restore })];
+  } else if (cleanOptionalString(rawRefs)) {
+    out.reference_images = [await resolveImageOrVideoLastFrame(cleanOptionalString(rawRefs), { restore })];
+    delete out.ref_images;
+  } else {
+    out.reference_images = [];
     delete out.ref_images;
   }
   return out;
@@ -2095,11 +2151,19 @@ function sanitizeSingleBatchItemInput(rawArgs) {
   }
   clean.prompt = promptCheck;
 
+  if (clean.id !== undefined) clean.id = cleanOptionalString(clean.id);
+  if (clean.path !== undefined) clean.path = cleanOptionalString(clean.path);
+  if (clean.video !== undefined) clean.video = cleanOptionalString(clean.video);
+  if (clean.first_frame !== undefined) clean.first_frame = cleanOptionalRefValue(clean.first_frame);
+  if (clean.last_frame !== undefined) clean.last_frame = cleanOptionalRefValue(clean.last_frame);
+  if (clean.pose_continuation_image !== undefined) clean.pose_continuation_image = cleanOptionalRefValue(clean.pose_continuation_image);
+
   const refs = Array.isArray(clean.reference_images)
-    ? clean.reference_images.filter((r) => r !== undefined && r !== null && str(r).trim() !== '')
-    : (clean.reference_images !== undefined && clean.reference_images !== null && str(clean.reference_images).trim() !== ''
-        ? [clean.reference_images]
-        : []);
+    ? clean.reference_images.map((r) => cleanOptionalRefValue(r)).filter((r) => r !== '' && r !== null && r !== undefined)
+    : (() => {
+        const one = cleanOptionalRefValue(clean.reference_images);
+        return one !== '' && one !== null && one !== undefined ? [one] : [];
+      })();
   if (refs.length) clean.reference_images = refs;
   else delete clean.reference_images;
 
@@ -2260,7 +2324,9 @@ export function getVideoBatchStatus({ conversationId = null, scopeKey = null } =
     items: rows.map((r) => ({
       index: r.seq_index,
       status: r.status,
+      item_type: r.item?.item_type === 'long_video' ? 'long_video' : 'clip',
       id: r.item?.id || '',
+      ...(r.item?.item_type === 'long_video' ? { segment_count: Array.isArray(r.item?.segments) ? r.item.segments.length : 0 } : {}),
       output_path: r.output_path || null,
       upscaled_path: r.upscaled_path || null,
       error: r.error || null
@@ -2268,8 +2334,127 @@ export function getVideoBatchStatus({ conversationId = null, scopeKey = null } =
   };
 }
 
+/**
+ * Snapshot a validated long-video plan (config + segments) into this chat's
+ * isolated `video_batch_items` queue (append or insert at 1-based `index`).
+ */
+export async function enqueueLongVideoIntoBatch({
+  scopeKey = null,
+  config,
+  segments,
+  id = null,
+  index = null,
+  path: outPath = null,
+  first_frame = undefined,
+  first_frame_from_last_video = false,
+  last_frame = undefined,
+  last_frame_from_last_video = false,
+  restore_last_frame = true
+} = {}) {
+  const resolvedScopeKey = scopeKey || (await currentBatchScope()).scopeKey;
+  if (!config || typeof config !== 'object') {
+    throw new PolicyError('A valid long-video config is required to add to the video batch.');
+  }
+  if (!Array.isArray(segments) || !segments.length) {
+    throw new PolicyError('Long-video plan has 0 segments. Add at least 1 segment before adding it to the video batch.');
+  }
+  const hasInsertIndex = index !== undefined && index !== null && index !== '';
+  let rawIdx = null;
+  if (hasInsertIndex) {
+    if (findActiveBatchByScope(resolvedScopeKey)) {
+      throw new PolicyError('Cannot insert into the video batch while process_video_batch is actively running. Pause the batch first.');
+    }
+    rawIdx = Number(index);
+    if (!Number.isInteger(rawIdx) || rawIdx < 1) {
+      throw new PolicyError('"index" must be a positive 1-based integer (1, 2, 3, ...).');
+    }
+  }
+
+  const snapshotConfig = JSON.parse(JSON.stringify(config));
+  const snapshotSegments = JSON.parse(JSON.stringify(segments));
+
+  const overrideFf = first_frame !== undefined ? cleanOptionalRefValue(first_frame) : undefined;
+  const overrideLf = last_frame !== undefined ? cleanOptionalRefValue(last_frame) : undefined;
+  if (overrideFf !== undefined && overrideFf !== '') snapshotConfig.first_frame = overrideFf;
+  if (overrideLf !== undefined && overrideLf !== '') snapshotConfig.last_frame = overrideLf;
+
+  const totals = validateLongVideoPlanTotals(snapshotConfig, snapshotSegments);
+  resolveVideoLoras(snapshotConfig.loras);
+
+  const cleanId = cleanOptionalString(id);
+  const cleanOutPath = cleanOptionalString(outPath);
+  const itemPayload = {
+    item_type: 'long_video',
+    id: cleanId || '',
+    title: cleanOptionalString(snapshotConfig.title),
+    path: cleanOutPath || cleanOptionalString(snapshotConfig.path),
+    first_frame_from_last_video: first_frame_from_last_video === true,
+    last_frame_from_last_video: last_frame_from_last_video === true,
+    restore_last_frame: restore_last_frame !== false,
+    config: snapshotConfig,
+    segments: snapshotSegments
+  };
+
+  ensureVideoBatchTable();
+  const tx = db.transaction(() => {
+    const count = db.prepare('SELECT COUNT(*) AS c FROM video_batch_items WHERE scope_key = ?').get(resolvedScopeKey)?.c || 0;
+    if (count >= 50) throw new PolicyError('At most 50 items are allowed in a chat video batch queue.');
+    let targetIndex = count + 1;
+    if (rawIdx !== null) {
+      if (rawIdx > count + 1) {
+        throw new PolicyError(`"index" ${rawIdx} is out of range (valid insert range is 1..${count + 1}).`);
+      }
+      db.prepare(
+        "UPDATE video_batch_items SET seq_index = seq_index + 1, updated_at = datetime('now') WHERE scope_key = ? AND seq_index >= ?"
+      ).run(resolvedScopeKey, rawIdx);
+      targetIndex = rawIdx;
+    }
+    db.prepare(
+      'INSERT INTO video_batch_items (scope_key, seq_index, status, item_json) VALUES (?, ?, ?, ?)'
+    ).run(resolvedScopeKey, targetIndex, 'pending', JSON.stringify(itemPayload));
+    return targetIndex;
+  });
+  const seqIndex = tx();
+  const rows = listVideoBatchRows(resolvedScopeKey);
+  const addedRow = rows.find((r) => r.seq_index === seqIndex);
+  return { seqIndex, rows, addedRow, totals, inserted: rawIdx !== null };
+}
+
 function summarizeBatchItemLine(row) {
   const it = row.item || {};
+  if (it.item_type === 'long_video') {
+    const cfg = it.config || {};
+    const segs = Array.isArray(it.segments) ? it.segments : [];
+    const totalSec = Number(segs.reduce((a, s) => a + (Number(s?.seconds) || 5), 0).toFixed(2));
+    const bits = ['[LONG VIDEO]'];
+    if (it.id) bits.push(`[${it.id}]`);
+    if (it.title || cfg.title) bits.push(`"${it.title || cfg.title}"`);
+    if (cfg.size) bits.push(cfg.size);
+    bits.push(`${segs.length} seg(s) · ${totalSec}s`);
+    if (cfg.steps != null) bits.push(`${cfg.steps} steps`);
+    if (cfg.cfg_scale != null) bits.push(`CFG ${cfg.cfg_scale}`);
+    bits.push(cfg.audio_continuation === false ? 'audio_cont:OFF' : `audio_cont:ON(${cfg.overlap_frames ?? 17}f)`);
+    if (cfg.ace_music?.enabled) bits.push('ACE-Music:ON');
+    if (cfg.driving_audio) bits.push(`driving_audio:${cfg.driving_audio}`);
+    if (cfg.first_frame != null && str(cfg.first_frame).trim()) {
+      bits.push(`first:${cfg.first_frame}`);
+    } else if (it.first_frame_from_last_video) {
+      bits.push('first:last_video_last_frame');
+    }
+    if (cfg.last_frame != null && str(cfg.last_frame).trim()) {
+      bits.push(`last:${cfg.last_frame}`);
+    } else if (it.last_frame_from_last_video) {
+      bits.push('last:last_video_last_frame');
+    }
+    if (row.output_path) bits.push(`out:${row.output_path}`);
+    if (row.upscaled_path) bits.push(`upscaled:${row.upscaled_path}`);
+    if (row.error) bits.push(`err:${row.error.slice(0, 120)}`);
+    const segPreview = segs
+      .slice(0, 3)
+      .map((s, i) => `#${i + 1}(${s.seconds || 5}s${s.title ? ` ${s.title}` : ''})`)
+      .join(', ');
+    return `#${row.seq_index} (${row.status}) ${bits.join(' · ')}${segPreview ? `\n   segments: ${segPreview}${segs.length > 3 ? `, … (+${segs.length - 3} more)` : ''}` : ''}`;
+  }
   const bits = [];
   if (it.id) bits.push(`[${it.id}]`);
   if (it.size) bits.push(it.size);
@@ -2323,37 +2508,37 @@ export const videoTools = [
       'Generate an MP4 video (with optional native audio) using MiniMax H3 Ref2VA. Supports LoRAs, CFG scale, negative prompt, reference images, pose continuation image (image or video last frame), first frame, and last frame. ' +
       MINIMAX_H3_PROMPT_RULES + ' ' +
       'When using first_frame/last_frame/pose_continuation_image, describe the forward motion and audio continuing naturally from the reference/keyframe(s). ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults. ' +
       'Closes the LLM server to free GPU VRAM, runs MiniMax H3, saves the MP4 into the chat folder, and restarts the LLM server.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'Required MiniMax H3 Ref2VA 6-section prompt plain text: "subject_definitions:\\n...\\n\\nsummary:\\n...\\n\\nretention_analysis:\\n...\\n\\ndetailed_description:\\n...\\n\\noverall_soundscape:\\n...\\n\\nnon_diegetic_music:\\n...".' },
-        negative_prompt: { type: 'string', description: 'What to avoid (active when cfg_scale > 1.0).' },
+        negative_prompt: { type: ['string', 'null'], description: 'What to avoid (active when cfg_scale > 1.0; pass "" or null for none).' },
         size: { type: 'string', description: 'Output resolution "WIDTHxHEIGHT" at 24 fps (width & height must be multiples of 32 between 32 and 4096; e.g. "512x512" default, "1344x768", "320x576" for 320p vertical, "480x864" for 480p vertical, "768x1344" for 720p vertical, or "256x256" for dev).' },
         seconds: { type: 'number', description: 'Duration in seconds: 1, or 5 to 60.417 (default 5; >14.375s chains FL2VA segments).' },
-        steps: { type: 'number', description: 'Diffusion steps (integer 3-1001 for MiniMax H3; 1-100 for LTX-2.5).' },
-        cfg: { type: 'number', description: 'Classifier-free guidance scale (1.0-20.0; default 1.0 disables CFG; 3.0-3.5 reduces artifacts).' },
-        cfg_scale: { type: 'number', description: 'Alias for cfg (1.0-20.0; default 1.0 disables CFG).' },
-        preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'], description: 'MiniMax H3 sampling preset: "exact" (50 steps, 512x512, default), "exact-1344x768" (50 steps, 1344x768), "fast" (20 steps), "aggressive", or "dev" (5 steps, needs size="256x256" + output_format="ppm").' },
+        steps: { type: ['number', 'null'], description: 'Diffusion steps (integer 3-1001; default 35, or 8 with turbo=true; pass null for default).' },
+        cfg_scale: { type: 'number', description: 'Classifier-free guidance scale (1.0-20.0; default 1.0 disables CFG; 2.5-3.5 reduces artifacts).' },
         seed: { type: 'number', description: 'Non-negative integer RNG seed (default 42).' },
         decode_audio: { type: 'boolean', description: 'Whether to decode/include generated audio (default true; pass false for silent video).' },
         loras: LORA_SCHEMA,
-        reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8, PNG/JPEG/WebP, or a video path whose last frame is auto-extracted as lossless .png) for Ref2VA subject/character consistency.' },
-        pose_continuation_image: { type: 'string', description: 'Optional pose continuation reference: pass an image path OR a video path (auto-extracts its lossless .png last frame and attaches it as a reference image after reference_images).' },
-        first_frame: { type: 'string', description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the opening frame of the current video.' },
+        reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8, PNG/JPEG/WebP, or a video path whose last frame is auto-extracted as lossless .png) for Ref2VA subject/character consistency; pass [] for none.' },
+        pose_continuation_image: { type: ['string', 'null'], description: 'Optional pose continuation reference: pass an image path OR a video path (auto-extracts its lossless .png last frame and attaches it as a reference image after reference_images), or "" / null for none.' },
+        first_frame: { type: ['string', 'null'], description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png), or "" / null for none. Only anchors the opening frame of the current video.' },
         first_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Never sets last_frame.' },
-        last_frame: { type: 'string', description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
+        last_frame: { type: ['string', 'null'], description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png), or "" / null for none. Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
         last_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Separate from first_frame_from_last_video; never sets first_frame.' },
-        variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (FP8/INT8, default) or "s3" (Sulphur-3 INT8).' },
+        variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (Pruned BF16, default) or "s3" (Sulphur-3 INT8).' },
         ...GUFO_VIDEO_EXTRA_PROPS,
-        path: { type: 'string', description: 'Where to save the MP4, relative to the chat folder. Default: ai_videos/generated-video-<timestamp>.mp4.' }
+        path: { type: ['string', 'null'], description: 'Where to save the MP4, relative to the chat folder ("" or null for default ai_videos/generated-video-<timestamp>.mp4).' }
       },
-      required: ['prompt']
+      required: requiredParamNames(GENERATE_VIDEO_PARAM_SPECS)
     },
     async handler(args) {
+      assertRequiredVideoParams('generate_video', args, GENERATE_VIDEO_PARAM_SPECS);
       const prepared = await resolveStandaloneMediaInputs(args);
       const spec = buildVideoRequest(prepared);
-      const baseName = str(args.path).trim() || `ai_videos/generated-video-${stamp()}.mp4`;
+      const baseName = cleanOptionalString(args.path) || `ai_videos/generated-video-${stamp()}.mp4`;
       const rel = /\.mp4$/i.test(baseName) ? baseName : `${baseName}.mp4`;
       const out = await runVideoJob(spec, rel, 'generate_video');
       return `Generated video with MiniMax H3 Ref2VA (${spec.variant}):\n${out.rel} (${Math.round(out.bytes / 1024)} KB)\n` +
@@ -2367,38 +2552,38 @@ export const videoTools = [
       'Edit, restyle, or character-swap an existing video with MiniMax H3 Ref2VA (`reference_video_0`). ' +
       'Optionally pass reference_images (e.g. target character face), pose_continuation_image (image or video last frame), first_frame, last_frame, LoRAs (such as h3_character_swap_v1.5), and cfg_scale. ' +
       MINIMAX_H3_PROMPT_RULES + ' ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults. ' +
       'Closes the LLM server to free VRAM, saves the edited MP4 into the chat folder, and restarts the LLM server.',
     inputSchema: {
       type: 'object',
       properties: {
         video: { type: 'string', description: 'Path to the source video (MP4/WebM/MOV), relative to the chat folder or absolute.' },
         prompt: { type: 'string', description: 'Required MiniMax H3 Ref2VA 6-section edit prompt plain text: "subject_definitions:\\n...\\n\\nsummary:\\n...\\n\\nretention_analysis:\\n...\\n\\ndetailed_description:\\n...\\n\\noverall_soundscape:\\n...\\n\\nnon_diegetic_music:\\n...".' },
-        negative_prompt: { type: 'string', description: 'What to avoid (active when cfg_scale > 1.0).' },
-        reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8; or video path to extract last frame .png) for character swap or style reference.' },
-        pose_continuation_image: { type: 'string', description: 'Optional pose continuation reference: image path OR video path (auto-extracts its lossless .png last frame).' },
-        first_frame: { type: 'string', description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the opening frame of the current video.' },
+        negative_prompt: { type: ['string', 'null'], description: 'What to avoid (active when cfg_scale > 1.0; pass "" or null for none).' },
+        reference_images: { type: 'array', items: { type: 'string' }, description: 'Reference image paths (1-8; or video path to extract last frame .png) for character swap or style reference; pass [] for none.' },
+        pose_continuation_image: { type: ['string', 'null'], description: 'Optional pose continuation reference: image path OR video path (auto-extracts its lossless .png last frame), or "" / null for none.' },
+        first_frame: { type: ['string', 'null'], description: 'Optional starting (FIRST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png), or "" / null for none. Only anchors the opening frame of the current video.' },
         first_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s FIRST (opening) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Never sets last_frame.' },
-        last_frame: { type: 'string', description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png). Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
+        last_frame: { type: ['string', 'null'], description: 'Optional ending (LAST) keyframe path (image, or video whose last frame is auto-extracted as lossless .png), or "" / null for none. Only anchors the ending frame of the current video; do NOT use this for continuing from the previous video (use first_frame or first_frame_from_last_video instead).' },
         last_frame_from_last_video: { type: 'boolean', description: 'Set the CURRENT video\'s LAST (ending) frame by auto-extracting the last frame (lossless .png) of the last generated video in this chat folder. Separate from first_frame_from_last_video; never sets first_frame.' },
         loras: LORA_SCHEMA,
-        cfg: { type: 'number', description: 'CFG scale (1.0-20.0; default 1.0; character swap LoRA works best at 1.0).' },
-        cfg_scale: { type: 'number', description: 'Alias for cfg (1.0-20.0; default 1.0).' },
-        size: { type: 'string', description: 'Output resolution "WIDTHxHEIGHT" at 24 fps (width & height multiples of 32 between 32 and 4096; e.g. "512x512" default, "1344x768", "320x576" for 320p vertical, "480x864" for 480p vertical, or "256x256" for dev).' },
+        cfg_scale: { type: 'number', description: 'CFG scale (1.0-20.0; default 1.0; character swap LoRA works best at 1.0).' },
+        size: { type: 'string', description: 'Output resolution "WIDTHxHEIGHT" at 24 fps (width & height multiples of 32 between 32 and 4096; e.g. "512x512" default, "1344x768", "320x576" for 320p vertical, "480x864" for 480p vertical).' },
         seconds: { type: 'number', description: 'Output duration in seconds (1, or 5 to 60.417; default 5).' },
-        steps: { type: 'number', description: 'Diffusion steps (integer 3-1001 for MiniMax H3; 1-100 for LTX-2.5).' },
-        preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'], description: 'MiniMax H3 sampling preset (default: "exact").' },
-        seed: { type: 'number', description: 'Non-negative integer RNG seed.' },
+        steps: { type: ['number', 'null'], description: 'Diffusion steps (integer 3-1001; default 35, or 8 with turbo=true; pass null for default).' },
+        seed: { type: 'number', description: 'Non-negative integer RNG seed (default 42).' },
         decode_audio: { type: 'boolean', description: 'Whether to output audio (default true; pass false for silent).' },
         variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (default) or "s3".' },
         ...GUFO_VIDEO_EXTRA_PROPS,
-        path: { type: 'string', description: 'Where to save the edited MP4, relative to the chat folder. Default: ai_videos/edited-video-<timestamp>.mp4.' }
+        path: { type: ['string', 'null'], description: 'Where to save the edited MP4, relative to the chat folder ("" or null for default ai_videos/edited-video-<timestamp>.mp4).' }
       },
-      required: ['video', 'prompt']
+      required: requiredParamNames(EDIT_VIDEO_PARAM_SPECS)
     },
     async handler(args) {
+      assertRequiredVideoParams('edit_video', args, EDIT_VIDEO_PARAM_SPECS);
       const prepared = await resolveStandaloneMediaInputs(args);
       const spec = buildVideoRequest(prepared, { sourceVideoPath: args.video });
-      const baseName = str(args.path).trim() || `ai_videos/edited-video-${stamp()}.mp4`;
+      const baseName = cleanOptionalString(args.path) || `ai_videos/edited-video-${stamp()}.mp4`;
       const rel = /\.mp4$/i.test(baseName) ? baseName : `${baseName}.mp4`;
       const out = await runVideoJob(spec, rel, 'edit_video');
       return `Edited video with MiniMax H3 Ref2VA (${spec.variant}):\n${out.rel} (${Math.round(out.bytes / 1024)} KB)\n` +
@@ -2410,6 +2595,7 @@ export const videoTools = [
     destructive: true,
     description:
       'Upscale a video (2x or 4x) with SeedVR2 (3B or 7B checkpoint). ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults. ' +
       'Closes the LLM server to free VRAM, saves the upscaled MP4 into the chat folder, and restarts the LLM server.',
     inputSchema: {
       type: 'object',
@@ -2417,18 +2603,19 @@ export const videoTools = [
         video: { type: 'string', description: 'Path to the source video to upscale, relative to the chat folder or absolute.' },
         model: { type: 'string', enum: ['3b', '7b'], description: 'SeedVR2 model variant: "3b" (faster, default) or "7b" (more detail).' },
         scale: { type: 'number', enum: [2, 4], description: 'Upscale factor: 2 (default) or 4.' },
-        target_height: { type: 'number', description: 'Optional explicit output height in pixels.' },
-        steps: { type: 'number', description: 'Optional SeedVR2 diffusion steps (1-50).' },
-        seed: { type: 'number', description: 'Optional RNG seed.' },
-        path: { type: 'string', description: 'Optional output MP4 path relative to the chat folder.' }
+        target_height: { type: ['number', 'null'], description: 'Optional explicit output height in pixels (pass null to use scale).' },
+        steps: { type: ['number', 'null'], description: 'Optional SeedVR2 diffusion steps (1-50, or null for model default).' },
+        seed: { type: ['number', 'null'], description: 'Optional RNG seed (or null for default).' },
+        path: { type: ['string', 'null'], description: 'Optional output MP4 path relative to the chat folder (or "" / null for auto).' }
       },
-      required: ['video']
+      required: requiredParamNames(UPSCALE_VIDEO_PARAM_SPECS)
     },
     async handler(args) {
-      const srcPath = str(args.video).trim();
+      assertRequiredVideoParams('upscale_video', args, UPSCALE_VIDEO_PARAM_SPECS);
+      const srcPath = cleanOptionalString(args.video);
       if (!srcPath) throw new PolicyError('A source "video" path is required.');
       const srcAbs = resolvePath(srcPath, { mustExist: true });
-      const outPath = str(args.path).trim();
+      const outPath = cleanOptionalString(args.path);
       let outDir;
       let outRel;
       if (outPath) {
@@ -2511,15 +2698,20 @@ export const videoTools = [
       'Separate first/last frame controls: use `first_frame` or `first_frame_from_last_video: true` to set the CURRENT video\'s opening frame (auto-extracting the last generated video\'s last frame as lossless .png), and use `last_frame` or `last_frame_from_last_video: true` ONLY to set the CURRENT video\'s ending frame — never mix them up. ' +
       'Supports `pose_continuation_image` (image path, video path whose last frame is auto-extracted as lossless .png, or an earlier batch index like 1, "#1", "$ITEM_1_LAST_FRAME", "$PREV_LAST_FRAME"). ' +
       'Earlier batch items\' last frames can also be attached by 1-based serial index in `reference_images`, `first_frame`, `last_frame`, and `pose_continuation_image`. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call (pass null to inherit from process_video_batch where supported); omitting any parameter returns an error listing accepted values and defaults. ' +
       MINIMAX_H3_PROMPT_RULES,
     inputSchema: {
       type: 'object',
       properties: {
         ...SINGLE_BATCH_ITEM_PROPS
       },
-      required: ['prompt']
+      required: requiredParamNames(ADD_VIDEO_BATCH_PARAM_SPECS)
     },
     async handler(args) {
+      if (Array.isArray(args?.items)) {
+        throw new PolicyError('Add/insert accepts ONE video item per call (do not pass an "items" array). Add each clip one by one, then call process_video_batch.');
+      }
+      assertRequiredVideoParams('add_to_video_batch', args, ADD_VIDEO_BATCH_PARAM_SPECS);
       const { scopeKey } = await currentBatchScope();
       ensureVideoBatchTable();
       const clean = sanitizeSingleBatchItemInput(args);
@@ -2545,6 +2737,7 @@ export const videoTools = [
       'Insert ONE video clip item at a specific 1-based serial index (`index`, e.g. 1..N+1) in this chat\'s isolated video batch queue, shifting subsequent items down and updating their serial numbers. ' +
       'Separate first/last frame controls: use `first_frame` or `first_frame_from_last_video: true` for the CURRENT video\'s opening frame, and `last_frame` or `last_frame_from_last_video: true` ONLY for the CURRENT video\'s ending frame — never mix them up. ' +
       'Supports `pose_continuation_image` (image path, video path whose last frame is extracted as lossless .png, or earlier batch serial index) and index references in `reference_images`, `first_frame`, `last_frame`, and `pose_continuation_image`. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call (pass null to inherit from process_video_batch where supported); omitting any parameter returns an error listing accepted values and defaults. ' +
       MINIMAX_H3_PROMPT_RULES,
     inputSchema: {
       type: 'object',
@@ -2552,9 +2745,13 @@ export const videoTools = [
         index: { type: 'number', description: 'Required 1-based serial position to insert at (1 = beginning, up to queue_length + 1).' },
         ...SINGLE_BATCH_ITEM_PROPS
       },
-      required: ['index', 'prompt']
+      required: requiredParamNames(INSERT_VIDEO_BATCH_PARAM_SPECS)
     },
     async handler(args) {
+      if (Array.isArray(args?.items)) {
+        throw new PolicyError('Add/insert accepts ONE video item per call (do not pass an "items" array). Add each clip one by one, then call process_video_batch.');
+      }
+      assertRequiredVideoParams('insert_to_video_batch', args, INSERT_VIDEO_BATCH_PARAM_SPECS);
       const { scopeKey } = await currentBatchScope();
       if (findActiveBatchByScope(scopeKey)) {
         throw new PolicyError('Cannot insert into the video batch while process_video_batch is actively running. Pause the batch first.');
@@ -2587,10 +2784,110 @@ export const videoTools = [
     }
   },
   {
+    name: 'add_long_video_to_batch',
+    description:
+      'Snapshot this chat\'s initialized multi-segment long-video plan (built with `init_long_video` + `add_long_video_segment` / `insert_long_video_segment`) into this chat\'s video batch queue as one queued item (appended at the end, or inserted at 1-based `index`). ' +
+      'Allows queuing multiple long videos and/or mixing regular clips and long videos in a single `process_video_batch` run (including optional frame chaining from earlier batch items, SeedVR2 upscaling, and merging). ' +
+      'Set `clear_plan: true` to clear the draft long-video plan immediately after queuing so you can start building the next long video.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['string', 'null'], description: 'Optional batch item label (e.g. "act_1"; referenced later via $<id>_LAST_FRAME or $<id>_VIDEO).' },
+        index: { type: ['number', 'null'], description: 'Optional 1-based serial position to insert at (1..queue_length+1). Omit or pass null to append at the end.' },
+        path: { type: ['string', 'null'], description: 'Optional output MP4 path override for this batch item (defaults to plan path or ai_videos/batch-long-video-<timestamp>-<index>.mp4).' },
+        first_frame: {
+          oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+          description: 'Optional opening keyframe override for segment 1: image path, video path, or earlier batch serial index (e.g. 1, "#1", "$PREV_LAST_FRAME", "$<id>_LAST_FRAME").'
+        },
+        first_frame_from_last_video: { type: 'boolean', description: 'Set segment 1\'s opening frame by auto-extracting the last frame of the previous batch item (or last generated video for #1).' },
+        last_frame: {
+          oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+          description: 'Optional closing keyframe override for the final segment: image path, video path, or earlier batch serial index.'
+        },
+        last_frame_from_last_video: { type: 'boolean', description: 'Set the final segment\'s closing frame from the previous video\'s last frame.' },
+        restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames when chaining from previous videos (default true).' },
+        clear_plan: { type: 'boolean', description: 'If true, clear the draft long-video plan after snapshotting it into the batch queue (default false).' },
+        source: { type: 'string', enum: ['auto', 'minimax_video', 'video_agent'], description: 'Which long-video plan to snapshot: "auto" (default: minimax_video plan first, fallback to studio/project.json), "minimax_video", or "video_agent".' }
+      }
+    },
+    async handler(args = {}) {
+      const { scopeKey } = await currentBatchScope();
+      const sourcePref = str(args.source || 'auto').trim().toLowerCase();
+      if (!['auto', 'minimax_video', 'video_agent'].includes(sourcePref)) {
+        throw new PolicyError('source must be "auto", "minimax_video", or "video_agent".');
+      }
+
+      let pickedSource = null;
+      let planConfig = null;
+      let planSegments = null;
+      let agentProjectAbs = null;
+      let agentProject = null;
+
+      if (sourcePref === 'auto' || sourcePref === 'minimax_video') {
+        const mvPlan = loadLongVideoPlan(scopeKey);
+        if (mvPlan) {
+          pickedSource = 'minimax_video';
+          planConfig = mvPlan.config;
+          planSegments = mvPlan.segments.map((r) => r.segment);
+        }
+      }
+      if (!pickedSource && (sourcePref === 'auto' || sourcePref === 'video_agent')) {
+        try {
+          const pAbs = resolvePath('studio/project.json', { mustExist: true });
+          const proj = JSON.parse(fs.readFileSync(pAbs, 'utf8'));
+          if (proj?.long_video) {
+            pickedSource = 'video_agent';
+            planConfig = proj.long_video.config || {};
+            planSegments = Array.isArray(proj.long_video.segments) ? proj.long_video.segments : [];
+            agentProjectAbs = pAbs;
+            agentProject = proj;
+          }
+        } catch { /* no studio/project.json */ }
+      }
+
+      if (!pickedSource) {
+        throw new PolicyError(
+          'No long-video plan initialized for this chat. Call `init_long_video` and `add_long_video_segment` first before adding a long video to the video batch.'
+        );
+      }
+
+      const res = await enqueueLongVideoIntoBatch({
+        scopeKey,
+        config: planConfig,
+        segments: planSegments,
+        id: args.id,
+        index: args.index,
+        path: args.path,
+        first_frame: args.first_frame,
+        first_frame_from_last_video: args.first_frame_from_last_video === true,
+        last_frame: args.last_frame,
+        last_frame_from_last_video: args.last_frame_from_last_video === true,
+        restore_last_frame: args.restore_last_frame !== false
+      });
+
+      let clearedNote = '';
+      if (args.clear_plan === true) {
+        if (pickedSource === 'minimax_video') {
+          clearLongVideoPlan(scopeKey, { segmentsOnly: false });
+          clearedNote = ' (draft long-video plan cleared)';
+        } else if (pickedSource === 'video_agent' && agentProject && agentProjectAbs) {
+          agentProject.long_video = null;
+          agentProject.updated_at = new Date().toISOString();
+          fs.writeFileSync(agentProjectAbs, JSON.stringify(agentProject, null, 2), 'utf8');
+          clearedNote = ' (studio/project.json long_video cleared)';
+        }
+      }
+
+      const pending = res.rows.filter((r) => r.status !== 'done').length;
+      const verb = res.inserted ? 'Inserted' : 'Added';
+      return `${verb} long video (${res.totals.segment_count} segment(s), ~${res.totals.total_seconds}s) into video batch at #${res.seqIndex} (${res.rows.length} total, ${pending} pending)${clearedNote}:\n${summarizeBatchItemLine(res.addedRow)}`;
+    }
+  },
+  {
     name: 'view_video_batch',
     readOnly: true,
     description:
-      'View all queued/completed video batch items for this chat in 1-based serial index order (#1, #2, ...), showing status, parameters, frame/pose references, and generated clip paths.',
+      'View all queued/completed video batch items (both regular clips and queued long videos) for this chat in 1-based serial index order (#1, #2, ...), showing status, parameters, segment counts, frame/pose references, and generated clip paths.',
     inputSchema: { type: 'object', properties: {} },
     async handler() {
       const { scopeKey } = await currentBatchScope();
@@ -2661,47 +2958,43 @@ export const videoTools = [
     name: 'process_video_batch',
     destructive: true,
     description:
-      'Process this chat\'s isolated video batch queue (populated via `add_to_video_batch` / `insert_to_video_batch`) sequentially on ONE running MiniMax H3 gufo session, then optionally upscale each clip with SeedVR2 (`upscale: true`), and then optionally merge all clips into a single MP4 (`merge: true`, default). ' +
+      'Process this chat\'s isolated video batch queue (populated via `add_to_video_batch`, `insert_to_video_batch`, and/or `add_long_video_to_batch`) sequentially on ONE running MiniMax H3 gufo session (handling both single clips via `/v1/videos` and queued long videos via `/v1/long-videos`), then optionally upscale each output with SeedVR2 (`upscale: true`), and then optionally merge all outputs into a single MP4 (`merge: true`, default). ' +
       'Supports live terminal output and pausing either immediately (`Pause current`) or gracefully after the active clip finishes (`Pause after current`, letting gufo finish undisturbed and then restarting the LLM). ' +
-      'Already-completed items are skipped by default so paused batches resume seamlessly where they left off.',
+      'Already-completed items are skipped by default so paused batches resume seamlessly where they left off. ' +
+      'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
     inputSchema: {
       type: 'object',
       properties: {
         ...BATCH_UPSCALE_PROPS,
         merge: { type: 'boolean', description: 'Merge all generated/upscaled clips into one MP4 at the end (default: true).' },
-        merged_path: { type: 'string', description: 'Optional merged MP4 path. Default: ai_videos/merged-video-<timestamp>.mp4.' },
+        merged_path: { type: ['string', 'null'], description: 'Optional merged MP4 path ("" or null for default ai_videos/merged-video-<timestamp>.mp4).' },
         reencode: { type: 'boolean', description: 'Force H.264/AAC re-encoding on final merge (default false; auto-enabled when streams differ or FFV1 intermediates are used).' },
-        crf: { type: 'number', description: 'Optional CRF for final stitched MP4 compression (default 18).' },
-        intermediate_codec: { type: 'string', enum: ['none', 'crf10', 'ffv1'], description: 'Optional FFmpeg near-lossless/lossless intermediate export setting before frame extraction and final stitch ("crf10" = -crf 10 MP4, "ffv1" = -c:v ffv1 MKV); final merged MP4 is compressed to -crf 18 only after stitching.' },
+        crf: { type: 'number', description: 'CRF for final stitched MP4 compression (0..51, default 18).' },
+        intermediate_codec: { type: 'string', enum: ['none', 'crf10', 'ffv1'], description: 'Optional FFmpeg near-lossless/lossless intermediate export setting before frame extraction and final stitch ("none" default, "crf10" = -crf 10 MP4, "ffv1" = -c:v ffv1 MKV).' },
         reprocess_done: { type: 'boolean', description: 'If true, regenerate items already marked "done" instead of resuming only pending/failed items (default false).' },
         variant: { type: 'string', enum: ['original', 's3'], description: 'Ref2VA manifest variant: "original" (default) or "s3".' },
-        enable_teacache: { type: 'boolean', description: 'Default TeaCache toggle for queued items (default false).' },
-        high_quality: { type: 'boolean', description: 'Default high_quality toggle (vae_fp32 + ref_token_upscale + dense_attention) for queued items (default false).' },
-        vae_fp32: { type: 'boolean' },
-        ref_token_upscale: { type: 'boolean' },
-        dense_attention: { type: 'boolean' },
-        size: { type: 'string', description: 'Default WIDTHxHEIGHT for queued items that did not specify size.' },
-        resolution: { type: 'string', description: 'Alias for batch default size.' },
-        seconds: { type: 'number', description: 'Default duration in seconds for queued items that did not specify seconds.' },
-        duration: { type: 'number', description: 'Alias for batch default seconds.' },
-        steps: { type: 'number', description: 'Default diffusion steps for queued items.' },
-        cfg: { type: 'number', description: 'Default CFG scale for queued items (1.0..20.0).' },
-        cfg_scale: { type: 'number', description: 'Alias for batch default cfg.' },
-        negative_prompt: { type: 'string', description: 'Default negative prompt for queued items.' },
-        reference_images: { type: 'array', items: { type: 'string' }, description: 'Default reference image paths inherited by queued items unless overridden.' },
+        enable_teacache: { type: 'boolean', description: 'Default TeaCache toggle for queued items (default true).' },
+        vae_fp32: { type: 'boolean', description: 'Force slow FP32 3D VAE Decoder (default false).' },
+        ref_token_upscale: { type: 'boolean', description: 'Preserve high-res reference latents (default false).' },
+        dense_attention: { type: 'boolean', description: 'Force dense attention every step (default false).' },
+        size: { type: 'string', description: 'Default WIDTHxHEIGHT for queued items whose size is null.' },
+        seconds: { type: 'number', description: 'Default duration in seconds for queued items whose seconds is null.' },
+        steps: { type: ['number', 'null'], description: 'Default diffusion steps for queued items (default 35).' },
+        cfg_scale: { type: 'number', description: 'Default CFG scale for queued items (1.0..20.0, default 1.0).' },
+        negative_prompt: { type: ['string', 'null'], description: 'Default negative prompt for queued items ("" or null for none).' },
+        reference_images: { type: 'array', items: { type: 'string' }, description: 'Default reference image paths inherited by queued items unless overridden ([] for none).' },
         loras: LORA_SCHEMA,
-        preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'] },
-        seed: { type: 'number' },
-        decode_audio: { type: 'boolean' },
-        face_refine: { type: 'boolean' },
-        hf_detail_boost: { type: 'number' },
-        lock_resolution: { type: 'boolean' },
-        frames: { type: 'number' },
-        restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames against chain root (default true).' },
-        disable_teacache: { type: 'boolean' }
-      }
+        seed: { type: 'number', description: 'Default non-negative integer RNG seed (default 42).' },
+        decode_audio: { type: 'boolean', description: 'Default audio decoding toggle (default true).' },
+        face_refine: { type: 'boolean', description: 'Default Face RoI refinement pass toggle (default false).' },
+        hf_detail_boost: { type: 'number', description: 'Default high-frequency detail boost (0.0..2.0, default 0.18).' },
+        lock_resolution: { type: 'boolean', description: 'Default cover-crop keyframes toggle (default false).' },
+        restore_last_frame: { type: 'boolean', description: 'Color-correct and deblock extracted last frames against chain root (default true).' }
+      },
+      required: requiredParamNames(PROCESS_VIDEO_BATCH_PARAM_SPECS)
     },
     async handler(args = {}) {
+      assertRequiredVideoParams('process_video_batch', args, PROCESS_VIDEO_BATCH_PARAM_SPECS);
       const { scopeKey, conversationId } = await currentBatchScope();
       if (findActiveBatchByScope(scopeKey)) {
         throw new PolicyError('A video batch is already processing for this chat.');
@@ -2734,27 +3027,51 @@ export const videoTools = [
       const shouldMerge = args.merge !== false;
       const batchInterCodec = normalizeIntermediateCodec(args.intermediate_codec);
       const batchStamp = stamp();
-      const variant = str(args.variant || rows[0]?.item?.variant).trim().toLowerCase() === 's3' ? 's3' : 'original';
+      const firstRowVariant = rows[0]?.item?.item_type === 'long_video' ? rows[0]?.item?.config?.variant : rows[0]?.item?.variant;
+      const variant = str(args.variant || firstRowVariant).trim().toLowerCase() === 's3' ? 's3' : 'original';
 
       if (shouldUpscale) assertUpscalerReady();
 
-      const resolvedEntries = rows.map((row) => ({
-        row,
-        merged: { ...sharedDefaults, ...normalizeVideoItemAliases(row.item) }
-      }));
+      const resolvedEntries = rows.map((row) => {
+        if (row.item?.item_type === 'long_video') {
+          return {
+            row,
+            isLongVideo: true,
+            merged: JSON.parse(JSON.stringify(row.item))
+          };
+        }
+        const normalizedItem = normalizeVideoItemAliases(row.item);
+        const merged = { ...sharedDefaults };
+        for (const [k, v] of Object.entries(normalizedItem)) {
+          if (v !== undefined && v !== null) merged[k] = v;
+        }
+        return { row, isLongVideo: false, merged };
+      });
 
-      // Validate LoRAs across items that need generation up front before touching the LLM server.
+      // Validate LoRAs & ACE-Music requirements across all items up front before touching the LLM server.
       const allLoraMap = new Map();
+      let needsAceMusic = false;
       for (const entry of resolvedEntries) {
-        const { cliArgs } = resolveVideoLoras(entry.merged.loras);
+        const rawLoras = entry.isLongVideo ? entry.merged.config?.loras : entry.merged.loras;
+        const isTurbo = entry.isLongVideo ? entry.merged.config?.turbo === true : entry.merged.turbo === true;
+        const { cliArgs } = resolveVideoLoras(rawLoras);
         for (const l of cliArgs) {
           const [name] = l.split('=');
           if (!allLoraMap.has(name)) allLoraMap.set(name, l);
         }
+        if (isTurbo && fs.existsSync(TURBO_LORA_DEFAULT_PATH)) {
+          const turboName = sanitizeLoraName(TURBO_LORA_DEFAULT_PATH);
+          if (!allLoraMap.has(turboName)) allLoraMap.set(turboName, `${turboName}=${TURBO_LORA_DEFAULT_PATH}`);
+        }
+        if (entry.isLongVideo && entry.merged.config?.ace_music?.enabled === true) {
+          const willRun = reprocessDone || entry.row.status !== 'done' || !entry.row.output_path;
+          if (willRun) needsAceMusic = true;
+        }
       }
       const allLoraArgs = [...allLoraMap.values()];
+      const musicModelDir = needsAceMusic ? resolveMusicModelDirForLongVideo() : null;
 
-      const mergedRelBase = str(args.merged_path).trim() || `ai_videos/merged-video-${batchStamp}.mp4`;
+      const mergedRelBase = cleanOptionalString(args.merged_path) || `ai_videos/merged-video-${batchStamp}.mp4`;
       const mergedRel = /\.mp4$/i.test(mergedRelBase) ? mergedRelBase : `${mergedRelBase}.mp4`;
 
       const reporter = await createProgressReporter('process_video_batch');
@@ -2764,6 +3081,7 @@ export const videoTools = [
         conversationId,
         scopeKey,
         isBatch: true,
+        apiPrefix: '/v1/videos',
         port: null,
         jobId: null,
         child: null,
@@ -2775,18 +3093,32 @@ export const videoTools = [
         reporter
       };
       activeVideoRuns.set(ctrlKey, ctrl);
+      const batchPrompts = [];
+      for (const { row, isLongVideo, merged } of resolvedEntries) {
+        if (isLongVideo) {
+          const lvCfg = merged.config || {};
+          const lvSegs = Array.isArray(merged.segments) ? merged.segments : [];
+          const { prompts: lvPrompts } = buildLongVideoPromptEntries(lvCfg, lvSegs);
+          const prefix = `Batch #${row.seq_index}${merged.id ? ` [${merged.id}]` : (lvCfg.title ? ` (${lvCfg.title})` : '')} · `;
+          for (const p of lvPrompts) {
+            batchPrompts.push({ ...p, label: `${prefix}${p.label}` });
+          }
+        } else {
+          batchPrompts.push({
+            kind: 'clip',
+            index: row.seq_index,
+            label: `Clip #${row.seq_index}${merged.id ? ` — ${merged.id}` : ''}`,
+            seconds: Number(merged.seconds) || 5,
+            prompt: str(merged.prompt),
+            negative_prompt: str(merged.negative_prompt)
+          });
+        }
+      }
       reporter.progress({
         phase: 'starting',
         progress: 2,
-        status: `Preparing batch (${resolvedEntries.length} clip(s))…`,
-        prompts: resolvedEntries.map(({ row, merged }) => ({
-          kind: 'clip',
-          index: row.seq_index,
-          label: `Clip #${row.seq_index}${merged.id ? ` — ${merged.id}` : ''}`,
-          seconds: Number(merged.seconds) || 5,
-          prompt: str(merged.prompt),
-          negative_prompt: str(merged.negative_prompt)
-        })),
+        status: `Preparing batch (${resolvedEntries.length} item(s))…`,
+        prompts: batchPrompts,
         prompt_meta: {
           mode: 'video_batch',
           segment_count: resolvedEntries.length
@@ -2938,21 +3270,21 @@ export const videoTools = [
               let child = null;
               let port = null;
               try {
-                const started = await startVideoServer({ variant, loraArgs: allLoraArgs, reporter: startupReporter });
+                const started = await startVideoServer({ variant, loraArgs: allLoraArgs, musicModelDir, reporter: startupReporter });
                 child = started.child;
                 port = started.port;
                 ctrl.child = child;
                 ctrl.port = port;
 
                 for (let idx = 0; idx < resolvedEntries.length; idx++) {
-                  const { row, merged } = resolvedEntries[idx];
+                  const { row, isLongVideo, merged } = resolvedEntries[idx];
                   const seq = row.seq_index;
                   if (completedThisRun.has(seq) || (!reprocessDone && clipBySeq.has(seq))) continue;
                   if (reporter.signal?.aborted) throw makeAbortError();
 
                   if (ctrl.pauseMode === 'now') {
                     ctrl.pauseState = 'paused_gufo';
-                    reporter.log(`[video-batch] Paused before clip #${seq}. Waiting for Resume…`);
+                    reporter.log(`[video-batch] Paused before ${isLongVideo ? 'long video' : 'clip'} #${seq}. Waiting for Resume…`);
                     reporter.progress({
                       phase: 'paused',
                       progress: Math.round((completedThisRun.size / Math.max(1, resolvedEntries.length)) * 88),
@@ -2960,126 +3292,256 @@ export const videoTools = [
                       total: resolvedEntries.length,
                       pause_mode: 'now',
                       pause_state: 'paused_gufo',
-                      status: `Paused before clip #${seq} — click Resume to continue`
+                      status: `Paused before ${isLongVideo ? 'long video' : 'clip'} #${seq} — click Resume to continue`
                     });
                     await waitForResume(ctrl, reporter.signal, child);
                     ctrl.pauseState = 'running';
                   }
 
-                  const item = { ...merged };
+                  const item = isLongVideo ? JSON.parse(JSON.stringify(merged)) : { ...merged };
                   const clipId = str(item.id).trim();
                   const restoreLast = item.restore_last_frame !== false;
                   let chainedFromClipAbs = null;
 
                   updateRowStatus.run('running', null, null, null, row.id);
                   try {
-                    if ((item.first_frame_from_last_video || item.use_prev_last_frame) && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
-                      if (seq > 1) {
-                        item.first_frame = '$PREV_LAST_FRAME';
-                      } else {
-                        const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                        reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
-                        item.first_frame = f.outAbs;
-                      }
-                    }
-                    if (item.last_frame_from_last_video && (item.last_frame === undefined || item.last_frame === null || str(item.last_frame).trim() === '')) {
-                      if (seq > 1) {
-                        item.last_frame = '$PREV_LAST_FRAME';
-                      } else {
-                        const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
-                        reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
-                        item.last_frame = f.outAbs;
-                      }
-                    }
-                    if (item.use_prev_pose_continuation && (item.pose_continuation_image === undefined || item.pose_continuation_image === null || str(item.pose_continuation_image).trim() === '')) {
-                      item.pose_continuation_image = '$PREV_LAST_FRAME';
-                    }
+                    const safeId = clipId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+                    let clipRel;
+                    let clipAbs;
+                    let jobId;
+                    let bytes;
+                    let itemFirstFrameResolved = '';
 
-                    if (item.first_frame !== undefined && item.first_frame !== null && str(item.first_frame).trim() !== '') {
-                      item.first_frame = await resolveBatchMediaValue(item.first_frame, seq, {
-                        restoreLast,
-                        onLastFrameChain: (srcAbs) => { chainedFromClipAbs = srcAbs; }
-                      });
-                    } else {
-                      delete item.first_frame;
-                    }
+                    if (isLongVideo) {
+                      const lvCfg = { ...(item.config || {}) };
+                      const lvSegs = (Array.isArray(item.segments) ? item.segments : []).map((s) => ({ ...s }));
 
-                    if (item.last_frame !== undefined && item.last_frame !== null && str(item.last_frame).trim() !== '') {
-                      item.last_frame = await resolveBatchMediaValue(item.last_frame, seq, { restoreLast });
-                    } else {
-                      delete item.last_frame;
-                    }
-
-                    if (item.pose_continuation_image !== undefined && item.pose_continuation_image !== null && str(item.pose_continuation_image).trim() !== '') {
-                      item.pose_continuation_image = await resolveBatchMediaValue(item.pose_continuation_image, seq, {
-                        restoreLast,
-                        onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
-                      });
-                    } else {
-                      delete item.pose_continuation_image;
-                    }
-
-                    if (item.video !== undefined && item.video !== null && str(item.video).trim() !== '') {
-                      item.video = await resolveBatchMediaValue(item.video, seq, { expectVideo: true, restoreLast });
-                    } else {
-                      delete item.video;
-                    }
-
-                    if (Array.isArray(item.reference_images)) {
-                      const resolvedRefs = [];
-                      for (const r of item.reference_images) {
-                        if (r !== undefined && r !== null && str(r).trim() !== '') {
-                          resolvedRefs.push(await resolveBatchMediaValue(r, seq, {
-                            restoreLast,
-                            onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
-                          }));
+                      if (item.first_frame_from_last_video && (lvCfg.first_frame === undefined || lvCfg.first_frame === null || str(lvCfg.first_frame).trim() === '')) {
+                        if (seq > 1) {
+                          lvCfg.first_frame = '$PREV_LAST_FRAME';
+                        } else {
+                          const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to long-video first_frame)`);
+                          lvCfg.first_frame = f.outAbs;
                         }
                       }
-                      item.reference_images = resolvedRefs;
-                    }
-
-                    const reqSpec = buildVideoRequest(item, item.video !== undefined ? { sourceVideoPath: item.video } : {});
-                    const safeId = clipId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
-                    let clipBase = str(item.path).trim() || (safeId ? `ai_videos/${safeId}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`);
-                    if (!str(item.path).trim() && usedRelPaths.has(clipBase.toLowerCase())) {
-                      clipBase = safeId ? `ai_videos/${safeId}-${seq}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`;
-                    }
-                    usedRelPaths.add(clipBase.toLowerCase());
-                    const clipRel = /\.mp4$/i.test(clipBase) ? clipBase : `${clipBase}.mp4`;
-                    const clipAbs = resolvePath(clipRel, { mustExist: false });
-                    fs.mkdirSync(path.dirname(clipAbs), { recursive: true });
-
-                    const itemReporter = {
-                      signal: reporter.signal,
-                      log: (line) => reporter.log(line),
-                      progress(info = {}) {
-                        const itemPct = Number(info.progress) || 0;
-                        const doneBefore = resolvedEntries.slice(0, idx).length;
-                        const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
-                        const baseStatus = `Clip #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''}: ${info.status || 'Running'}`;
-                        ctrl.lastClipStatus = baseStatus;
-                        const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
-                        const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
-                        const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
-                        reporter.progress({
-                          ...info,
-                          progress: overall,
-                          step: seq,
-                          total: resolvedEntries.length,
-                          pause_mode: pMode,
-                          pause_state: pState,
-                          status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
-                        });
+                      if (item.last_frame_from_last_video && (lvCfg.last_frame === undefined || lvCfg.last_frame === null || str(lvCfg.last_frame).trim() === '')) {
+                        if (seq > 1) {
+                          lvCfg.last_frame = '$PREV_LAST_FRAME';
+                        } else {
+                          const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to long-video last_frame)`);
+                          lvCfg.last_frame = f.outAbs;
+                        }
                       }
-                    };
 
-                    if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
-                    reporter.log(`[video-batch] Starting clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} -> ${clipRel}`);
-                    const jobId = await submitVideoJob(port, reqSpec, itemReporter);
-                    ctrl.jobId = jobId;
-                    await pollVideoJob(port, jobId, child, itemReporter, ctrl);
-                    ctrl.jobId = null;
-                    const bytes = await downloadVideoContent(port, jobId, clipAbs, itemReporter);
+                      if (lvCfg.first_frame !== undefined && lvCfg.first_frame !== null && str(lvCfg.first_frame).trim() !== '') {
+                        lvCfg.first_frame = await resolveBatchMediaValue(lvCfg.first_frame, seq, {
+                          restoreLast,
+                          onLastFrameChain: (srcAbs) => { chainedFromClipAbs = srcAbs; }
+                        });
+                      } else {
+                        lvCfg.first_frame = '';
+                      }
+                      itemFirstFrameResolved = lvCfg.first_frame || '';
+
+                      if (lvCfg.last_frame !== undefined && lvCfg.last_frame !== null && str(lvCfg.last_frame).trim() !== '') {
+                        lvCfg.last_frame = await resolveBatchMediaValue(lvCfg.last_frame, seq, { restoreLast });
+                      } else {
+                        lvCfg.last_frame = '';
+                      }
+
+                      if (Array.isArray(lvCfg.reference_images)) {
+                        const resolvedRefs = [];
+                        for (const r of lvCfg.reference_images) {
+                          if (r !== undefined && r !== null && str(r).trim() !== '') {
+                            resolvedRefs.push(await resolveBatchMediaValue(r, seq, {
+                              restoreLast,
+                              onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                            }));
+                          }
+                        }
+                        lvCfg.reference_images = resolvedRefs;
+                      }
+
+                      for (const seg of lvSegs) {
+                        if (seg.first_frame !== undefined && seg.first_frame !== null && str(seg.first_frame).trim() !== '') {
+                          seg.first_frame = await resolveBatchMediaValue(seg.first_frame, seq, {
+                            restoreLast,
+                            onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                          });
+                        }
+                        if (seg.last_frame !== undefined && seg.last_frame !== null && str(seg.last_frame).trim() !== '') {
+                          seg.last_frame = await resolveBatchMediaValue(seg.last_frame, seq, { restoreLast });
+                        }
+                        if (Array.isArray(seg.reference_images)) {
+                          const resolvedSegRefs = [];
+                          for (const r of seg.reference_images) {
+                            if (r !== undefined && r !== null && str(r).trim() !== '') {
+                              resolvedSegRefs.push(await resolveBatchMediaValue(r, seq, {
+                                restoreLast,
+                                onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                              }));
+                            }
+                          }
+                          seg.reference_images = resolvedSegRefs;
+                        }
+                      }
+
+                      const lvReqSpec = buildLongVideoRequest(lvCfg, lvSegs, { resolveVideoLoras });
+                      const explicitPath = cleanOptionalString(item.path) || cleanOptionalString(lvCfg.path);
+                      let clipBase = explicitPath || (safeId ? `ai_videos/${safeId}-${batchStamp}.mp4` : `ai_videos/batch-long-video-${batchStamp}-${seq}.mp4`);
+                      if (!explicitPath && usedRelPaths.has(clipBase.toLowerCase())) {
+                        clipBase = safeId ? `ai_videos/${safeId}-${seq}-${batchStamp}.mp4` : `ai_videos/batch-long-video-${batchStamp}-${seq}.mp4`;
+                      }
+                      usedRelPaths.add(clipBase.toLowerCase());
+                      clipRel = /\.mp4$/i.test(clipBase) ? clipBase : `${clipBase}.mp4`;
+                      clipAbs = resolvePath(clipRel, { mustExist: false });
+                      fs.mkdirSync(path.dirname(clipAbs), { recursive: true });
+
+                      const itemReporter = {
+                        signal: reporter.signal,
+                        log: (line) => reporter.log(line),
+                        progress(info = {}) {
+                          const itemPct = Number(info.progress) || 0;
+                          const doneBefore = resolvedEntries.slice(0, idx).length;
+                          const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
+                          const baseStatus = `Long Video #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''} (${lvSegs.length} segs): ${info.status || 'Running'}`;
+                          ctrl.lastClipStatus = baseStatus;
+                          const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current item' : '';
+                          const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
+                          const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
+                          reporter.progress({
+                            ...info,
+                            progress: overall,
+                            step: seq,
+                            total: resolvedEntries.length,
+                            pause_mode: pMode,
+                            pause_state: pState,
+                            status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
+                          });
+                        }
+                      };
+
+                      if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
+                      ctrl.apiPrefix = '/v1/long-videos';
+                      reporter.log(`[video-batch] Starting long video #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} (${lvSegs.length} seg(s), ~${lvReqSpec.totals.total_seconds}s) -> ${clipRel}`);
+                      const lvJob = await submitLongVideoJob(port, lvReqSpec, itemReporter);
+                      jobId = lvJob.id;
+                      ctrl.jobId = jobId;
+                      await pollLongVideoJob(port, jobId, child, itemReporter, ctrl, waitForResume);
+                      ctrl.jobId = null;
+                      bytes = await downloadLongVideoContent(port, jobId, clipAbs, itemReporter);
+                    } else {
+                      if ((item.first_frame_from_last_video || item.use_prev_last_frame) && (item.first_frame === undefined || item.first_frame === null || str(item.first_frame).trim() === '')) {
+                        if (seq > 1) {
+                          item.first_frame = '$PREV_LAST_FRAME';
+                        } else {
+                          const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to first_frame)`);
+                          item.first_frame = f.outAbs;
+                        }
+                      }
+                      if (item.last_frame_from_last_video && (item.last_frame === undefined || item.last_frame === null || str(item.last_frame).trim() === '')) {
+                        if (seq > 1) {
+                          item.last_frame = '$PREV_LAST_FRAME';
+                        } else {
+                          const f = await extractVideoFrame({ video: undefined, which: 'last', restore: restoreLast });
+                          reporter.log(`[video-batch] Extracted last frame from previous video ${f.srcRel} -> ${f.outRel} (bound to last_frame)`);
+                          item.last_frame = f.outAbs;
+                        }
+                      }
+                      if (item.use_prev_pose_continuation && (item.pose_continuation_image === undefined || item.pose_continuation_image === null || str(item.pose_continuation_image).trim() === '')) {
+                        item.pose_continuation_image = '$PREV_LAST_FRAME';
+                      }
+
+                      if (item.first_frame !== undefined && item.first_frame !== null && str(item.first_frame).trim() !== '') {
+                        item.first_frame = await resolveBatchMediaValue(item.first_frame, seq, {
+                          restoreLast,
+                          onLastFrameChain: (srcAbs) => { chainedFromClipAbs = srcAbs; }
+                        });
+                      } else {
+                        delete item.first_frame;
+                      }
+                      itemFirstFrameResolved = item.first_frame || '';
+
+                      if (item.last_frame !== undefined && item.last_frame !== null && str(item.last_frame).trim() !== '') {
+                        item.last_frame = await resolveBatchMediaValue(item.last_frame, seq, { restoreLast });
+                      } else {
+                        delete item.last_frame;
+                      }
+
+                      if (item.pose_continuation_image !== undefined && item.pose_continuation_image !== null && str(item.pose_continuation_image).trim() !== '') {
+                        item.pose_continuation_image = await resolveBatchMediaValue(item.pose_continuation_image, seq, {
+                          restoreLast,
+                          onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                        });
+                      } else {
+                        delete item.pose_continuation_image;
+                      }
+
+                      if (item.video !== undefined && item.video !== null && str(item.video).trim() !== '') {
+                        item.video = await resolveBatchMediaValue(item.video, seq, { expectVideo: true, restoreLast });
+                      } else {
+                        delete item.video;
+                      }
+
+                      if (Array.isArray(item.reference_images)) {
+                        const resolvedRefs = [];
+                        for (const r of item.reference_images) {
+                          if (r !== undefined && r !== null && str(r).trim() !== '') {
+                            resolvedRefs.push(await resolveBatchMediaValue(r, seq, {
+                              restoreLast,
+                              onLastFrameChain: (srcAbs) => { if (!chainedFromClipAbs) chainedFromClipAbs = srcAbs; }
+                            }));
+                          }
+                        }
+                        item.reference_images = resolvedRefs;
+                      }
+
+                      const reqSpec = buildVideoRequest(item, item.video !== undefined ? { sourceVideoPath: item.video } : {});
+                      let clipBase = str(item.path).trim() || (safeId ? `ai_videos/${safeId}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`);
+                      if (!str(item.path).trim() && usedRelPaths.has(clipBase.toLowerCase())) {
+                        clipBase = safeId ? `ai_videos/${safeId}-${seq}-${batchStamp}.mp4` : `ai_videos/batch-video-${batchStamp}-${seq}.mp4`;
+                      }
+                      usedRelPaths.add(clipBase.toLowerCase());
+                      clipRel = /\.mp4$/i.test(clipBase) ? clipBase : `${clipBase}.mp4`;
+                      clipAbs = resolvePath(clipRel, { mustExist: false });
+                      fs.mkdirSync(path.dirname(clipAbs), { recursive: true });
+
+                      const itemReporter = {
+                        signal: reporter.signal,
+                        log: (line) => reporter.log(line),
+                        progress(info = {}) {
+                          const itemPct = Number(info.progress) || 0;
+                          const doneBefore = resolvedEntries.slice(0, idx).length;
+                          const overall = Math.min(88, Math.round(10 + ((doneBefore + itemPct / 100) / resolvedEntries.length) * 78));
+                          const baseStatus = `Clip #${seq}/${resolvedEntries.length}${clipId ? ` (${clipId})` : ''}: ${info.status || 'Running'}`;
+                          ctrl.lastClipStatus = baseStatus;
+                          const suffix = ctrl.pauseMode === 'after_current' ? ' · Pausing after current clip' : '';
+                          const pMode = info.pause_mode !== undefined ? info.pause_mode : ctrl.pauseMode;
+                          const pState = info.pause_state !== undefined ? info.pause_state : ctrl.pauseState;
+                          reporter.progress({
+                            ...info,
+                            progress: overall,
+                            step: seq,
+                            total: resolvedEntries.length,
+                            pause_mode: pMode,
+                            pause_state: pState,
+                            status: info.phase === 'paused' || info.phase === 'resuming' ? info.status : `${baseStatus}${suffix}`
+                          });
+                        }
+                      };
+
+                      if (ctrl.pauseState === 'resuming') ctrl.pauseState = 'running';
+                      ctrl.apiPrefix = '/v1/videos';
+                      reporter.log(`[video-batch] Starting clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} -> ${clipRel}`);
+                      jobId = await submitVideoJob(port, reqSpec, itemReporter);
+                      ctrl.jobId = jobId;
+                      await pollVideoJob(port, jobId, child, itemReporter, ctrl);
+                      ctrl.jobId = null;
+                      bytes = await downloadVideoContent(port, jobId, clipAbs, itemReporter);
+                    }
 
                     let workAbs = clipAbs;
                     if (batchInterCodec !== 'none') {
@@ -3096,22 +3558,22 @@ export const videoTools = [
                       if (shouldMerge && path.resolve(exported.abs) !== path.resolve(clipAbs)) {
                         batchIntermTemps.push(exported.abs);
                       }
-                      reporter.log(`[video-batch] Exported ${batchInterCodec} intermediate for clip #${seq} -> ${exported.rel}`);
+                      reporter.log(`[video-batch] Exported ${batchInterCodec} intermediate for item #${seq} -> ${exported.rel}`);
                     }
 
                     recordLastVideo(clipAbs);
                     if (chainedFromClipAbs && chainMetaByClip.has(chainedFromClipAbs)) {
                       chainMetaByClip.set(workAbs, chainMetaByClip.get(chainedFromClipAbs));
                     } else {
-                      const initAnchorAbs = item.first_frame ? resolvePath(item.first_frame, { mustExist: true }) : null;
+                      const initAnchorAbs = itemFirstFrameResolved ? resolvePath(itemFirstFrameResolved, { mustExist: true }) : null;
                       chainMetaByClip.set(workAbs, { rootClipAbs: workAbs, rootFirstFrameAbs: initAnchorAbs });
                     }
-                    const savedClip = { seq, id: clipId, abs: clipAbs, workAbs, rel: clipRel, bytes, jobId, upscaled: null };
+                    const savedClip = { seq, id: clipId, isLongVideo, abs: clipAbs, workAbs, rel: clipRel, bytes, jobId, upscaled: null };
                     clipBySeq.set(seq, savedClip);
                     completedThisRun.add(seq);
                     newlyGeneratedSeqs.push(seq);
                     updateRowStatus.run('done', clipRel, null, null, row.id);
-                    reporter.log(`[video-batch] Clip #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} saved (${Math.round(bytes / 1024)} KB)`);
+                    reporter.log(`[video-batch] ${isLongVideo ? 'Long video' : 'Clip'} #${seq}/${resolvedEntries.length}${clipId ? ` [${clipId}]` : ''} saved (${Math.round(bytes / 1024)} KB)`);
 
                     const hasMorePending = resolvedEntries.slice(idx + 1).some(
                       ({ row: r }) => !completedThisRun.has(r.seq_index) && (reprocessDone || !clipBySeq.has(r.seq_index))

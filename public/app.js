@@ -219,7 +219,7 @@ function initTheme() {
 }
 
 /* ───────────────────────── Data loading ───────────────────────── */
-async function loadSettings() {
+async function loadSettings(opts = {}) {
   state.settings = await api('/settings');
   const s = state.settings;
   $('#set-api_base_url').value = s.api_base_url || '';
@@ -252,9 +252,11 @@ async function loadSettings() {
   if (reg) reg.checked = String(s.allow_registration || '0') === '1';
   if (s.models) fillModelOptions(s.models);
   applyAdminUi();
-  if (state.currentUser?.is_admin) renderAllUsersLists();
-  refreshHealth();
-  refreshAppServerInfo();
+  if (!opts.deferPassive) {
+    if (state.currentUser?.is_admin) renderAllUsersLists();
+    refreshHealth();
+    refreshAppServerInfo();
+  }
 }
 
 function fillModelOptions(models) {
@@ -1413,6 +1415,7 @@ function renderMessages(preserveScroll = false) {
   if (run && run.conversationId === state.currentId && run.node) {
     box.append(run.node);
   }
+  observeLazyMedia(box);
   if (preserveScroll) {
     const newScrollHeight = box.scrollHeight;
     box.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
@@ -1427,15 +1430,55 @@ function isIntermediateToolTurn(m) {
 }
 
 /**
+ * Lazily upgrade `<video>` / `<audio>` elements from `preload="none"` to
+ * `preload="metadata"` only when they are visible (not inside a closed
+ * `<details>`) and scrolled near the viewport. Prevents chats with 10-30
+ * video/audio chips from saturating HTTP/1.1 sockets on page reload.
+ */
+let mediaPreloadObserver = null;
+function ensureMediaPreloadObserver() {
+  if (mediaPreloadObserver || typeof IntersectionObserver !== 'function') return mediaPreloadObserver;
+  const root = $('#messages') || null;
+  mediaPreloadObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const media = entry.target;
+      const closedDetails = media.closest('details:not([open])');
+      if (closedDetails) continue;
+      if (media.preload === 'none') {
+        media.preload = 'metadata';
+      }
+      mediaPreloadObserver.unobserve(media);
+    }
+  }, { root, rootMargin: '250px 0px' });
+  return mediaPreloadObserver;
+}
+
+function observeLazyMedia(container) {
+  if (!container) return;
+  const obs = ensureMediaPreloadObserver();
+  if (!obs) return;
+  const mediaEls = container.querySelectorAll('video[preload="none"], audio[preload="none"]');
+  for (let i = 0; i < mediaEls.length; i++) {
+    obs.observe(mediaEls[i]);
+  }
+}
+
+/**
  * Append messages from `startIndex`, grouping consecutive intermediate
  * tool-calling assistant turns (2+) into a collapsible `.agent-steps` drawer
  * so long agent runs don't flood the transcript.
+ *
+ * Uses a single DocumentFragment and lazily hydrates closed `.agent-steps`
+ * drawers on first expand so huge multi-hundred-message chats open in < 10 ms.
  */
 function appendMessagesGrouped(box, msgs, startIndex) {
+  const frag = document.createDocumentFragment();
+  const capturedIndex = renderIndex;
   let i = startIndex;
   while (i < msgs.length) {
     if (!isIntermediateToolTurn(msgs[i])) {
-      box.append(renderMessage(msgs[i]));
+      frag.append(renderMessage(msgs[i]));
       i++;
       continue;
     }
@@ -1459,28 +1502,50 @@ function appendMessagesGrouped(box, msgs, startIndex) {
       const fileCount = steps.reduce((acc, x) => acc + parseFiles(x.msg.files).length, 0);
       const hasLaterReply = msgs.slice(j).some((x) => x.role === 'assistant');
       const details = el('details', { class: 'agent-steps' });
-      if (state.streaming || !hasLaterReply) details.open = true;
+      const shouldOpen = !!(state.streaming || !hasLaterReply);
+      if (shouldOpen) details.open = true;
       const summaryLabel =
         `⚡ ${steps.length} steps · ${toolCount} tool call${toolCount === 1 ? '' : 's'}` +
         (fileCount ? ` · ${fileCount} file${fileCount === 1 ? '' : 's'}` : '');
       details.append(el('summary', { class: 'agent-steps-summary' }, summaryLabel));
       const body = el('div', { class: 'agent-steps-body' });
-      for (const item of items) {
-        const node = renderMessage(item.msg);
-        if (item.isStep) node.classList.add('msg-step');
-        body.append(node);
+      const populateSteps = () => {
+        if (body.dataset.hydrated === '1') return;
+        body.dataset.hydrated = '1';
+        const prevIdx = renderIndex;
+        renderIndex = capturedIndex;
+        try {
+          const stepFrag = document.createDocumentFragment();
+          for (const item of items) {
+            const node = renderMessage(item.msg);
+            if (item.isStep) node.classList.add('msg-step');
+            stepFrag.append(node);
+          }
+          body.append(stepFrag);
+          observeLazyMedia(body);
+        } finally {
+          renderIndex = prevIdx;
+        }
+      };
+      if (shouldOpen) {
+        populateSteps();
+      } else {
+        details.addEventListener('toggle', () => {
+          if (details.open) populateSteps();
+        });
       }
       details.append(body);
-      box.append(details);
+      frag.append(details);
     } else {
       for (const item of items) {
         const node = renderMessage(item.msg);
         if (item.isStep) node.classList.add('msg-step');
-        box.append(node);
+        frag.append(node);
       }
     }
     i = j;
   }
+  box.append(frag);
 }
 
 function topLevelRailNodes(box) {
@@ -1642,6 +1707,27 @@ function renderInlineChoices() {
   for (const sel of body.querySelectorAll('select')) choiceChips(sel);
 }
 
+/**
+ * Build a persisted collapsed thinking `<details>` whose markdown body is
+ * hydrated synchronously on first expand. Keeps opening chats with 1+ MB of
+ * collapsed reasoning instant while guaranteeing expanded boxes are never empty.
+ */
+function buildPersistedThinkingBox(reasoning) {
+  const body = el('div', { class: 'thinking-body' });
+  const box = el('details', { class: 'thinking' },
+    el('summary', {}, `🧠 Thinking (${reasoning.length.toLocaleString()} characters)`),
+    body
+  );
+  let hydrated = false;
+  box.addEventListener('toggle', () => {
+    if (box.open && !hydrated) {
+      hydrated = true;
+      body.innerHTML = renderMarkdown(reasoning);
+    }
+  });
+  return box;
+}
+
 /** Label of the button that restarts a reply which a server error cut short. */
 const RESUME_LABEL = '▶ Resume';
 
@@ -1697,12 +1783,7 @@ function renderMessage(m) {
   } else {
     // Legacy rows (or rows without a stored layout): thinking, text, files, tools.
     if (m.reasoning && !hideDupReasoning) {
-      bubble.append(
-        el('details', { class: 'thinking' },
-          el('summary', {}, `🧠 Thinking (${m.reasoning.length.toLocaleString()} characters)`),
-          el('div', { class: 'thinking-body', html: renderMarkdown(m.reasoning) })
-        )
-      );
+      bubble.append(buildPersistedThinkingBox(m.reasoning));
     }
 
     if (m.content || !m.error) {
@@ -1829,12 +1910,7 @@ function renderSegments(bubble, m, segs, files, { hideReasoning = false } = {}) 
   const addThinking = () => {
     if (thinkDone || hideReasoning || !m.reasoning) return;
     thinkDone = true;
-    bubble.append(
-      el('details', { class: 'thinking' },
-        el('summary', {}, `🧠 Thinking (${m.reasoning.length.toLocaleString()} characters)`),
-        el('div', { class: 'thinking-body', html: renderMarkdown(m.reasoning) })
-      )
-    );
+    bubble.append(buildPersistedThinkingBox(m.reasoning));
   };
   const addText = () => {
     if (textDone) return;
@@ -1967,7 +2043,7 @@ function audioChip(f) {
   const inlineUrl = fileUrl(f.path, false);
   const dlUrl = fileUrl(f.path);
   return el('figure', { class: 'file-chip file-chip-audio', title: f.path || f.name },
-    el('audio', { class: 'file-audio', src: inlineUrl, controls: true, preload: 'metadata' }),
+    el('audio', { class: 'file-audio', src: inlineUrl, controls: true, preload: 'none' }),
     el('figcaption', {},
       el('span', {}, '🔊'),
       el('span', { class: 'file-chip-name' }, f.name),
@@ -1994,7 +2070,7 @@ function videoChip(f) {
       class: 'file-video',
       src: inlineUrl,
       controls: true,
-      preload: 'metadata'
+      preload: 'none'
     }),
     el('figcaption', {},
       el('span', { class: 'file-chip-name', title: 'Click to open video in dialog' }, f.name),
@@ -2148,6 +2224,7 @@ function upscaleBtn(f, model) {
       const toolName = isVid ? 'upscale_video' : 'upscale_image';
       const job = ensureVideoJob(jobId, toolName);
       job.stage = isVid ? 'Preparing video upscale…' : 'Preparing image upscale…';
+      recordTerminalRunStart(job);
       job.cancelFn = () => api(`/conversations/${convId}/fs/upscale/cancel`, {
         method: 'POST',
         body: { job_id: jobId }
@@ -2435,7 +2512,12 @@ function imageTile(f) {
  * instead of a stack of one-image chips; non-images stay as plain chips.
  */
 function appendLiveFile(bubble, r, d) {
-  if (!isImageFile(d)) { bubble.append(fileChips([d])); return; }
+  if (!isImageFile(d)) {
+    const chips = fileChips([d]);
+    bubble.append(chips);
+    observeLazyMedia(chips);
+    return;
+  }
   if (!r.liveImages) {
     const box = el('div', { class: 'img-gallery' });
     const title = el('div', { class: 'img-gallery-title' });
@@ -3159,6 +3241,42 @@ const VIDEO_PROGRESS_TOOLS = new Set([
 ]);
 const videoJobs = new Map();
 let activeVideoModalId = null;
+const TERMINAL_LOG_LIMIT = 5000;
+const sharedTerminalLogs = [];
+let sharedTerminalCleared = false;
+let sharedTerminalVersion = 0;
+let vpRenderRaf = 0;
+
+/** Coalesce rapid terminal/progress updates to at most one DOM paint per frame. */
+function scheduleVideoProgressRender() {
+  if (vpRenderRaf) return;
+  vpRenderRaf = requestAnimationFrame(() => {
+    vpRenderRaf = 0;
+    if (activeVideoModalId && $('#dlg-video-progress')?.open) {
+      renderVideoProgressModal();
+    }
+  });
+}
+
+const TERMINAL_LOG_TS_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\b/;
+
+function formatTerminalRunTime(ts) {
+  const d = new Date(Number(ts) || Date.now());
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function recordTerminalRunStart(job) {
+  if (!job || job.isLlmTerminal || job.runHeaderLogged) return;
+  job.runHeaderLogged = true;
+  if (sharedTerminalLogs.length > 0) {
+    sharedTerminalLogs.push(`─── [${formatTerminalRunTime(job.startedAt)}] ${formatVideoToolTitle(job.tool)} ───`);
+    if (sharedTerminalLogs.length > TERMINAL_LOG_LIMIT) {
+      sharedTerminalLogs.splice(0, sharedTerminalLogs.length - TERMINAL_LOG_LIMIT);
+    }
+    sharedTerminalVersion++;
+  }
+}
 
 function isVideoProgressTool(name) {
   const s = String(name || '');
@@ -3248,6 +3366,7 @@ function ensureVideoJob(callId, toolName) {
       durationMs: null,
       etaMs: null,
       logs: [],
+      logVersion: 0,
       done: false,
       cancelled: false,
       denied: false,
@@ -3469,13 +3588,30 @@ async function fetchLongVideoPromptsForJob(job) {
 
 function appendVideoJobLogs(job, lines) {
   if (!job || !Array.isArray(lines) || !lines.length) return;
+  const nonEmpty = [];
   for (const line of lines) {
-    const text = String(line ?? '');
-    if (!text) continue;
+    const raw = String(line ?? '');
+    if (!raw) continue;
+    const text = (job.isLlmTerminal || TERMINAL_LOG_TS_RE.test(raw) || raw.startsWith('───'))
+      ? raw
+      : `${formatTerminalRunTime(Date.now())} ${raw}`;
     job.logs.push(text);
+    nonEmpty.push(text);
   }
   if (job.logs.length > 2000) {
     job.logs.splice(0, job.logs.length - 2000);
+  }
+  if (nonEmpty.length) {
+    job.logVersion = (job.logVersion || 0) + 1;
+  }
+  if (!job.isLlmTerminal && nonEmpty.length) {
+    recordTerminalRunStart(job);
+    for (const text of nonEmpty) sharedTerminalLogs.push(text);
+    sharedTerminalCleared = false;
+    if (sharedTerminalLogs.length > TERMINAL_LOG_LIMIT) {
+      sharedTerminalLogs.splice(0, sharedTerminalLogs.length - TERMINAL_LOG_LIMIT);
+    }
+    sharedTerminalVersion++;
   }
 }
 
@@ -3654,6 +3790,10 @@ function formatVideoMeta(job) {
 }
 
 function renderVideoProgressModal() {
+  if (vpRenderRaf) {
+    cancelAnimationFrame(vpRenderRaf);
+    vpRenderRaf = 0;
+  }
   const dlg = $('#dlg-video-progress');
   if (!dlg || !activeVideoModalId) return;
   const job = videoJobs.get(activeVideoModalId);
@@ -3724,6 +3864,7 @@ function renderVideoProgressModal() {
   const promptsPane = $('#vp-prompts');
   const tabLogs = $('#btn-vp-tab-logs');
   const tabPrompts = $('#btn-vp-tab-prompts');
+  const clearBtn = $('#btn-vp-clear');
   const copyBtn = $('#btn-vp-copy');
 
   const promptCount = Array.isArray(job.prompts) ? job.prompts.length : 0;
@@ -3742,6 +3883,21 @@ function renderVideoProgressModal() {
     tabLogs.classList.toggle('is-active', !showingPrompts);
     tabLogs.setAttribute('aria-selected', !showingPrompts ? 'true' : 'false');
   }
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', showingPrompts);
+    if (!showingPrompts) {
+      if (job.isLlmTerminal) {
+        const canClear = !state.currentUser || !!state.currentUser.is_admin;
+        clearBtn.disabled = !canClear;
+        clearBtn.title = canClear
+          ? 'Clear LLM server terminal logs'
+          : 'Admin only — cannot clear shared server logs';
+      } else {
+        clearBtn.disabled = false;
+        clearBtn.title = 'Clear terminal logs';
+      }
+    }
+  }
   if (copyBtn) {
     copyBtn.textContent = showingPrompts ? 'Copy prompts' : 'Copy logs';
   }
@@ -3752,14 +3908,24 @@ function renderVideoProgressModal() {
   if (showingPrompts) {
     renderVideoPromptsPane(job);
   } else {
-    const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
-    const nextText = job.logs.length
-      ? job.logs.join('\n')
-      : (job.isLlmTerminal
-        ? '(No integrated LLM server logs yet. Logs appear here when the server starts or restarts the LLM.)'
-        : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…'));
-    if (term.textContent !== nextText) {
+    const logKey = job.isLlmTerminal
+      ? `llm:${job.id}:${job.logVersion || 0}:${job.clearedByUser ? 1 : 0}`
+      : `shared:${sharedTerminalVersion}:${sharedTerminalCleared ? 1 : 0}:${job.done ? 1 : 0}`;
+    if (term.dataset.logKey !== logKey) {
+      const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 48;
+      const nextText = job.isLlmTerminal
+        ? (job.logs.length
+          ? job.logs.join('\n')
+          : (job.clearedByUser
+            ? '(Terminal cleared. New logs will appear here when the server starts or restarts the LLM.)'
+            : '(No integrated LLM server logs yet. Logs appear here when the server starts or restarts the LLM.)'))
+        : (sharedTerminalLogs.length
+          ? sharedTerminalLogs.join('\n')
+          : (sharedTerminalCleared
+            ? '(Terminal cleared. New logs will appear here.)'
+            : (job.done ? '(No terminal logs recorded for this call.)' : 'Waiting for server output…')));
       term.textContent = nextText;
+      term.dataset.logKey = logKey;
       if (nearBottom) term.scrollTop = term.scrollHeight;
     }
   }
@@ -3882,6 +4048,8 @@ function openLlmTerminalModal() {
     try {
       const d = JSON.parse(ev.data || '{}');
       job.logs = Array.isArray(d.logs) ? d.logs : [];
+      job.logVersion = (job.logVersion || 0) + 1;
+      if (job.logs.length) job.clearedByUser = false;
       job.managedRunning = !!d.managedRunning;
       if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     } catch {}
@@ -3889,8 +4057,11 @@ function openLlmTerminalModal() {
   es.addEventListener('log', (ev) => {
     try {
       const d = JSON.parse(ev.data || '{}');
-      if (d.line) appendVideoJobLogs(job, [d.line]);
-      if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+      if (d.line) {
+        job.clearedByUser = false;
+        appendVideoJobLogs(job, [d.line]);
+      }
+      if (activeVideoModalId === callId && $('#dlg-video-progress')?.open) scheduleVideoProgressRender();
     } catch {}
   });
   es.addEventListener('error', () => {
@@ -4071,6 +4242,15 @@ function scrollBottom(force = false) {
 function scrollToBottomIfFollowing() {
   const box = $('#messages');
   if (autoFollow) box.scrollTop = box.scrollHeight;
+}
+
+let scrollBottomRaf = 0;
+function scheduleScrollBottom() {
+  if (!autoFollow || scrollBottomRaf) return;
+  scrollBottomRaf = requestAnimationFrame(() => {
+    scrollBottomRaf = 0;
+    scrollToBottomIfFollowing();
+  });
 }
 
 // Whether the view is auto-following the tail of the transcript.
@@ -5644,22 +5824,26 @@ function setRunningBadge(id, on) {
   if (changed) { renderConvList(); updateAppBusy(); }
 }
 
+function applyRunningData(r, { attach = true, renderSidebar = true } = {}) {
+  const runs = r?.runs || [];
+  const ids = new Set(runs.map((x) => x.conversation_id));
+  for (const x of runs) if (x.started_at) runStartedAt.set(x.conversation_id, x.started_at);
+  for (const id of [...runningIds]) {
+    if (!ids.has(id)) { runningIds.delete(id); runStartedAt.delete(id); }
+  }
+  for (const id of ids) runningIds.add(id);
+  if (renderSidebar) renderConvList();
+  updateAppBusy();
+  // Resume watching if the chat now on screen is generating and we're not.
+  if (attach && ids.has(state.currentId) && !run) {
+    attachToRun(state.currentId, 0, runStartedAt.get(state.currentId), { sinceMsgId: maxLoadedMsgId() });
+  }
+}
+
 async function refreshRunning() {
   try {
     const r = await api('/chat/running');
-    const runs = r.runs || [];
-    const ids = new Set(runs.map((x) => x.conversation_id));
-    for (const x of runs) if (x.started_at) runStartedAt.set(x.conversation_id, x.started_at);
-    for (const id of [...runningIds]) {
-      if (!ids.has(id)) { runningIds.delete(id); runStartedAt.delete(id); }
-    }
-    for (const id of ids) runningIds.add(id);
-    renderConvList();
-    updateAppBusy();
-    // Resume watching if the chat now on screen is generating and we're not.
-    if (ids.has(state.currentId) && !run) {
-      attachToRun(state.currentId, 0, runStartedAt.get(state.currentId), { sinceMsgId: maxLoadedMsgId() });
-    }
+    applyRunningData(r);
   } catch {
     /* server not reachable */
   }
@@ -6018,6 +6202,9 @@ function attachToRun(conversationId, lastEventId = 0, startedAt = 0, opts = {}) 
     // Last event id that belongs to the backlog replayed on attach (see the
     // 'hello' event). Replayed tokens are not live generation speed.
     replayUntil: 0,
+    inReplay: false,
+    replayVideoCallId: null,
+    replayNeedHealth: false,
     firstTokenAt: null,
     // Time spent actually generating tokens (reasoning + answer), accumulated in
     // small increments so tool-execution and re-prefill gaps are excluded. This
@@ -6085,6 +6272,49 @@ const RUN_STREAM_EVENTS = [
   'subagent_tool_result', 'subagent_done', 'steer_applied', 'steer_queued',
   'task_started', 'task_finished', 'task_killed'
 ];
+// Unnumbered SSE control events: per the HTML5 EventSource spec, events without
+// an `id:` line inherit the previous event's `lastEventId`, so they must NEVER
+// be filtered out by the `id <= r.lastEventId` duplicate-event guard.
+const UNNUMBERED_STREAM_EVENTS = new Set(['resync', 'idle']);
+
+/** Flush any deferred UI/terminal/scroll updates once a replay burst finishes. */
+function flushReplayState(r) {
+  if (!r || run !== r) return;
+  r.inReplay = false;
+  if (r.textBuf && r.currentTextEl) {
+    r.textQueued = false;
+    renderText(r);
+  }
+  if (r.activeThinking && r.activeThinking.buf) {
+    r.activeThinking.queued = false;
+    renderThinking(r);
+  }
+  if (r.replayVideoCallId) {
+    const callId = r.replayVideoCallId;
+    r.replayVideoCallId = null;
+    const job = videoJobs.get(callId);
+    const chip = findChip(r.bubble, callId);
+    if (chip) {
+      if (chip.classList.contains('is-running') && Number(job?.startedAt)) {
+        chip.dataset.startedAt = String(job.startedAt);
+      }
+      updateToolChipVideoBtn(callId, chip);
+    }
+    const dlg = $('#dlg-video-progress');
+    if (job && !job.userHidden && !job.done && !job.cancelled && !job.denied && dlg) {
+      if (!dlg.open) openVideoProgressModal(callId);
+      else if (activeVideoModalId === callId) renderVideoProgressModal();
+    } else if (activeVideoModalId === callId && dlg?.open) {
+      renderVideoProgressModal();
+    }
+  }
+  if (r.replayNeedHealth) {
+    r.replayNeedHealth = false;
+    refreshHealth();
+  }
+  updateAppBusy();
+  scrollToBottomIfFollowing();
+}
 
 function openRunStream(r) {
   const params = new URLSearchParams({
@@ -6100,9 +6330,10 @@ function openRunStream(r) {
     es.addEventListener(name, (e) => {
       if (run !== r) return;
       // Track our cursor so a reconnect resumes in the right place and duplicate
-      // event ids are never applied twice. Events without an id (resync/idle)
-      // must not zero the cursor.
-      if (e.lastEventId) {
+      // event ids are never applied twice. Unnumbered control events (resync/idle)
+      // inherit the previous event's lastEventId per the EventSource spec, so skip
+      // the duplicate-id filter for them.
+      if (e.lastEventId && !UNNUMBERED_STREAM_EVENTS.has(name)) {
         const id = Number(e.lastEventId);
         if (Number.isFinite(id)) {
           if (id <= r.lastEventId) return;
@@ -6125,6 +6356,17 @@ function openRunStream(r) {
     try { d = JSON.parse(e.data); } catch { /* ignore */ }
     if (Number.isFinite(Number(d.seq))) r.replayUntil = Number(d.seq);
     if (Number(d.started_at)) r.startedAt = Number(d.started_at);
+    const replayCount = Number(d.replay_count);
+    r.inReplay = Number.isFinite(replayCount) ? replayCount > 0 : (r.replayUntil > r.lastEventId);
+  });
+  // Fired once all compacted replay events have been written. Must be handled
+  // outside the numbered-event cursor guard because EventSource carries the
+  // last event's id onto subsequent unnumbered events.
+  es.addEventListener('replay_end', (e) => {
+    if (run !== r) return;
+    let d = {};
+    try { d = JSON.parse(e.data); } catch { /* ignore */ }
+    handleRunEvent(r, 'replay_end', d);
   });
   // A dropped connection is fine — the server run continues. Reconnect after a
   // beat, resuming from the last event id we processed.
@@ -6193,6 +6435,12 @@ function queueThinkingRender(r) {
 
 function handleRunEvent(r, event, d) {
   if (run !== r) return;
+  if (event === 'replay_end') {
+    const endSeq = Number(d?.seq);
+    if (Number.isFinite(endSeq) && endSeq > r.lastEventId) r.lastEventId = endSeq;
+    flushReplayState(r);
+    return;
+  }
   const bubble = r.bubble;
   if (event === 'delta') {
     if (!r.gotText) r.gotText = true;
@@ -6207,7 +6455,7 @@ function handleRunEvent(r, event, d) {
       noteToken(r);
     }
     r.textBuf += d.text || '';
-    queueTextRender(r);
+    if (!r.inReplay) queueTextRender(r);
   } else if (event === 'notice') {
     // Notices are folded into the live line so the transcript stays clean.
     r.live.dataset.notice = d.message || '';
@@ -6236,14 +6484,16 @@ function handleRunEvent(r, event, d) {
       r.activeThinking = { box, body: bodyEl, buf: '', queued: false };
     }
     r.activeThinking.buf += d.text || '';
-    queueThinkingRender(r);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) {
+      queueThinkingRender(r);
+      scheduleScrollBottom();
+    }
   } else if (event === 'tool_unavailable') {
     sealThinking(r);
     sealText(r);
     const chip = buildToolChip({ id: d.id, name: d.name, status: 'unavailable' });
     bubble.append(chip);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'tool_generating') {
     // Interactive questions, task plan and subagents must not show a standalone chip while generating
     if (isQuestionTool(d.name) || isPlanTool(d.name) || isSubagentTool(d.name)) {
@@ -6261,7 +6511,7 @@ function handleRunEvent(r, event, d) {
     if (nameEl && d.name && nameEl.textContent === 'tool') nameEl.textContent = d.name;
     const status = chip.querySelector('.tool-status');
     if (status) status.textContent = `generating… ${fmtTokens(d.args_chars || 0)} chars`;
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'tool_call') {
     sealThinking(r);
     sealText(r);
@@ -6285,7 +6535,7 @@ function handleRunEvent(r, event, d) {
           started_at: d.started_at
         });
       }
-      scrollToBottomIfFollowing();
+      if (!r.inReplay) scheduleScrollBottom();
       return;
     }
 
@@ -6328,6 +6578,7 @@ function handleRunEvent(r, event, d) {
       job.pauseState = 'running';
       if (Number(d.started_at)) job.startedAt = Number(d.started_at);
       else if (!job.startedAt) job.startedAt = Date.now();
+      recordTerminalRunStart(job);
       if (!job.prompts.length && argsText) {
         const extracted = extractPromptsFromArgsText(d.name, argsText);
         if (extracted.prompts.length) {
@@ -6335,10 +6586,14 @@ function handleRunEvent(r, event, d) {
           if (!job.promptMeta && extracted.promptMeta) job.promptMeta = extracted.promptMeta;
         }
       }
-      updateToolChipVideoBtn(d.id, chip);
-      if (!job.userHidden) openVideoProgressModal(d.id);
+      if (r.inReplay) {
+        r.replayVideoCallId = d.id;
+      } else {
+        updateToolChipVideoBtn(d.id, chip);
+        if (!job.userHidden) openVideoProgressModal(d.id);
+      }
     }
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'tool_progress') {
     const job = ensureVideoJob(d.id, d.tool);
     if (job) {
@@ -6351,7 +6606,8 @@ function handleRunEvent(r, event, d) {
       if ('pause_mode' in d) job.pauseMode = d.pause_mode || null;
       if ('pause_state' in d) job.pauseState = d.pause_state || 'running';
       if (d.pause_state === 'paused_between_clips' || d.phase === 'resuming') {
-        refreshHealth();
+        if (r.inReplay) r.replayNeedHealth = true;
+        else refreshHealth();
       }
       if (Number(d.started_at)) job.startedAt = Number(d.started_at);
       if (typeof d.progress === 'number' && !Number.isNaN(d.progress)) job.progress = d.progress;
@@ -6362,20 +6618,24 @@ function handleRunEvent(r, event, d) {
       if (d.job_id) job.jobId = d.job_id;
       if (typeof d.eta_ms === 'number') job.etaMs = d.eta_ms;
       appendVideoJobLogs(job, d.logs);
-      const chip = findChip(bubble, d.id);
-      if (chip) {
-        if (chip.classList.contains('is-running') && Number(d.started_at)) {
-          chip.dataset.startedAt = String(d.started_at);
+      if (r.inReplay) {
+        r.replayVideoCallId = d.id;
+      } else {
+        const chip = findChip(bubble, d.id);
+        if (chip) {
+          if (chip.classList.contains('is-running') && Number(d.started_at)) {
+            chip.dataset.startedAt = String(d.started_at);
+          }
+          updateToolChipVideoBtn(d.id, chip);
         }
-        updateToolChipVideoBtn(d.id, chip);
+        const dlg = $('#dlg-video-progress');
+        if (!job.userHidden && !job.done && !job.cancelled && dlg && !dlg.open) {
+          openVideoProgressModal(d.id);
+        } else if (activeVideoModalId === d.id && dlg?.open) {
+          scheduleVideoProgressRender();
+        }
+        updateAppBusy();
       }
-      const dlg = $('#dlg-video-progress');
-      if (!job.userHidden && !job.done && !job.cancelled && dlg && !dlg.open) {
-        openVideoProgressModal(d.id);
-      } else if (activeVideoModalId === d.id && dlg?.open) {
-        renderVideoProgressModal();
-      }
-      updateAppBusy();
     }
   } else if (event === 'tool_denied') {
     const chip = findChip(bubble, d.id);
@@ -6386,7 +6646,7 @@ function handleRunEvent(r, event, d) {
       job.denied = true;
       job.stage = 'Denied by user';
       updateToolChipVideoBtn(d.id, chip);
-      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+      if (!r.inReplay && activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     }
   } else if (event === 'tool_cancelled') {
     const card = bubble.querySelector('.task-roadmap-card');
@@ -6411,7 +6671,7 @@ function handleRunEvent(r, event, d) {
       job.stage = 'Cancelled by user';
       appendVideoJobLogs(job, ['[cancelled] Generation cancelled by user.']);
       updateToolChipVideoBtn(d.id, chip);
-      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+      if (!r.inReplay && activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     }
   } else if (event === 'tool_result') {
     const chip = findChip(bubble, d.id);
@@ -6439,7 +6699,7 @@ function handleRunEvent(r, event, d) {
         job.stage = failed ? 'Failed' : 'Completed';
       }
       updateToolChipVideoBtn(d.id, chip);
-      if (activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
+      if (!r.inReplay && activeVideoModalId === d.id && $('#dlg-video-progress')?.open) renderVideoProgressModal();
     }
     if (!chip || chip.classList.contains('is-cancelled')) {
       const card = bubble.querySelector('.task-roadmap-card');
@@ -6469,11 +6729,11 @@ function handleRunEvent(r, event, d) {
   } else if (event === 'task_plan') {
     const card = getOrCreateTaskRoadmapCard(bubble, d.tasks);
     updateTaskPlanCard(card, d.tasks);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'subagent_start') {
     const card = getOrCreateTaskRoadmapCard(bubble);
     setStepSubagentStart(card, d);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'subagent_thought') {
     const card = getOrCreateTaskRoadmapCard(bubble);
     if (card) appendSubagentThought(card, d.call_id, d.text);
@@ -6486,7 +6746,7 @@ function handleRunEvent(r, event, d) {
   } else if (event === 'subagent_done') {
     const card = getOrCreateTaskRoadmapCard(bubble);
     if (card) setStepSubagentDone(card, d);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'steer_applied') {
     const pill = el('div', { class: 'steer-notice-pill' },
       el('span', {}, '🎯'),
@@ -6494,7 +6754,7 @@ function handleRunEvent(r, event, d) {
       el('span', {}, '"' + d.content + '"')
     );
     bubble.append(pill);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'task_started' || event === 'task_finished' || event === 'task_killed') {
     updateTasksBadge();
     const dlg = $('#dlg-tasks');
@@ -6514,7 +6774,7 @@ function handleRunEvent(r, event, d) {
     handleQuestionResolved(d);
   } else if (event === 'file_created') {
     appendLiveFile(bubble, r, d);
-    scrollToBottomIfFollowing();
+    if (!r.inReplay) scheduleScrollBottom();
   } else if (event === 'stats') {
     r.stats = d;
     r.live.textContent = statsText({
@@ -8195,18 +8455,40 @@ const approvalCards = new Map();
 let approvalStream = null;
 
 /**
- * One approval stream per page. It is opened after sign-in (and closed on
- * logout) so the login screen does not sit in an EventSource retry loop
- * against a route that requires a session.
+ * Unified per-user SSE stream (`/api/events/stream`) multiplexing both tool
+ * approval prompts and interactive questions over a single HTTP connection.
+ * Halves permanent EventSource usage per tab so HTTP/1.1 sockets stay free
+ * for fast conversation loads and media.
  */
-function connectApprovalStream() {
-  if (approvalStream) return;
-  const src = new EventSource('/api/approvals/stream');
+let userEventsStream = null;
+function connectUserEventsStream() {
+  if (userEventsStream) return;
+  const src = new EventSource('/api/events/stream');
+  userEventsStream = src;
   approvalStream = src;
-  src.addEventListener('approval_request', (e) => showApproval(JSON.parse(e.data)));
+  questionStream = src;
+  src.addEventListener('approval_request', (e) => {
+    try { showApproval(JSON.parse(e.data)); } catch {}
+  });
   src.addEventListener('approval_resolved', (e) => {
-    const d = JSON.parse(e.data);
-    removeApproval(d.id, d.allowed ? 'allowed' : 'denied');
+    try {
+      const d = JSON.parse(e.data);
+      removeApproval(d.id, d.allowed ? 'allowed' : 'denied');
+    } catch {}
+  });
+  src.addEventListener('question_prompt', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (!d.conversationId || Number(d.conversationId) === state.currentId) {
+        openQuestionDialog(d);
+      }
+    } catch {}
+  });
+  src.addEventListener('question_resolved', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      handleQuestionResolved(d);
+    } catch {}
   });
   src.addEventListener('keepalive', () => {});
   src.onerror = () => {
@@ -8214,10 +8496,20 @@ function connectApprovalStream() {
   };
 }
 
-function disconnectApprovalStream() {
-  if (!approvalStream) return;
-  approvalStream.close();
+function disconnectUserEventsStream() {
+  if (!userEventsStream) return;
+  try { userEventsStream.close(); } catch {}
+  userEventsStream = null;
   approvalStream = null;
+  questionStream = null;
+}
+
+function connectApprovalStream() {
+  connectUserEventsStream();
+}
+
+function disconnectApprovalStream() {
+  disconnectUserEventsStream();
 }
 
 function showApproval(meta) {
@@ -8287,31 +8579,11 @@ function handleQuestionResolved(d) {
 }
 
 function connectQuestionStream() {
-  if (questionStream) return;
-  const src = new EventSource('/api/questions/stream');
-  questionStream = src;
-  src.addEventListener('question_prompt', (e) => {
-    try {
-      const d = JSON.parse(e.data);
-      if (!d.conversationId || Number(d.conversationId) === state.currentId) {
-        openQuestionDialog(d);
-      }
-    } catch {}
-  });
-  src.addEventListener('question_resolved', (e) => {
-    try {
-      const d = JSON.parse(e.data);
-      handleQuestionResolved(d);
-    } catch {}
-  });
-  src.addEventListener('keepalive', () => {});
-  src.onerror = () => {};
+  connectUserEventsStream();
 }
 
 function disconnectQuestionStream() {
-  if (!questionStream) return;
-  questionStream.close();
-  questionStream = null;
+  disconnectUserEventsStream();
 }
 
 async function loadPendingQuestions(convId) {
@@ -8635,34 +8907,74 @@ async function submitLogin(e) {
 
 async function afterLogin() {
   renderUserChip();
-  connectApprovalStream();
-  connectQuestionStream();
 
-  // If we know the last open chat from URL hash or localStorage, pre-fetch its
-  // latest turns IN PARALLEL with settings/prompts/conversations/mcp so page
-  // refresh restores the open chat in one single network round-trip.
+  // Launch all critical startup requests immediately in parallel while all
+  // HTTP/1.1 browser sockets are completely free (background SSE and health
+  // pings start right after the active conversation paints).
   const savedId = readSavedConvId();
   const prefetchedConvPromise = savedId
     ? api(`/conversations/${savedId}?limit_turns=${INITIAL_USER_TURNS}&include_changes=1`).catch(() => null)
     : null;
+  const runningPromise = api('/chat/running').catch(() => null);
+  const convsPromise = loadConversations();
+  const metaPromise = Promise.all([
+    loadSettings({ deferPassive: true }),
+    loadPrompts(),
+    loadMcp()
+  ]);
 
-  await Promise.all([loadSettings(), loadPrompts(), loadConversations(), loadMcp()]);
+  let openedEarly = false;
+  if (savedId && prefetchedConvPromise) {
+    const [prefetched, runningData] = await Promise.all([prefetchedConvPromise, runningPromise]);
+    if (runningData) applyRunningData(runningData, { attach: false, renderSidebar: false });
+    if (prefetched && prefetched.id) {
+      // Paint the restored conversation & attach to any active run immediately
+      // without waiting for settings / prompts / MCP / full sidebar list.
+      await openConversation(savedId, { prefetched: Promise.resolve(prefetched) });
+      openedEarly = true;
+    }
+  }
+
+  await Promise.all([convsPromise, metaPromise, runningPromise]);
   applyAdminUi();
   fillModelOptions(state.settings.model ? [state.settings.model] : []);
 
-  if (state.conversations.length) {
+  const runningData = await runningPromise;
+  if (runningData) applyRunningData(runningData, { attach: false, renderSidebar: true });
+
+  if (openedEarly) {
+    // Sync active chat metadata into the freshly loaded sidebar & selects.
+    const c = current();
+    if (c) {
+      $('#sel-prompt').value = c.prompt_id ?? '';
+      if ($('#sel-effort')) $('#sel-effort').value = c.reasoning_effort || state.settings.reasoning_effort || 'auto';
+      highlightActiveConv(c.id);
+      renderParentCrumb();
+      renderChatOptions();
+      updateChatSub();
+    } else if (state.conversations.length) {
+      await openConversation(state.conversations[0].id);
+    }
+    if (runningIds.has(state.currentId) && !run) {
+      attachToRun(state.currentId, 0, runStartedAt.get(state.currentId), { sinceMsgId: maxLoadedMsgId() });
+    }
+  } else if (state.conversations.length) {
     const savedExists = savedId && state.conversations.some((c) => c.id === savedId);
     const targetId = savedExists ? savedId : state.conversations[0].id;
-    const prefetched = savedExists ? await prefetchedConvPromise : null;
-    await openConversation(targetId, prefetched ? { prefetched: Promise.resolve(prefetched) } : {});
+    await openConversation(targetId);
   } else {
     saveActiveConvId(null);
     renderMessages();
     renderChatOptions();
   }
+
   updateToolsHint();
+  // Start unified background SSE and passive pollers now that the conversation is painted.
+  connectUserEventsStream();
+  if (state.currentUser?.is_admin) renderAllUsersLists();
+  refreshHealth();
+  refreshAppServerInfo();
   loadMemoriesSummary();
-  await refreshRunning();
   if (!authPollTimer) authPollTimer = setInterval(refreshRunning, 4000);
   startSystemMetricsPolling();
 }
@@ -9719,9 +10031,16 @@ function wire() {
   $('#btn-change-password').addEventListener('click', () => { hideUserMenu(); $('#dlg-change-password').showModal(); });
 
   // ── Video progress & terminal dialog ──
+  const vpDlg = $('#dlg-video-progress');
+  const vpMaxBtn = $('#btn-vp-maximize');
+  vpMaxBtn?.addEventListener('click', () => toggleDialogMaximize(vpDlg, vpMaxBtn));
+  vpDlg.querySelector('.modal-head')?.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, input, a')) return;
+    toggleDialogMaximize(vpDlg, vpMaxBtn);
+  });
   $('#btn-vp-close').addEventListener('click', hideVideoProgressModal);
   $('#btn-vp-hide').addEventListener('click', hideVideoProgressModal);
-  $('#dlg-video-progress').addEventListener('cancel', (e) => {
+  vpDlg.addEventListener('cancel', (e) => {
     e.preventDefault();
     hideVideoProgressModal();
   });
@@ -9738,6 +10057,35 @@ function wire() {
     if (!job.prompts.length) fetchLongVideoPromptsForJob(job);
     renderVideoProgressModal();
   });
+  $('#btn-vp-clear')?.addEventListener('click', async () => {
+    const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
+    if (!job) return;
+    if (job.isLlmTerminal) {
+      if (state.currentUser && !state.currentUser.is_admin) {
+        toast('Only an administrator can clear LLM server logs.', true);
+        return;
+      }
+      const btn = $('#btn-vp-clear');
+      if (btn) btn.disabled = true;
+      try {
+        await api('/settings/llm-logs/clear', { method: 'POST' });
+        job.logs = [];
+        job.logVersion = (job.logVersion || 0) + 1;
+        job.clearedByUser = true;
+        toast('LLM terminal cleared');
+      } catch (err) {
+        toast(`Failed to clear LLM logs: ${err.message}`, true);
+      } finally {
+        renderVideoProgressModal();
+      }
+      return;
+    }
+    sharedTerminalLogs.length = 0;
+    sharedTerminalCleared = true;
+    sharedTerminalVersion++;
+    renderVideoProgressModal();
+    toast('Terminal cleared');
+  });
   $('#btn-vp-copy').addEventListener('click', async () => {
     const job = activeVideoModalId ? videoJobs.get(activeVideoModalId) : null;
     if (job?.activeTab === 'prompts') {
@@ -9745,7 +10093,13 @@ function wire() {
       toast((await copyText(text)) ? 'Prompts copied' : 'Copy failed');
       return;
     }
-    const text = job?.logs?.length ? job.logs.join('\n') : ($('#vp-terminal')?.textContent || '');
+    const text = job?.isLlmTerminal
+      ? (job.logs?.length ? job.logs.join('\n') : '')
+      : (sharedTerminalLogs.length ? sharedTerminalLogs.join('\n') : '');
+    if (!text) {
+      toast('Terminal is empty');
+      return;
+    }
     toast((await copyText(text)) ? 'Terminal logs copied' : 'Copy failed');
   });
   $('#btn-vp-resume').addEventListener('click', () => {
@@ -10959,6 +11313,7 @@ async function loadIdeInstances({ refresh = false, silent = false } = {}) {
 async function selectIdeInstance(hwnd) {
   ideUi.selectedHwnd = Number(hwnd);
   ideUi.conversations = [];
+  $('#dlg-ide-control')?.classList.remove('is-mob-list');
   renderIdeInstances();
   renderIdeDetail();
   await loadIdeDetail(hwnd, { silent: false });
@@ -11285,13 +11640,36 @@ function initIdeControlEvents() {
   if (!dlg) return;
 
   const maxBtn = $('#btn-ide-maximize');
-  maxBtn?.addEventListener('click', () => toggleDialogMaximize(dlg, maxBtn));
+  const syncIdeTermMaxBtn = () => {
+    const btn = $('#btn-ide-term-maximize');
+    const maxed = !!dlg.classList.contains('is-term-maximized');
+    if (btn) {
+      btn.textContent = maxed ? '❐' : '⛶';
+      btn.title = maxed ? 'Restore terminal size' : 'Maximize terminal';
+      btn.setAttribute('aria-label', maxed ? 'Restore terminal size' : 'Maximize terminal');
+      btn.setAttribute('aria-pressed', maxed ? 'true' : 'false');
+    }
+  };
+  maxBtn?.addEventListener('click', () => {
+    if (dlg.classList.contains('is-term-maximized')) {
+      dlg.classList.remove('is-term-maximized');
+      syncIdeTermMaxBtn();
+    }
+    toggleDialogMaximize(dlg, maxBtn);
+  });
   dlg.querySelector('.ide-head')?.addEventListener('dblclick', (e) => {
     if (e.target.closest('button, input, a')) return;
+    if (dlg.classList.contains('is-term-maximized')) {
+      dlg.classList.remove('is-term-maximized');
+      syncIdeTermMaxBtn();
+    }
     toggleDialogMaximize(dlg, maxBtn);
   });
 
   $('#btn-ide-close')?.addEventListener('click', () => closeIdeControlModal());
+  $('#btn-ide-mob-back')?.addEventListener('click', () => {
+    dlg.classList.add('is-mob-list');
+  });
   dlg.addEventListener('close', () => stopIdeAutoSync());
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg) closeIdeControlModal();
@@ -11381,7 +11759,12 @@ function initIdeControlEvents() {
     if (t) {
       t.entries = [];
       renderIdeTerminalOutput();
+      toast('Terminal cleared');
     }
+  });
+  $('#btn-ide-term-maximize')?.addEventListener('click', () => {
+    dlg.classList.toggle('is-term-maximized');
+    syncIdeTermMaxBtn();
   });
   $('#btn-ide-term-run')?.addEventListener('click', () => runIdeTermCommandFromUi());
   $('#ide-term-input')?.addEventListener('keydown', (e) => {
@@ -11644,6 +12027,19 @@ function setIdeActiveTab(tab) {
   const isAgent = ideUi.activeTab === 'agent';
   const isHist = ideUi.activeTab === 'history';
   const isTerm = ideUi.activeTab === 'terminal';
+  if (!isTerm) {
+    const dlg = $('#dlg-ide-control');
+    if (dlg?.classList.contains('is-term-maximized')) {
+      dlg.classList.remove('is-term-maximized');
+      const termMaxBtn = $('#btn-ide-term-maximize');
+      if (termMaxBtn) {
+        termMaxBtn.textContent = '⛶';
+        termMaxBtn.title = 'Maximize terminal';
+        termMaxBtn.setAttribute('aria-label', 'Maximize terminal');
+        termMaxBtn.setAttribute('aria-pressed', 'false');
+      }
+    }
+  }
   $('#ide-tab-agent')?.classList.toggle('active', isAgent);
   $('#ide-tab-agent')?.setAttribute('aria-selected', String(isAgent));
   $('#ide-tab-history')?.classList.toggle('active', isHist);
@@ -11855,13 +12251,17 @@ async function loadIdeChatHistory({ resetMore = false, loadMore = false } = {}) 
 }
 
 function updateIdeTerminalPrompt() {
-  const promptEl = $('#ide-term-prompt');
-  if (!promptEl) return;
   const t = getIdeTerminalState(ideUi.selectedHwnd);
   const cwd = (t?.cwd || '').trim();
   const base = cwd ? cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || cwd : '';
-  promptEl.textContent = base ? `PS ${base}>` : 'PS>';
-  promptEl.title = cwd || 'Active IDE terminal folder';
+  const text = base ? `PS ${base}>` : 'PS>';
+  const title = cwd || 'Active IDE terminal folder';
+  for (const sel of ['#ide-term-prompt', '#ide-term-prompt-desk']) {
+    const pEl = $(sel);
+    if (!pEl) continue;
+    pEl.textContent = text;
+    pEl.title = title;
+  }
 }
 
 function renderIdeTerminalSection(inst) {
@@ -12056,7 +12456,7 @@ async function runIdeTermCommandFromUi() {
 
   const entry = { command, cwd, output: '', running: true };
   t.entries.push(entry);
-  if (t.entries.length > 60) t.entries.shift();
+  if (t.entries.length > 200) t.entries.shift();
   renderIdeTerminalOutput();
 
   setIdeControlsDisabled(true);

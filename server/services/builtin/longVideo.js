@@ -28,6 +28,15 @@ import {
   createProgressReporter
 } from './gpuMedia.js';
 import { resolveAceMusicConfig, isAceMusicModelDir } from './aceMusicServer.js';
+import {
+  assertRequiredVideoParams,
+  requiredParamNames,
+  cleanOptionalString,
+  INIT_LONG_VIDEO_PARAM_SPECS,
+  ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS,
+  PROCESS_LONG_VIDEO_PARAM_SPECS
+} from './videoParamSpecs.js';
 
 const str = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 
@@ -44,6 +53,8 @@ export const LONG_VIDEO_LIMITS = {
 
 const VALID_PRESETS = new Set(['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev']);
 const VALID_OVERLAP_FRAMES = new Set([0, 17, 34]);
+const TURBO_LORA_DEFAULT_PATH = process.env.RISRIGPT_VIDEO_TURBO_LORA ||
+  path.join(process.env.RISRIGPT_VIDEO_LORA_DIR || 'C:\\AI\\gufo-video-ref2va-models-int8\\loras', 'MiniMax-H3-Turbo-Lora', 'minimax_h3_turbo_v4_step600_ema.safetensors');
 
 const LONG_MEDIA_MIMES = {
   '.png': 'image/png',
@@ -91,7 +102,7 @@ function normalizePathArray(raw, fieldName, maxCount) {
   if (raw === undefined) return undefined;
   if (raw === null || raw === '') return [];
   const arr = Array.isArray(raw) ? raw : [raw];
-  const out = arr.map((p) => str(p).trim()).filter(Boolean);
+  const out = arr.map((p) => cleanOptionalString(p)).filter(Boolean);
   if (out.length > maxCount) {
     throw new PolicyError(`"${fieldName}" accepts at most ${maxCount} file(s), got ${out.length}.`);
   }
@@ -186,13 +197,14 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
     disable_teacache: prev.disable_teacache,
     dense_attention: prev.dense_attention,
     high_quality: prev.high_quality,
+    turbo: prev.turbo === true,
     hf_detail_boost: prev.hf_detail_boost,
     hf_detail_start_ratio: prev.hf_detail_start_ratio,
     pin_driven_audio_clean: prev.pin_driven_audio_clean,
     path: prev.path || ''
   };
 
-  if (args.title !== undefined) cfg.title = str(args.title).trim();
+  if (args.title !== undefined) cfg.title = cleanOptionalString(args.title);
 
   const rawSize = args.size ?? args.resolution;
   if (rawSize !== undefined && rawSize !== null && str(rawSize).trim() !== '') {
@@ -218,7 +230,7 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   }
 
   if (args.preset !== undefined) {
-    const p = str(args.preset).trim();
+    const p = cleanOptionalString(args.preset);
     if (p && !VALID_PRESETS.has(p)) {
       throw new PolicyError(`Unknown preset "${p}". Use one of: ${[...VALID_PRESETS].join(', ')}.`);
     }
@@ -263,7 +275,7 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   }
 
   if (args.negative_prompt !== undefined) {
-    cfg.negative_prompt = args.negative_prompt === null ? '' : str(args.negative_prompt).trim();
+    cfg.negative_prompt = cleanOptionalString(args.negative_prompt);
   }
 
   if (typeof args.audio_continuation === 'boolean') {
@@ -283,7 +295,7 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   }
 
   if (args.driving_audio !== undefined) {
-    cfg.driving_audio = args.driving_audio === null ? '' : str(args.driving_audio).trim();
+    cfg.driving_audio = cleanOptionalString(args.driving_audio);
   }
 
   if (cfg.ace_music?.enabled && cfg.driving_audio) {
@@ -291,10 +303,10 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   }
 
   if (args.first_frame !== undefined) {
-    cfg.first_frame = args.first_frame === null ? '' : str(args.first_frame).trim();
+    cfg.first_frame = cleanOptionalString(args.first_frame);
   }
   if (args.last_frame !== undefined) {
-    cfg.last_frame = args.last_frame === null ? '' : str(args.last_frame).trim();
+    cfg.last_frame = cleanOptionalString(args.last_frame);
   }
 
   const rawRefImgs = args.reference_images !== undefined ? args.reference_images : args.ref_images;
@@ -321,7 +333,7 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   const boolKeys = [
     'lock_resolution', 'step_reuse', 'vae_fp32', 'ref_token_upscale',
     'enable_teacache', 'disable_teacache', 'dense_attention', 'high_quality',
-    'pin_driven_audio_clean'
+    'turbo', 'pin_driven_audio_clean'
   ];
   for (const k of boolKeys) {
     if (typeof args[k] === 'boolean') cfg[k] = args[k];
@@ -353,7 +365,7 @@ export function normalizeLongVideoConfig(args = {}, { existing = null, defaultSi
   boundedFloat('hf_detail_start_ratio', 0.0, 1.0);
 
   if (args.path !== undefined) {
-    cfg.path = args.path === null ? '' : str(args.path).trim();
+    cfg.path = cleanOptionalString(args.path);
   }
 
   return cfg;
@@ -386,7 +398,7 @@ export function normalizeLongVideoSegment(args = {}, {
     reference_audios: Array.isArray(prev.reference_audios) ? [...prev.reference_audios] : []
   };
 
-  if (args.title !== undefined) seg.title = args.title === null ? '' : str(args.title).trim();
+  if (args.title !== undefined) seg.title = cleanOptionalString(args.title);
 
   const hasPromptInput = args.prompt !== undefined
     || args.detailed_description !== undefined
@@ -408,7 +420,7 @@ export function normalizeLongVideoSegment(args = {}, {
   }
 
   if (args.negative_prompt !== undefined) {
-    seg.negative_prompt = args.negative_prompt === null ? '' : str(args.negative_prompt).trim();
+    seg.negative_prompt = cleanOptionalString(args.negative_prompt);
   }
 
   if (args.seed !== undefined) {
@@ -428,10 +440,10 @@ export function normalizeLongVideoSegment(args = {}, {
   }
 
   if (args.first_frame !== undefined) {
-    seg.first_frame = args.first_frame === null ? '' : str(args.first_frame).trim();
+    seg.first_frame = cleanOptionalString(args.first_frame);
   }
   if (args.last_frame !== undefined) {
-    seg.last_frame = args.last_frame === null ? '' : str(args.last_frame).trim();
+    seg.last_frame = cleanOptionalString(args.last_frame);
   }
 
   const rawRefImgs = args.reference_images !== undefined ? args.reference_images : args.ref_images;
@@ -565,6 +577,25 @@ function compactLongSegmentIndices(scopeKey) {
   return rows.length;
 }
 
+/** Clear a chat's long-video plan (entire plan by default, or segments only when segmentsOnly=true). */
+export function clearLongVideoPlan(scopeKey, { segmentsOnly = false } = {}) {
+  ensureLongVideoTables();
+  const plan = loadLongVideoPlan(scopeKey);
+  if (!plan) return { existed: false, removed_segments: 0, scope: segmentsOnly ? 'segments_only' : 'all' };
+  if (segmentsOnly) {
+    const info = db.prepare('DELETE FROM long_video_segments WHERE scope_key = ?').run(scopeKey);
+    db.prepare("UPDATE long_video_plans SET status = 'draft', error = NULL, updated_at = datetime('now') WHERE scope_key = ?").run(scopeKey);
+    return { existed: true, removed_segments: info.changes, scope: 'segments_only' };
+  }
+  const tx = db.transaction(() => {
+    const segDel = db.prepare('DELETE FROM long_video_segments WHERE scope_key = ?').run(scopeKey).changes;
+    db.prepare('DELETE FROM long_video_plans WHERE scope_key = ?').run(scopeKey);
+    return segDel;
+  });
+  const removed = tx();
+  return { existed: true, removed_segments: removed, scope: 'all' };
+}
+
 /** Build structured prompt viewer payload for the tool call terminal UI. */
 export function buildLongVideoPromptEntries(config, segments) {
   const entries = [];
@@ -635,7 +666,25 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
   }
   const totals = validateLongVideoPlanTotals(config, segments);
   const variant = config.variant === 's3' ? 's3' : 'original';
-  const { requestLoras, cliArgs } = resolveVideoLoras ? resolveVideoLoras(config.loras) : { requestLoras: [], cliArgs: [] };
+  const turbo = config.turbo === true;
+  const rawLoras = Array.isArray(config.loras) ? [...config.loras] : (config.loras ? [config.loras] : []);
+  if (turbo) {
+    const hasTurbo = rawLoras.some((e) => {
+      const s = typeof e === 'string' ? e : str(e?.name || e?.path);
+      return s.toLowerCase().includes('turbo');
+    });
+    if (!hasTurbo) {
+      if (!fs.existsSync(TURBO_LORA_DEFAULT_PATH)) {
+        throw new PolicyError(`Turbo LoRA not found at "${TURBO_LORA_DEFAULT_PATH}" (set RISRIGPT_VIDEO_TURBO_LORA).`);
+      }
+      rawLoras.push({
+        name: path.basename(TURBO_LORA_DEFAULT_PATH).replace(/\.safetensors$/i, '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64),
+        path: TURBO_LORA_DEFAULT_PATH,
+        scale: 1.0
+      });
+    }
+  }
+  const { requestLoras, cliArgs } = resolveVideoLoras ? resolveVideoLoras(rawLoras) : { requestLoras: [], cliArgs: [] };
 
   const files = [];
   const addFile = (field, rawPath) => {
@@ -683,7 +732,8 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
   if (config.preset) gufo.preset = config.preset;
   if (config.seed !== undefined && config.seed !== null) gufo.seed = Math.floor(Number(config.seed));
   if (config.steps !== undefined && config.steps !== null) gufo.steps = Math.floor(Number(config.steps));
-  if (config.cfg_scale !== undefined && config.cfg_scale !== null && Number(config.cfg_scale) > 1) {
+  else if (turbo) gufo.steps = 8;
+  if (!turbo && config.cfg_scale !== undefined && config.cfg_scale !== null && Number(config.cfg_scale) > 1) {
     gufo.cfg_scale = Number(config.cfg_scale);
   }
   if (typeof config.lock_resolution === 'boolean') gufo.lock_resolution = config.lock_resolution;
@@ -692,16 +742,16 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
   if (config.reuse_interval !== undefined) gufo.reuse_interval = config.reuse_interval;
 
   const hq = config.high_quality === true;
-  if (typeof config.vae_fp32 === 'boolean') gufo.vae_fp32 = config.vae_fp32;
-  else if (hq) gufo.vae_fp32 = true;
+  // Decouple slow FP32 VisualVAE from high_quality; keep fast BF16 WMMA VAE default.
+  if (config.vae_fp32 === true) gufo.vae_fp32 = true;
+  else if (config.vae_fp32 === false) gufo.vae_fp32 = false;
   if (typeof config.ref_token_upscale === 'boolean') gufo.ref_token_upscale = config.ref_token_upscale;
   else if (hq) gufo.ref_token_upscale = true;
   if (config.ref_min_long_edge !== undefined) gufo.ref_min_long_edge = config.ref_min_long_edge;
   if (config.ref_max_vision_tokens !== undefined) gufo.ref_max_vision_tokens = config.ref_max_vision_tokens;
 
-  if (config.enable_teacache === true) gufo.disable_teacache = false;
-  else if (typeof config.disable_teacache === 'boolean') gufo.disable_teacache = config.disable_teacache;
-  else gufo.disable_teacache = true;
+  if (config.enable_teacache === false || config.disable_teacache === true) gufo.disable_teacache = true;
+  else gufo.disable_teacache = false;
 
   if (typeof config.dense_attention === 'boolean') gufo.dense_attention = config.dense_attention;
   else if (hq) gufo.dense_attention = true;
@@ -1318,32 +1368,28 @@ export const LONG_VIDEO_ACE_MUSIC_SCHEMA = {
 
 export function createLongVideoSharedSchemaProps(loraSchema) {
   return {
-    title: { type: 'string', description: 'Optional title/label for this long video.' },
+    title: { type: ['string', 'null'], description: 'Optional title/label for this long video ("" or null for none).' },
     size: { type: 'string', description: 'Output resolution "WIDTHxHEIGHT" (multiples of 32 in 32..4096; default "512x512").' },
     variant: { type: 'string', enum: ['original', 's3'], description: 'MiniMax H3 manifest variant: "original" (default) or "s3".' },
-    preset: { type: 'string', enum: ['exact', 'exact-1344x768', 'fast', 'aggressive', 'dev'], description: 'Optional MiniMax H3 sampling preset.' },
-    steps: { type: 'number', description: 'Denoising steps (integer 3-1001).' },
+    steps: { type: ['number', 'null'], description: 'Denoising steps (integer 3-1001; default 35, or 8 with turbo=true; null for default).' },
     cfg_scale: { type: 'number', description: 'Classifier-free guidance scale (1.0-20.0; 1.0 disables CFG).' },
-    cfg: { type: 'number', description: 'Alias for cfg_scale.' },
     seed: { type: 'number', description: 'Base non-negative integer RNG seed (default 42).' },
-    negative_prompt: { type: 'string', description: 'Shared default negative prompt (each segment can override with its own negative_prompt).' },
+    negative_prompt: { type: ['string', 'null'], description: 'Shared default negative prompt ("" or null for none).' },
     audio_continuation: { type: 'boolean', description: 'Keep audio continuous across segment boundaries via latent overlap (optional; ON / true by default).' },
     overlap_frames: { type: 'number', enum: [0, 17, 34], description: 'Cross-segment overlap frames when audio_continuation is enabled: 0, 17 (default), or 34.' },
     ace_music: LONG_VIDEO_ACE_MUSIC_SCHEMA,
-    driving_audio: { type: 'string', description: 'Optional external driving audio file (WAV/MP3/FLAC/OGG/M4A) for H3 lip-sync. Mutually exclusive with ace_music.enabled=true.' },
-    first_frame: { type: 'string', description: 'Optional opening keyframe image path for segment 1.' },
-    last_frame: { type: 'string', description: 'Optional closing keyframe image path for the final segment.' },
-    reference_images: { type: 'array', items: { type: 'string' }, description: 'Shared reference image paths (PNG/JPEG/WebP; combined shared + per-segment <= 9). Kept separate from reference_audios.' },
-    reference_audios: { type: 'array', items: { type: 'string' }, description: 'Shared reference audio paths (WAV/MP3/FLAC/OGG/M4A; combined shared + per-segment <= 3). Kept separate from reference_images.' },
+    driving_audio: { type: ['string', 'null'], description: 'Optional external driving audio file (WAV/MP3/FLAC/OGG/M4A) for H3 lip-sync, or "" / null for none. Mutually exclusive with ace_music.enabled=true.' },
+    first_frame: { type: ['string', 'null'], description: 'Optional opening keyframe image path for segment 1, or "" / null for none.' },
+    last_frame: { type: ['string', 'null'], description: 'Optional closing keyframe image path for the final segment, or "" / null for none.' },
+    reference_images: { type: 'array', items: { type: 'string' }, description: 'Shared reference image paths (PNG/JPEG/WebP; combined shared + per-segment <= 9; [] for none). Kept separate from reference_audios.' },
+    reference_audios: { type: 'array', items: { type: 'string' }, description: 'Shared reference audio paths (WAV/MP3/FLAC/OGG/M4A; combined shared + per-segment <= 3; [] for none). Kept separate from reference_images.' },
     loras: loraSchema,
     lock_resolution: { type: 'boolean', description: 'Cover-crop keyframes to size instead of adapting aspect ratio.' },
-    step_reuse: { type: 'boolean', description: 'Enable denoiser step reuse shorthand.' },
-    active_blocks: { type: 'number', description: 'Active DiT prefix blocks (3-50).' },
-    reuse_interval: { type: 'number', description: 'Denoiser step reuse interval (1-32).' },
-    enable_teacache: { type: 'boolean', description: 'Enable TeaCache block skipping (default false).' },
-    disable_teacache: { type: 'boolean', description: 'Disable TeaCache block skipping.' },
-    high_quality: { type: 'boolean', description: 'Enable vae_fp32 + ref_token_upscale + dense_attention together (default false).' },
-    vae_fp32: { type: 'boolean' },
+    active_blocks: { type: ['number', 'null'], description: 'Active DiT prefix blocks (3-50, or null for model default).' },
+    reuse_interval: { type: ['number', 'null'], description: 'Denoiser step reuse interval (1-32; 1 disables reuse).' },
+    enable_teacache: { type: 'boolean', description: 'Enable TeaCache block skipping (default: true). Pass false to disable.' },
+    turbo: { type: 'boolean', description: 'Optional fast Turbo mode (default: false): attaches minimax_h3_turbo_v4_step600_ema.safetensors LoRA with steps=8 and cfg_scale=1.0.' },
+    vae_fp32: { type: 'boolean', description: 'Force slow FP32 3D VAE Decoder (default: false; BF16 WMMA is default).' },
     ref_token_upscale: { type: 'boolean' },
     ref_min_long_edge: { type: 'number' },
     ref_max_vision_tokens: { type: 'number' },
@@ -1351,22 +1397,22 @@ export function createLongVideoSharedSchemaProps(loraSchema) {
     hf_detail_boost: { type: 'number' },
     hf_detail_start_ratio: { type: 'number' },
     pin_driven_audio_clean: { type: 'boolean', description: 'Pin driven/ACE-Music audio latents clean during denoising (default false).' },
-    path: { type: 'string', description: 'Optional default output MP4 path (default: ai_videos/long-video-<timestamp>.mp4).' }
+    path: { type: ['string', 'null'], description: 'Optional default output MP4 path ("" or null for default ai_videos/long-video-<timestamp>.mp4).' }
   };
 }
 
 export function createLongVideoSegmentSchemaProps() {
   return {
-    title: { type: 'string', description: 'Optional short label for this segment.' },
+    title: { type: ['string', 'null'], description: 'Optional short label for this segment ("" or null for none).' },
     prompt: { type: 'string', description: 'MiniMax H3 Ref2VA 6-section prompt plain text for this segment.' },
-    negative_prompt: { type: 'string', description: 'Optional segment-specific negative prompt (overrides shared negative_prompt for this segment).' },
+    negative_prompt: { type: ['string', 'null'], description: 'Optional segment-specific negative prompt ("" or null for none).' },
     seconds: { type: 'number', description: 'Segment duration in seconds: 5 to 14.375 (default 5; or 1 for dev preset). Total across all segments <= 600s (10 minutes).' },
-    seed: { type: 'number', description: 'Optional per-segment non-negative integer RNG seed.' },
+    seed: { type: ['number', 'null'], description: 'Optional per-segment non-negative integer RNG seed (or null to use shared base seed).' },
     cut_transition: { type: 'boolean', description: 'Set true for a hard scene cut instead of continuing visuals from the previous segment (default false).' },
-    first_frame: { type: 'string', description: 'Optional opening keyframe image path specific to this segment.' },
-    last_frame: { type: 'string', description: 'Optional closing keyframe image path specific to this segment.' },
-    reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional segment-specific reference image paths (combined shared + segment <= 9). Kept separate from reference_audios.' },
-    reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional segment-specific reference audio paths (combined shared + segment <= 3). Kept separate from reference_images.' }
+    first_frame: { type: ['string', 'null'], description: 'Optional opening keyframe image path specific to this segment ("" or null for none).' },
+    last_frame: { type: ['string', 'null'], description: 'Optional closing keyframe image path specific to this segment ("" or null for none).' },
+    reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional segment-specific reference image paths (combined shared + segment <= 9; [] for none). Kept separate from reference_audios.' },
+    reference_audios: { type: 'array', items: { type: 'string' }, description: 'Additional segment-specific reference audio paths (combined shared + segment <= 3; [] for none). Kept separate from reference_images.' }
   };
 }
 
@@ -1391,15 +1437,21 @@ export function createLongVideoTools(deps) {
         'Initializes a new per-chat long-video plan with shared settings: `audio_continuation` (optional, ON by default), `overlap_frames` (0/17/34, default 17), ' +
         '`ace_music` (optional ACE-Music V1 audio + lip-sync, OFF by default), `driving_audio`, shared `negative_prompt`, shared `first_frame`/`last_frame`, ' +
         'and separate shared `reference_images` (<=9 combined) and `reference_audios` (<=3 combined). ' +
-        'Next, call `add_long_video_segment` once per segment, inspect/modify with `view_long_video` / `edit_long_video` / `delete_long_video`, and finally run `process_long_video`.',
+        'Next, call `add_long_video_segment` once per segment, inspect/modify with `view_long_video` / `edit_long_video` / `delete_long_video`, and finally run `process_long_video`. ' +
+        'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
       inputSchema: {
         type: 'object',
         properties: {
           ...sharedProps,
           keep_segments: { type: 'boolean', description: 'If true, preserve existing segments while re-initializing shared settings (default: false, clears previous draft segments).' }
-        }
+        },
+        required: requiredParamNames(INIT_LONG_VIDEO_PARAM_SPECS)
       },
       async handler(args = {}) {
+        if (args?.s3_corrector === true) {
+          throw new PolicyError('"s3_corrector" is not supported for long video generation.');
+        }
+        assertRequiredVideoParams('init_long_video', args, INIT_LONG_VIDEO_PARAM_SPECS);
         const { scopeKey } = await currentScope();
         ensureLongVideoTables();
         const existing = loadLongVideoPlan(scopeKey);
@@ -1439,16 +1491,24 @@ export function createLongVideoTools(deps) {
         'Each segment has its own Ref2VA 6-section `prompt`, `seconds` (5..14.375, or 1 for dev; total <= 600s / 10 min), optional `negative_prompt`, optional `seed`, `cut_transition`, ' +
         'per-segment `first_frame`/`last_frame`, and additional separate `reference_images` and `reference_audios`. ' +
         'Optional 1-based `index` inserts at that position instead of appending. ' +
+        'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults. ' +
         promptRules,
       inputSchema: {
         type: 'object',
         properties: {
-          index: { type: 'number', description: 'Optional 1-based position to insert at (default: append at the end).' },
+          index: { type: ['number', 'null'], description: 'Optional 1-based position to insert at (pass null to append at the end).' },
           ...segProps
         },
-        required: ['prompt']
+        required: requiredParamNames(ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS)
       },
       async handler(args = {}) {
+        if (Array.isArray(args?.segments)) {
+          throw new PolicyError(
+            'add_long_video_segment accepts ONE segment per call (do not pass a "segments" array). ' +
+            'Call init_long_video, then add_long_video_segment for each segment one by one, then process_long_video.'
+          );
+        }
+        assertRequiredVideoParams('add_long_video_segment', args, ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS);
         const { scopeKey } = await currentScope();
         const plan = loadLongVideoPlan(scopeKey);
         if (!plan) {
@@ -1491,6 +1551,132 @@ export function createLongVideoTools(deps) {
         tx();
 
         return `Added long-video segment #${insertAt} (${seg.seconds}s). Plan now has ${totals.segment_count} segment(s), total ${totals.total_seconds}s / ${LONG_VIDEO_LIMITS.MAX_TOTAL_SECONDS}s (~${totals.estimated_frames} frames).`;
+      }
+    },
+    {
+      name: 'insert_long_video_segment',
+      description:
+        'Insert ONE segment at a specific 1-based `index` (`1..segment_count+1`) in this chat\'s initialized long-video plan, shifting subsequent segments down and renumbering them #1..#N. ' +
+        'Each segment has its own Ref2VA 6-section `prompt`, `seconds` (5..14.375, or 1 for dev; total <= 600s / 10 min), optional `negative_prompt`, optional `seed`, `cut_transition`, ' +
+        'per-segment `first_frame`/`last_frame`, and additional separate `reference_images` and `reference_audios`. ' +
+        'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults. ' +
+        promptRules,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          index: { type: 'number', description: 'Required 1-based position to insert at (1 = beginning, up to segment_count + 1).' },
+          ...segProps
+        },
+        required: requiredParamNames(INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS)
+      },
+      async handler(args = {}) {
+        if (Array.isArray(args?.segments)) {
+          throw new PolicyError(
+            'insert_long_video_segment accepts ONE segment per call (do not pass a "segments" array).'
+          );
+        }
+        assertRequiredVideoParams('insert_long_video_segment', args, INSERT_LONG_VIDEO_SEGMENT_PARAM_SPECS);
+        const { scopeKey } = await currentScope();
+        const plan = loadLongVideoPlan(scopeKey);
+        if (!plan) {
+          throw new PolicyError('No long-video plan initialized for this chat. Call `init_long_video` first.');
+        }
+        const rawIdx = Number(args.index);
+        const existingSegs = plan.segments.map((r) => r.segment);
+        const count = existingSegs.length;
+        if (!Number.isInteger(rawIdx) || rawIdx < 1 || rawIdx > count + 1) {
+          throw new PolicyError(`"index" must be an integer between 1 and ${count + 1}.`);
+        }
+        const seg = normalizeLongVideoSegment(args, {
+          sharedConfig: plan.config,
+          defaultSeconds: 5,
+          formatMiniMaxH3Prompt
+        });
+
+        const candidateList = [...existingSegs];
+        candidateList.splice(rawIdx - 1, 0, seg);
+        const totals = validateLongVideoPlanTotals(plan.config, candidateList);
+
+        const tx = db.transaction(() => {
+          if (rawIdx <= count) {
+            db.prepare(
+              "UPDATE long_video_segments SET seq_index = seq_index + 1, updated_at = datetime('now') WHERE scope_key = ? AND seq_index >= ?"
+            ).run(scopeKey, rawIdx);
+          }
+          db.prepare(
+            'INSERT INTO long_video_segments (scope_key, seq_index, segment_json) VALUES (?, ?, ?)'
+          ).run(scopeKey, rawIdx, JSON.stringify(seg));
+          db.prepare(
+            "UPDATE long_video_plans SET status = 'draft', error = NULL, updated_at = datetime('now') WHERE scope_key = ?"
+          ).run(scopeKey);
+        });
+        tx();
+
+        return `Inserted long-video segment at #${rawIdx} (${seg.seconds}s). Plan now has ${totals.segment_count} segment(s), total ${totals.total_seconds}s / ${LONG_VIDEO_LIMITS.MAX_TOTAL_SECONDS}s (~${totals.estimated_frames} frames).`;
+      }
+    },
+    {
+      name: 'remove_long_video_segment',
+      description:
+        'Remove ONE segment from this chat\'s long-video plan by its 1-based `index` (from `view_long_video`), renumbering remaining segments sequentially #1..#N.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          index: { type: 'number', description: 'Required 1-based segment index to remove (1..segment_count).' }
+        },
+        required: ['index']
+      },
+      async handler(args = {}) {
+        const { scopeKey } = await currentScope();
+        const plan = loadLongVideoPlan(scopeKey);
+        if (!plan) {
+          throw new PolicyError('No long-video plan initialized for this chat.');
+        }
+        const rawIdx = Number(args?.index);
+        if (!Number.isInteger(rawIdx) || rawIdx < 1) {
+          throw new PolicyError('Provide a valid positive 1-based segment "index" to remove.');
+        }
+        const tx = db.transaction(() => {
+          const row = db.prepare(
+            'SELECT id FROM long_video_segments WHERE scope_key = ? AND seq_index = ?'
+          ).get(scopeKey, rawIdx);
+          if (!row) return null;
+          db.prepare('DELETE FROM long_video_segments WHERE id = ?').run(row.id);
+          const remaining = compactLongSegmentIndices(scopeKey);
+          db.prepare("UPDATE long_video_plans SET status = 'draft', error = NULL, updated_at = datetime('now') WHERE scope_key = ?").run(scopeKey);
+          return { remaining };
+        });
+        const res = tx();
+        if (!res) throw new PolicyError(`No long-video segment found at index #${rawIdx}.`);
+        const refreshed = loadLongVideoPlan(scopeKey);
+        const totalSec = Number(refreshed.segments.reduce((a, r) => a + (Number(r.segment?.seconds) || 5), 0).toFixed(3));
+        return `Removed segment #${rawIdx} from this chat's long-video plan (${res.remaining} segment(s) remaining${res.remaining ? `, renumbered #1..#${res.remaining}, total ${totalSec}s` : ''}).`;
+      }
+    },
+    {
+      name: 'clear_long_video',
+      description:
+        'Clear this chat\'s long-video plan. By default (`segments_only: false`), deletes the entire long-video plan and all its segments so you can start fresh. ' +
+        'Pass `segments_only: true` to remove all segments while keeping the initialized shared settings.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          segments_only: {
+            type: 'boolean',
+            description: 'If true, clear only the segments while keeping shared settings. Default false clears the entire long-video plan and all segments.'
+          }
+        }
+      },
+      async handler(args = {}) {
+        const { scopeKey } = await currentScope();
+        const res = clearLongVideoPlan(scopeKey, { segmentsOnly: args?.segments_only === true });
+        if (!res.existed) {
+          return 'No long-video plan exists for this chat (already clear).';
+        }
+        if (res.scope === 'segments_only') {
+          return `Cleared ${res.removed_segments} segment(s) from this chat's long-video plan (shared settings kept).`;
+        }
+        return `Cleared this chat's long-video plan and ${res.removed_segments} segment(s).`;
       }
     },
     {
@@ -1660,14 +1846,17 @@ export function createLongVideoTools(deps) {
         'Step 3 of the split MiniMax H3 long-video workflow: process this chat\'s initialized long-video plan on gufo\'s dedicated `/v1/long-videos` endpoint. ' +
         'Batches prompt encoding across all segments in one pass, reuses the resident DiT session, preserves continuous audio when `audio_continuation` is ON (default), ' +
         'or generates ACE-Music V1 audio with H3 lip-sync when `ace_music.enabled` is true. ' +
-        'Closes the LLM server to free VRAM, streams live progress and full prompts to the tool call terminal, saves the final stitched MP4 into the chat folder, and restarts the LLM server.',
+        'Closes the LLM server to free VRAM, streams live progress and full prompts to the tool call terminal, saves the final stitched MP4 into the chat folder, and restarts the LLM server. ' +
+        'ALL parameters (including defaults) must be explicitly supplied on every call; omitting any parameter returns an error listing accepted values and defaults.',
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Optional output MP4 path relative to the chat folder. Default: ai_videos/long-video-<timestamp>.mp4.' }
-        }
+          path: { type: ['string', 'null'], description: 'Optional output MP4 path relative to the chat folder ("" or null for default ai_videos/long-video-<timestamp>.mp4).' }
+        },
+        required: requiredParamNames(PROCESS_LONG_VIDEO_PARAM_SPECS)
       },
       async handler(args = {}) {
+        assertRequiredVideoParams('process_long_video', args, PROCESS_LONG_VIDEO_PARAM_SPECS);
         const { scopeKey } = await currentScope();
         const plan = loadLongVideoPlan(scopeKey);
         if (!plan) {
@@ -1678,7 +1867,7 @@ export function createLongVideoTools(deps) {
           throw new PolicyError('Long-video plan has 0 segments. Add at least 1 segment with `add_long_video_segment` before calling `process_long_video`.');
         }
 
-        const baseName = str(args.path).trim() || str(plan.config.path).trim() || `ai_videos/long-video-${stamp()}.mp4`;
+        const baseName = cleanOptionalString(args.path) || cleanOptionalString(plan.config.path) || `ai_videos/long-video-${stamp()}.mp4`;
         const rel = /\.mp4$/i.test(baseName) ? baseName : `${baseName}.mp4`;
 
         db.prepare("UPDATE long_video_plans SET status = 'running', error = NULL, updated_at = datetime('now') WHERE scope_key = ?").run(scopeKey);

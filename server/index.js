@@ -13,6 +13,7 @@ import chatRouter from './routes/chat.js';
 import mcpRouter from './routes/mcp.js';
 import approvalsRouter from './routes/approvals.js';
 import questionsRouter from './routes/questions.js';
+import eventsRouter from './routes/events.js';
 import tasksRouter from './routes/tasks.js';
 import memoriesRouter from './routes/memories.js';
 import ideRouter from './routes/ide.js';
@@ -101,6 +102,7 @@ app.use('/api/chat', chatRouter);
 app.use('/api/mcp', mcpRouter);
 app.use('/api/approvals', approvalsRouter);
 app.use('/api/questions', questionsRouter);
+app.use('/api/events', eventsRouter);
 app.use('/api/tasks', tasksRouter);
 app.use('/api/memories', memoriesRouter);
 app.use('/api/ide', requireAdmin, ideRouter);
@@ -118,7 +120,7 @@ app.use((err, req, res, next) => {
 });
 
 const server = app.listen(PORT, HOST, async () => {
-  console.log(`RiSriGPT  →  http://${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`);
+  console.log(`[${new Date().toISOString()}] RiSriGPT  →  http://${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT} (PID ${process.pid})`);
   if (HOST === '0.0.0.0' || HOST === '::') {
     for (const a of lanAddresses()) console.log(`               →  http://${a}:${PORT}  (LAN)`);
   }
@@ -126,9 +128,31 @@ const server = app.listen(PORT, HOST, async () => {
   if (process.env.RISRIGPT_RESTARTED_FROM) {
     console.log(`[restart] Resumed after self-restart (previous PID ${process.env.RISRIGPT_RESTARTED_FROM}, new PID ${process.pid})`);
   }
-  const results = await connectAll();
-  for (const r of results) {
-    console.log(`[mcp] ${r.name}: ${r.status}${r.error ? ` (${r.error})` : r.toolCount != null ? ` — ${r.toolCount} tools` : ''}`);
+  try {
+    const results = await connectAll();
+    for (const r of results) {
+      console.log(`[mcp] ${r.name}: ${r.status}${r.error ? ` (${r.error})` : r.toolCount != null ? ` — ${r.toolCount} tools` : ''}`);
+    }
+  } catch (err) {
+    console.error('[mcp] connectAll failed:', err);
+  }
+});
+
+server.on('error', (err) => {
+  console.error(`[${new Date().toISOString()}] [server] listen/socket error:`, err);
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+    process.exit(1);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error(`[${new Date().toISOString()}] [server] unhandledRejection:`, reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error(`[${new Date().toISOString()}] [server] uncaughtException:`, err);
+  if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+    process.exit(1);
   }
 });
 

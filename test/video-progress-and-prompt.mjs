@@ -232,7 +232,14 @@ async function* sseEvents(body) {
 
 async function main() {
   console.log('\n== 1. MiniMax H3 Prompt Guide definitions ==');
-  const { MINIMAX_H3_PROMPT_RULES, formatMiniMaxH3Prompt, buildVideoRequest, videoTools } = await import('../server/services/builtin/videoServer.js');
+  const {
+    MINIMAX_H3_PROMPT_RULES,
+    formatMiniMaxH3Prompt,
+    buildVideoRequest,
+    videoTools,
+    buildDefaultVideoParams,
+    GENERATE_VIDEO_PARAM_SPECS
+  } = await import('../server/services/builtin/videoServer.js');
   check('MINIMAX_H3_PROMPT_RULES includes all 6 Ref2VA sections',
     MINIMAX_H3_PROMPT_RULES.includes('subject_definitions')
     && MINIMAX_H3_PROMPT_RULES.includes('summary')
@@ -310,12 +317,52 @@ async function main() {
     non_diegetic_music: 'Slow analog synth pads rising gently.'
   });
 
+  // 3a. Calling generate_video without default parameters returns detailed missing-parameter error via MCP/SSE
+  const convMissing = await api('/conversations', {
+    method: 'POST',
+    body: { title: 'video missing params test', workdir: workDir, approval_mode: 'auto' }
+  });
+  const convMissingId = convMissing.data.id;
+  const kickMissing = await fetch(`${BASE}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      conversation_id: convMissingId,
+      content: `call minimax_video__generate_video with ${JSON.stringify({ prompt: h3Prompt, path: 'should-not-run.mp4', seconds: 5 })}`,
+      use_tools: true
+    })
+  });
+  if (!kickMissing.ok) throw new Error(`POST /api/chat (missing params) failed: ${kickMissing.status}`);
+  const missingStream = await fetch(`${BASE}/api/chat/stream?conversation_id=${convMissingId}&last_event_id=0`);
+  const missingEvents = [];
+  for await (const evt of sseEvents(missingStream.body)) {
+    missingEvents.push(evt);
+    if (evt.event === 'done' || evt.event === 'idle' || evt.event === 'error') break;
+  }
+  const missingResultEvt = missingEvents.find((e) => e.event === 'tool_result')?.data;
+  check('MCP generate_video rejects missing default params with accepted values & defaults',
+    typeof missingResultEvt?.result === 'string'
+    && missingResultEvt.result.includes('requires all parameters to be explicitly supplied')
+    && missingResultEvt.result.includes('- size')
+    && missingResultEvt.result.includes('default: "512x512"')
+    && missingResultEvt.result.includes('accepted:')
+    && !fs.existsSync(path.join(workDir, 'should-not-run.mp4')),
+    JSON.stringify(missingResultEvt));
+
+  const fullDemoArgs = buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, {
+    prompt: h3Prompt,
+    path: 'demo.mp4',
+    seconds: 5,
+    pose_continuation_image: 'null',
+    first_frame: 'null',
+    last_frame: 'null'
+  });
   const kick = await fetch(`${BASE}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       conversation_id: convId,
-      content: `call minimax_video__generate_video with ${JSON.stringify({ prompt: h3Prompt, path: 'demo.mp4', seconds: 5 })}`,
+      content: `call minimax_video__generate_video with ${JSON.stringify(fullDemoArgs)}`,
       use_tools: true
     })
   });
@@ -352,12 +399,17 @@ async function main() {
   });
   const conv2Id = conv2.data.id;
 
+  const fullCancelArgs = buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, {
+    prompt: 'STALL_FOR_CANCEL',
+    path: 'aborted.mp4',
+    seconds: 5
+  });
   const kick2 = await fetch(`${BASE}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       conversation_id: conv2Id,
-      content: `call minimax_video__generate_video with ${JSON.stringify({ prompt: 'STALL_FOR_CANCEL', path: 'aborted.mp4', seconds: 5 })}`,
+      content: `call minimax_video__generate_video with ${JSON.stringify(fullCancelArgs)}`,
       use_tools: true
     })
   });
