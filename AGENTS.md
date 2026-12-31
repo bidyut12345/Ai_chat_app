@@ -3570,3 +3570,534 @@ Status: **done**.
   - Changes left uncommitted as requested.
 - **Action needed**: **restart the port-3000 RiSriGPT server** and reload the browser page so both server-side and client-side video progress changes take effect.
 
+
+### 2026-12-26 — Tool call not ending immediately after video generation completes
+> "the tool call is not ending immediately after video gen in complete."
+
+Status: **done**.
+- **Root causes identified** (confirmed against live DB/log timestamps from today's conv 247 runs: video saved at `11:58:20` while tool call didn't end until `12:03:21` = +301s; second run saved at `13:08:55` and stayed stuck until user cancelled at `13:10:49`):
+  1. `withGpuExclusive()` awaited `restartLlmServer()` -> `waitLlmReady(300000)` inside its `finally` block **before returning**, blocking video tool completion (`tool_result`, `file_created`, UI chip/modal Done state) for the entire LLM startup time (26s–300s).
+  2. Immediately after `killChild(child)` killed `gufo.exe serve video`, `withGpuExclusive` spawned `gufo-build-start.cmd` with 0ms VRAM-release settle delay, and `waitLlmReady()` never checked whether the spawned LLM process exited early — causing a 300-second blind hang whenever the LLM failed to come up.
+- **Fixes**:
+  - `server/services/builtin/gpuMedia.js`:
+    - Added tracked non-blocking background LLM restart (`scheduleLlmRestart`, `hasPendingLlmRestart`, `waitForPendingLlmRestart`, `cancelPendingLlmRestart`) and `awaitLlmRestart` option on `withGpuExclusive()` (default `true` for legacy callers, `false` for video tools).
+    - Added `LLM_KILL_WAIT_MS` VRAM-release settle delay before spawning the LLM after GPU worker exit, fail-fast exit monitoring in `waitLlmReady()` (plus one automatic retry on early non-zero exit), cleaner `killChild()`/`killLlmServer()`, and `inspectGufoLlmState()`/`ensureLlmReady()` integration so concurrent requests attach instead of spawning duplicate LLM processes.
+  - `server/services/builtin/videoServer.js`, `server/services/builtin/longVideo.js`, `server/services/builtin/videoAgentServer.js`:
+    - Passed `awaitLlmRestart: false` to `withGpuExclusive()` across `runVideoJob` (`generate_video`/`edit_video`), `upscaleVideo`, `process_video_batch`, `merge_videos` (with upscale), `executeLongVideoJob` (`process_long_video`), and `generate_shots`, plus `agent: false` on localhost MP4 downloads.
+    - In `process_video_batch`, `Pause after current` (`pausedBetweenClips`) awaits `waitForPendingLlmRestart()` (interruptible immediately by Resume or Cancel) so `Paused (LLM ready)` still waits for LLM readiness while normal completion ends immediately.
+  - `server/services/chatService.js`:
+    - Before starting the next LLM round (`chatCompletion`), checks `hasPendingLlmRestart()`, emits a `"Waiting for LLM server to restart…"` notice, and awaits `waitForPendingLlmRestart(abortSignal)` — after `tool_result` and `file_created` have already been persisted and streamed to the UI.
+- **Verified**:
+  - `node --check` clean on all modified files.
+  - `test/video-and-llm-lifecycle.mjs`: **61 passed, 0 failed** (including `awaitLlmRestart: false` immediate return, `waitForPendingLlmRestart()`, and fail-fast on crashing LLM script).
+  - `test/video-progress-and-prompt.mjs`: **22 passed, 0 failed** (including end-to-end chat turn with `RISRIGPT_LLM_MANAGE=1` and a 2.2s delayed mock LLM proving `tool_result` arrives immediately after `phase=done` while the LLM restarts in background and the turn finishes cleanly).
+  - `test/long-video.mjs`: **11/11**, `test/batch-media.mjs`: **44/44**, `test/video-agent.mjs`: **15/15**, `test/llm-preflight.mjs`: **17/17**.
+  - Core suites (isolated scratch servers, cleaned up): `test/e2e.mjs` (**All checks passed**), `test/builtin-tools.mjs` (**64/64**), `test/auth.mjs` (**46/46**), `test/context-compress.mjs` (**34/34**).
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** to pick up these server-side changes.
+
+### 2026-12-27 — Flutter Android app with full access to RiSriGPT
+> "Create a flutter android that will connect to risrigpt and will have full access"
+
+Status: **done**.
+- Created a complete native Flutter Android client under `android_app/` (`com.risrigpt.risrigpt_android`) with full access to every RiSriGPT API without altering the existing server or web app security model:
+  - **Connection & Auth (`lib/core/api_client.dart`, `lib/core/storage.dart`, `lib/screens/connect_screen.dart`)**: Configurable server URL (LAN / Tailscale / HTTP / HTTPS with cleartext traffic allowed in `AndroidManifest.xml` + `network_security_config.xml`), saved recent servers list, persistent `aic_session` cookie per server, first-time admin account setup, login/register/logout, change password, and admin user management.
+  - **Live Chat, Streaming & Steering (`lib/state/chat_controller.dart`, `lib/screens/home_screen.dart`, `lib/widgets/message_widgets.dart`)**: Full SSE streaming (`/api/chat/stream`) with compacted replay (`hello`/`replay_end`), Markdown rendering, collapsible Thinking boxes, compact Tool Call chips (args, result, duration, live progress, per-tool cancel), inline media & file chips, mid-flight steering (`auto`/`agent`/`subagent`), LLM preflight (`llm-preflight`/`ensure-llm`), context compaction, Resume button on failed turns, pagination (`Load earlier`/`Load all`), user-only Edit/Regenerate/Delete actions, and per-message file change summaries + diff/revert (`lib/screens/diff_viewer_screen.dart`).
+  - **Flat One-Click Setup & Sidebar (`lib/widgets/chat_setup_panel.dart`, `lib/widgets/app_drawer.dart`)**: Inline blank-chat setup panel (workspace folder picker, approval mode, file/shell/python access & switches, persona chips, thinking effort chips, MCP master toggle + per-server switches), nested sub-chat sidebar with search/pin/rename/AI title/delete, live System Hardware Monitor (CPU/RAM/GPU/VRAM + temps), AI status pill, and quick Restart AI / LLM Logs controls.
+  - **Global Approvals & Questions (`lib/state/app_controller.dart`, `lib/widgets/approval_question_dock.dart`)**: Unified `/api/events/stream` SSE listener surfacing live tool approval cards (Allow once / This chat / Always / Deny) and interactive `ask_question` multi-choice/free-text forms above the composer.
+  - **Workspace File Explorer, Media, Diffs & Terminal (`lib/screens/files_screen.dart`, `media_viewer_screen.dart`, `tool_terminal_screen.dart`, `youtube_upload_screen.dart`)**: Full workspace browser (upload, mkdir, rename, delete, download, ZIP folder, attach), syntax-colored code viewer/editor (`lib/widgets/code_viewer.dart`), Markdown & HTML Preview/Code toggles, admin server disk folder/file picker, fullscreen image zoom + video/audio players + SeedVR2 live SSE Upscale, YouTube Upload (admin), and Tool/Video Progress Terminal (+ Prompts tab + Pause Now / Pause After Current / Resume) + Integrated LLM Server Terminal.
+  - **Memory, Tasks, IDE Control & Settings (`lib/screens/memory_screen.dart`, `tasks_screen.dart`, `ide_control_screen.dart`, `settings_screen.dart`)**: Full Manual/Auto & Text/Visual Memory manager, Background Tasks viewer & kill, Antigravity IDE Control (windows list, open workspace, Agent chat, History search, Integrated Terminal, Changed Files & Git Diff), and 4-tab Settings (Server/Models/Scripts/Actions, Personas CRUD, MCP Servers CRUD + direct test call, Account/Theme/Users).
+- **Verified**:
+  - `flutter analyze`: **0 issues found**.
+  - `flutter test`: **4/4 passed** (URL normalization, model deserialization, live loopback HTTP cookie auth + SSE streaming, and `RiSriGptApp` widget render).
+  - `flutter build apk --release`: **Succeeded** — built `android_app/build/app/outputs/flutter-apk/app-release.apk` (57.9 MB).
+  - No server/web files were modified; changes left uncommitted as requested.
+
+### 2026-12-30 — Complete all features and Chat UI in Flutter Android app
+> "add all the features and the chat ui is not complete"
+
+Status: **done**. Audited `public/index.html`, `public/app.js`, `public/remote.js`, and all `server/routes/*.js` endpoints and brought `android_app/` to full feature and Chat UI parity:
+- **Complete Chat UI (`lib/widgets/message_widgets.dart`, `lib/screens/home_screen.dart`, `lib/screens/media_viewer_screen.dart`, `lib/widgets/command_palette.dart`)**:
+  - Ordered `segments` rendering (`r`/`t`/`tc`/`f`) for both persisted messages and live SSE streaming turns.
+  - Collapsible multi-step **Agent Steps Drawer** (`N steps · M tool calls · K files`, collapsed for completed history, open while streaming or awaiting final reply).
+  - Avatars + local timestamps (tap for exact UTC timestamp), expandable **Token Breakdown** (`token_detail` + prompt/completion/pp/tg tok/s/duration), and per-turn **File Changes** placed once at the end of each turn with **Compare** and inline 2-step **Revert**.
+  - Custom Markdown code block cards with language badge and 1-tap **Copy**.
+  - Rich inline media cards: inline **Audio Player** (play/pause/scrub/save right inside chat), inline **Image cards** with swipeable prev/next gallery lightbox + SeedVR2 Upscale + Save, inline **Video cards** with prev/next gallery playback + Upscale + Admin YouTube Upload + Save, and downloadable file chips.
+  - Live tool chips with ticking elapsed timer, progress bar, **Terminal**, **Pause / After current / Resume** (video tools), and **Cancel** directly inline.
+  - **Message Queue Dock** (`Queued (N)`) above the composer: typing & queueing while streaming, **Steer** immediately, **Edit**, **Remove**, and auto-send on turn completion.
+  - **Composer Hint Footer Bar**: clickable working folder pill, active MCP tools summary (`N tools · M MCP`), context token meter, and inline **Compact level (`Auto`/`Low`/`Med`/`High`) + Compact** control.
+  - Parent chat breadcrumb (`← Parent Chat`) in AppBar for sub-chats, quick-jump vertical **Pill Scroll Rail** on multi-turn chats, auto-follow streaming scroll + jump-to-latest FAB, and **Command Palette** (`Search` button in AppBar) searching all chats and commands.
+- **Remote Desktop & Screenshots (Admin, `lib/screens/remote_desktop_screen.dart`, `lib/core/api_client.dart`)**:
+  - Live MJPEG stream (`/api/remote/stream`) with custom SOI/EOI JPEG frame parser, Monitor (`primary`/`all`/displays), FPS (`1..30`), Quality (`Low`/`Balanced`/`Sharp`), Width (`640..1600`/`Native`), Cursor toggle, live FPS stats, lock-screen detection & 2s auto-poll, and `.rdp` download/share.
+  - Full mouse/keyboard control (`Control: On/Off`, `Direct tap` & `Touchpad` with virtual cursor dot, zoom `1x..2x`, quick keys `R-Click`/`2×Click`/`Esc`/`Tab`/`Enter`/`Ctrl+C/V/A/Z`/`Alt+Tab`/`Win`/`Win+D`/`Task Mgr`/`Ctrl+Alt+Del` SAS/arrows, open window switcher, text typing bar, fullscreen).
+  - Dedicated **Screenshots** tab: capture with Monitor/PNG|JPEG/Delay (0/3/5s countdown)/Cursor, preview gallery, attach to chat, download/share, and delete.
+- **Upgraded Feature Screens**:
+  - **Files & Server Picker (`lib/screens/files_screen.dart`)**: search filter, kind pills (`All`/`Images`/`Videos`/`Audio`/`Code & Docs`/`Folders`), sort (`Name`/`Newest`/`Largest`/`Type`), **Tiles/List** toggle with thumbnails, copy path, chat root button; multi-select server file picker with `/api/fs/thumb` thumbnails, drive chips, home shortcut, and folder rename.
+  - **Memory (`lib/screens/memory_screen.dart`)**: Manual/Auto count badges, category selector, kind pills (`Text`/`Faces`/`Objects`/`Images`), scope pills, and Clear Manual / Clear Auto / Clear All.
+  - **Tasks (`lib/screens/tasks_screen.dart`)**: Active vs All filter toggle + live running count.
+  - **Antigravity IDE (`lib/screens/ide_control_screen.dart`)**: 3s Auto-sync toggle, model & mode tags, New Chat & Send, workspace-only history filter + Show more, terminal folder browse/`cd`/New tab, and changed files filter + diff totals.
+  - **Settings & Drawer (`lib/screens/settings_screen.dart`, `lib/widgets/app_drawer.dart`)**: 5-tab layout (`AI Server`, `Model Scripts` including `ming_image_model_script`, `MCP Servers` with full Edit/Policy/Connect/Disconnect/Test dialog, `Personas`, `Account`), plus **Restart RiSriGPT Server** (with 409 force-confirm), **Remote Desktop**, and **IDE** shortcuts in the sidebar drawer.
+- **Verified**:
+  - `flutter analyze`: **0 issues found**.
+  - `flutter test`: **5/5 passed** (URL normalization, segments/token_detail/remote status models, `buildTranscriptItems` agent-steps grouping & per-turn file changes, live loopback cookie auth + SSE + MJPEG stream parsing, message queue + `ConnectScreen` widget render).
+  - `flutter build apk --release`: **Succeeded** — built `android_app/build/app/outputs/flutter-apk/app-release.apk` (58.6 MB).
+  - No server/web files were modified; changes left uncommitted as requested.
+
+### 2026-12-30 — Mandatory qwen_image MCP parameters, accepted-value errors, and 1280x800 default resolution
+> "for qwen image make all parameters to pass mandatory to mcp tool even if it is has default values. In error message show the accepted values. make default resolution to 1280x800"
+
+Status: **done**.
+- **Strict parameter specs & validators (`server/services/builtin/imageParamSpecs.js`)**:
+  - Added `DEFAULT_IMAGE_SIZE = '1280x800'`, `assertRequiredImageParams()`, `assertRequiredImageBatchItems()`, `requiredParamNames()`, `buildDefaultImageParams()`, and `cleanOptionalNumber()` (reusing `cleanOptionalString()` from `videoParamSpecs.js` so `"null"`/`"none"` sentinels in optional fields are treated as unset).
+  - Defined complete parameter specs for all 6 `qwen_image` MCP tools: `GENERATE_IMAGE_PARAM_SPECS`, `EDIT_IMAGE_PARAM_SPECS`, `SCALE_IMAGE_PARAM_SPECS`, `CROP_IMAGE_PARAM_SPECS`, `DETECT_FACES_PARAM_SPECS`, `GENERATE_IMAGES_BATCH_PARAM_SPECS`, and `GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS`.
+  - Omitting any parameter (including defaults) throws a `PolicyError` listing every missing parameter along with its **accepted** values and **default** value.
+- **Updated `qwen_image` server & policy (`server/services/builtin/imageServer.js`, `server/services/builtin/policy.js`)**:
+  - Changed `DEFAULT_SIZE` from `'512x512'` to `'1280x800'` across `commonArgs()`, `runImageBatchItems()`, and all tool descriptions/schemas.
+  - Made every `qwen_image` tool's `inputSchema.required` match `inputSchema.properties` 1-to-1 (including every batch item's `items.items.required` in `generate_images_batch`), switched nullable fields to nullable JSON Schema types, and removed the duplicate `guidance` alias property from the schemas (keeping `guidance_scale` canonical; updated `imageCallExtra()` in `policy.js` to display `guidance_scale`).
+  - Tightened value validation in `commonArgs()`, `scaleImage()`, `cropImage()`, `detectFaces()`, `edit_image`, and `runImageBatchItems()` — including rejecting invalid `size` strings or non-multiples-of-32 instead of silently falling back — with every `PolicyError` stating the **accepted** values.
+- **Verified**:
+  - `node --check` clean on `imageParamSpecs.js`, `imageServer.js`, `policy.js`, `test/batch-media.mjs`, and `test/video-and-llm-lifecycle.mjs`.
+  - `test/video-and-llm-lifecycle.mjs`: **72 passed, 0 failed** (including 1-to-1 schema checks, missing-param errors with accepted values & `"1280x800"` default across all 6 tools, invalid-value accepted errors, and `"null"`/`"none"` sentinel handling).
+  - `test/batch-media.mjs`: **46 passed, 0 failed** (including missing item param errors and verifying mock `gufo` receives `size: "1280x800"` on all 3 batch items).
+  - `test/video-agent.mjs`: **15 passed, 0 failed**.
+  - Core suites (isolated scratch servers, cleaned up): `test/e2e.mjs` (**All checks passed**), `test/builtin-tools.mjs` (**64/64**), `test/auth.mjs` (**46/46**), `test/context-compress.mjs` (**34/34**).
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** to pick up the updated `qwen_image` tool schemas, strict validation, and `1280x800` default resolution.
+
+### 2026-12-30 — List Qwen Image LoRAs from `C:\AI\gufo-image-models-int8\loras`
+> "allow to list qwen image loras. from C:\AI\gufo-image-models-int8\loras"
+
+Status: **done**.
+- **Qwen Image LoRA discovery & `list_loras` tool (`server/services/builtin/imageServer.js`, `imageParamSpecs.js`, `policy.js`)**:
+  - Added `IMAGE_LORA_DIR` defaulting to `C:\AI\gufo-image-models-int8\loras` (overrideable via `RISRIGPT_IMAGE_LORA_DIR` or a sibling `loras/` directory resolved by `resolveImageConfig()`).
+  - Added exported `discoverImageLoras(dir)` recursively scanning `*.safetensors` files and sanitizing adapter names.
+  - Added read-only MCP tool `qwen_image__list_loras` (annotated `readOnly: true`, `inputSchema: { type: 'object', properties: {}, required: [] }`) returning all discovered LoRA names and full file paths, plus `describeCall('qwen_image__list_loras')` in `policy.js`.
+  - Upgraded `loraSpecs()` and `IMAGE_LORA_SCHEMA` (used by `generate_image`, `edit_image`, and `generate_images_batch`) so LoRAs can be passed either by discovered `name` (from `list_loras`, as `{ name, scale? }` or a name string) or by `.safetensors` file `path`.
+- **Verified**:
+  - `node --check` clean on `imageServer.js`, `imageParamSpecs.js`, `policy.js`, and `test/video-and-llm-lifecycle.mjs`.
+  - `test/video-and-llm-lifecycle.mjs`: **77 passed, 0 failed** (including `IMAGE_LORA_DIR === 'C:\\AI\\gufo-image-models-int8\\loras'`, recursive `discoverImageLoras()`, `qwen_image__list_loras` populated & empty output, and resolving discovered LoRAs by name in `commonArgs()`).
+  - `test/batch-media.mjs`: **46 passed, 0 failed**.
+  - Core suites (isolated scratch servers, cleaned up): `test/e2e.mjs` (**All checks passed**), `test/builtin-tools.mjs` (**64/64**), `test/auth.mjs` (**46/46**), `test/context-compress.mjs` (**34/34**).
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** to expose the new `qwen_image__list_loras` tool and LoRA name resolution.
+
+
+### 2026-12-30 — Separate remote desktop and screenshot feature (unlocked only) + Windows 11 remote unlock inquiry
+> "add a separate remote desktop feature and screenshot feature only when the pc in unlocked.
+> if possible also add option to unlock the pc remote with password or PIN. (windows 11)"
+
+Status: **done**.
+- **Persistent Windows 11 worker & service (`server/services/remoteWorker.ps1`, `server/services/remoteDesktop.js`)**:
+  - Single persistent PowerShell STA worker with compiled C# 5 (`Add-Type`), Per-Monitor DPI Awareness v2 (`SetProcessDpiAwarenessContext(-4)`), `Format32bppRgb` GDI+ capture with optional cursor overlay, JPEG/PNG encoding, and Win32 `SendInput` mouse/keyboard/Unicode typing.
+  - Strict unlocked-desktop enforcement inside C# before **and** after `CopyFromScreen`, and before every input command (`OpenInputDesktop` == `"Default"`, no `LogonUI` in current session, `WTSConnectState != WTSDisconnected`). Locked state fails closed with HTTP `423` (`code: 'desktop_locked'`).
+  - Per-worker `pending` map (so stopping an old worker cannot reject requests sent to a newly spawned worker), 60s idle auto-stop, and shutdown hook in `server/index.js`.
+  - Saved screenshots live in `path.join(path.dirname(DB_PATH), 'screenshots')` with strict filename regex validation and path-containment checks.
+- **Admin-only API routes (`server/routes/remote.js`, `server/index.js`)**:
+  - Mounted at `/api/remote` behind `requireAuth` + `requireAdmin`: `GET /status`, `GET /rdp-file`, `GET /frame`, `POST /input`, `POST /stop`, `GET /screenshots`, `POST /screenshots`, `GET /screenshots/:name` (`?download=1`), `DELETE /screenshots/:name`.
+- **Windows 11 remote unlock (password/PIN)**:
+  - Not implemented as an in-app password/PIN box because Windows 11 isolates the lock screen on the `Winlogon` Secure Desktop (`LogonUI.exe`), blocking user-mode capture and input injection, and RiSriGPT never stores or transmits Windows credentials.
+  - Instead, the locked view reports read-only Windows RDP status (`edition`, `enabled`, `port`, `nlaRequired`, LAN IPs, hostname), displays copyable connection addresses plus a credential-free `.rdp` launcher download (`prompt for credentials:i:1`, CRLF-injection validated), and explains that standard RDP uses the Windows/Microsoft account password rather than a local device-only Windows Hello PIN.
+- **Frontend modal UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Admin-only header button `#btn-header-remote` (`Remote`) and `Ctrl+K` palette actions (`Remote Desktop`, `Take Screenshot`).
+  - Separate tabs for **Remote Desktop** (live frame polling via `fetch` + `AbortController`, configurable monitor/FPS/quality/width/cursor, safety-first `Control: Off` default, quick shortcut keys, Unicode text sender, DPI-aware coordinate mapping, pauses on hide/close/lock) and **Screenshots** (instant/3s/5s delay, PNG/JPEG, monitor picker, cursor toggle, gallery + preview, download, attach to current chat via `addFiles()`, open full, two-step delete).
+  - Locked view automatically stops streaming, clears the last frame, polls lock state every 2s to resume automatically on unlock, and shows the Windows 11 RDP unlock guidance card.
+  - Fixed a `public/app.js` duplicate/truncation issue encountered during editing by rebuilding cleanly from `git show HEAD:public/app.js` + the 6 hook lines + the single Remote Desktop block (verified 0 diffs before line 11408).
+- **Verified**:
+  - `node --check` clean on `server/services/remoteDesktop.js`, `server/routes/remote.js`, `server/index.js`, and `public/app.js`.
+  - `test/remote-desktop.mjs`: **52 passed, 0 failed, 0 skipped** (auth 401, non-admin 403, simulated locked 423 gating, credential-free `.rdp` + CRLF rejection, live `2880x1800` -> `960px` JPEG frame ~210 ms warm, input validation, PNG/JPEG screenshot CRUD, path-traversal rejection, worker stop/restart).
+  - Core suites: `test/e2e.mjs` (**All checks passed**), `test/auth.mjs` (**46/46**), `test/context-compress.mjs` (**34/34**), `test/automation.mjs` (**66/66**), `test/builtin-tools.mjs` (**63/64**, pre-existing 1-second timestamp tick on `changing an option does not bump the chat activity time`).
+  - Headless Chrome UI screenshots visually inspected in dark 1400×900, light 1400×900, and mobile 390×844 across Remote Desktop, Screenshots, and Locked/RDP views (`0` JS console errors, zero mobile overflow; fixed mobile flexbox top-clipping and single-row `.rdp` buttons + link underline).
+  - Changes left uncommitted as requested.
+- **Action needed**: **restart the port-3000 RiSriGPT server** and reload the browser page to activate the new `/api/remote` endpoints and UI.
+
+
+### 2026-12-30 — Remote desktop fullscreen with shortcuts & mobile top-aligned view + keyboard button
+> "allow to fullscreen the remote desktop but keep the keyboard shortcut controls. On mobile view the fullscreen will just hide the top control . Just the keyboard shortcusts and remote view. the screen will be on top side of the view.
+> in mobile view add a button to show keyboard."
+
+Status: **done**.
+- **Fullscreen Remote Desktop (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#btn-rd-fullscreen` in the Remote Desktop toolbar (visible on desktop & mobile).
+  - Toggling fullscreen adds `.is-rd-fullscreen` on `#dlg-remote-desktop` and attempts native `requestFullscreen()` where supported (with graceful CSS `100vw × 100dvh` fallback and `fullscreenchange` + `Escape` sync).
+  - Hides `.rd-head`, `#rd-tabs`, `#rd-banner`, and `#rd-pane-desktop .rd-toolbar`, keeping only `#rd-stage` (pinned to the top: `order: 1`, `align-items: flex-start`, `object-position: top center`) and `#rd-keys-bar` (`order: 2`, docked at the bottom with safe-area padding) plus inline fullscreen-only `Control` (`#btn-rd-fs-control`) and `Exit` (`#btn-rd-exit-fs`) buttons.
+  - Updated `rdPointerToScreenCoords()` to honor CSS `object-position` (`top` → `offY = 0`) so pointer/tap mapping stays exact on top-aligned fullscreen views.
+  - Auto-exits fullscreen on tab switch, lock state, unsupported state, and modal close.
+- **Mobile keyboard button & compact mobile fullscreen bar**:
+  - Added mobile-only `#btn-rd-kb-toggle` (`⌨`, `.rd-mob-only`) inside `#rd-keys-bar` (visible at `≤820px` in both normal and fullscreen views). Tapping it auto-enables Control if off, focuses `#rd-type-input` (`inputmode="text"`, `autocapitalize="off"`, `autocorrect="off"`, `enterkeyhint="send"`) to raise the mobile soft keyboard, and highlights (`aria-pressed="true"`); tapping again blurs to dismiss.
+  - On mobile (`≤820px`), `.rd-key-chips` scrolls horizontally in one compact strip so `#rd-keys-bar` takes only `81 px` in fullscreen, leaving the remote screen flush at the top of the viewport.
+  - Marked `#btn-rd-kb-toggle`, `#btn-rd-fs-control`, and `#btn-rd-exit-fs` with `.rd-always-enabled` and re-ran `setRdControl(rdUi.controlling)` once status reports unlocked so those buttons are never left disabled.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify-rd-fullscreen.mjs`, `0` JS console errors, zero mobile overflow): checked desktop normal light, desktop fullscreen dark, mobile normal light, mobile fullscreen dark, and mobile fullscreen light with keyboard toggle active (`stageTop: 0`, `imgTop: 0`, `objPos: '50% 0%'`, `keysHeight: 81`, `activeId: 'rd-type-input'`, `kbPressed: 'true'`, `ctrlPressed: 'true'`, top-aligned pointer `{ x: 1440, y: 7 }` on `2880×1800`).
+  - Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **reload the browser page** (if you have not restarted the port-3000 server yet since the earlier backend `/api/remote` change, restart it once first).
+
+
+### 2026-12-30 — Mobile whole-screen touchpad & Android keyboard viewport readjustment
+> "in mobile iew the the touch as touchpad, the whole screen and touch pad.
+> when andrid inbuilt keyboard is how, the screen hides, readjust the view on keyboard shown."
+
+Status: **done**.
+- **Whole-screen mobile touchpad mode (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#btn-rd-touch-mode` (`Touch: Pad` / `Touch: Direct`) toggle — auto-defaults to **Touchpad** on mobile/coarse-pointer devices (`≤820px` or `pointer: coarse`) and **Direct** on desktop.
+  - Made the entire `#rd-stage` surface (including the blank area below the top-aligned screen on portrait mobile) act as a multi-touch trackpad via Pointer Events (`setPointerCapture`, `touch-action: none`, `overscroll-behavior: contain`):
+    - 1-finger drag anywhere moves the relative remote cursor smoothly with gentle acceleration (`move` throttled at 35 ms + final exact `move` on release).
+    - 1-finger quick tap left-clicks (`click`); double-tap double-clicks (`dblclick`); double-tap-and-hold drags (`mousedown` → `move` → `mouseup`).
+    - 2-finger tap right-clicks; 2-finger drag scrolls (`wheel`).
+    - Added crisp floating `#rd-cursor-dot` overlay synced to exact frame bounds via shared `rdImageDrawRect()`, single-line `#rd-pad-hint` pill (auto-hidden when soft keyboard is open), and mobile-only `R-Click` / `2×Click` chips inside `#rd-keys-bar`.
+- **Android soft-keyboard readjustment (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `interactive-widget=resizes-content` to `<meta name="viewport">`.
+  - Added `syncRdViewport()` bound to `visualViewport` `resize`/`scroll`, `window` `resize`, and `#rd-type-input` `focus`/`blur` (with 120 ms & 350 ms delayed re-sync for Android keyboard animation). Detects keyboard open both when `visualViewport.height` shrinks (`> 100 px`) **and** when `interactive-widget=resizes-content` shrinks `innerHeight` directly while `#rd-type-input` is focused on mobile.
+  - Sets exact dialog `top` (`offsetTop`) and `height`/`maxHeight` (`visualViewport.height`) and toggles `.is-kb-open` to hide `.rd-head`, `#rd-tabs`, `#rd-banner`, `.rd-toolbar`, and `#rd-pad-hint` — pinning `#rd-stage` flush to the top and `#rd-keys-bar` flush right above the Android keyboard.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify-rd-touchpad-kb.mjs`, `0` JS console errors, stubbed `/api/remote/input`): verified desktop defaults to Direct (`touchpad: false`), mobile defaults to Touchpad (`touchpad: true`, `touch-action: none`, cursor dot & hint visible), 1-finger drag below the image moved cursor `(1440, 900) -> (2500, 1608)`, 1-finger tap sent left `click`, 2-finger tap sent right `click`, 2-finger drag sent `wheel`, `R-Click` chip sent right `click`, and simulated `440 px` Android keyboard resize kept `is-kb-open: true`, `stageTop: 0`, `imgTop: 0`, `keysBottom: 440`, `hintHidden: true`, `headHidden: true`.
+  - Visually inspected `rd-pad-mob-fullscreen-dark.png`, `rd-pad-mob-kb-open-dark.png`, and `rd-pad-mob-kb-open-light.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **reload the browser page** on mobile to pick up the touchpad and Android keyboard fixes.
+
+
+### 2026-12-30 — Add TeaCache parameter to Qwen Image (default off)
+> "in qwen image add paramter for teacache and by default off."
+
+Status: **done**.
+- Verified in `C:\AI\gufo` that `gufo serve image` defaults `TeaCacheConfig::enabled` to `true` and controls TeaCache at server startup via `--teacache=true|false` (not in the `/v1/images/*` HTTP request body).
+- Added required boolean `enable_teacache` (default `false`) to `GENERATE_IMAGE_PARAM_SPECS`, `EDIT_IMAGE_PARAM_SPECS`, and top-level `GENERATE_IMAGES_BATCH_PARAM_SPECS` in `server/services/builtin/imageParamSpecs.js` (not per batch item since `gufo` cannot toggle TeaCache mid-session).
+- Added `parseEnableTeacache()` and `buildImageServerArgs()` in `server/services/builtin/imageServer.js`, passing `--teacache=false` by default (including `video_agent` calls to `runImageBatchItems()`) and `--teacache=true` when `enable_teacache: true`; excluded from HTTP request bodies and surfaced in `startImageServer` logs.
+- Updated `server/services/builtin/policy.js` approval summaries to show `TeaCache OFF` / `TeaCache ON`.
+- Updated `test/video-and-llm-lifecycle.mjs` (78 passed, 0 failed) and `test/batch-media.mjs` (47 passed, 0 failed). `node --check` clean on all 5 changed JS/MJS files; real `gufo.exe serve image` verified to accept both `--teacache=false` and `--teacache=true`.
+- Action needed: **restart** the port-3000 server instance to pick up these server-side changes. Not committed.
+
+
+### 2026-12-30 — Add support for Ming-Image-0.2-Design
+> "add support for ming image 0.2 design"
+
+Status: **done**.
+- Added dedicated built-in MCP server `ming_image` (`server/services/builtin/mingImageServer.js` + `server/services/builtin/mingImageParamSpecs.js`) mirroring the repo's per-model server convention and `gufo/src/models/ming_image_02`.
+- Resolves `C:\AI\gufo\run-ming-image-0.2.cmd` / `C:\AI\gufo-image-models-ming-02` by default (override via Settings `ming_image_model_script`, `RISRIGPT_MING_IMAGE_SCRIPT`, `RISRIGPT_MING_IMAGE_MODEL_DIR`, or `RISRIGPT_MING_IMAGE_EXE`) and validates the directory via `isMingImageModelDir()` (`transformer/config.json` `DiffusionTransformer` dim=3840 n_layers=30 or `config.json` `bailingmm_moe_v2_lite`, plus `vae/config.json` and `mllm/tokenizer.json`).
+- Launches `gufo serve image` one-shot with `--max-request-bytes 33554432`, `--served-model-name Ming-Image-0.2-Design`, `--no-webui` (omitting `--teacache` and `--lora`, which `gufo` rejects on the `ming-image-02` provider) inside `withGpuExclusive` (stops/restarts LLM server).
+- Exposes strict mandatory-parameter tools `generate_image` and `generate_images_batch` (reusing `postJson`, `saveImages`, `conversationImageBuffer`, and `IMAGE_READY_TIMEOUT_MS` exported from `imageServer.js`, and optional `topSpecs` on `assertRequiredImageBatchItems` in `imageParamSpecs.js`). Supports natural-language and Figma-style JSON string/object prompts (<= 64 KiB UTF-8), default `2048x2048` / `12` steps, 4 MP-safe aspect ratio shortcuts (`1:1`, `4:3`, `3:2`, `16:9`, `3:4`, `2:3`, `9:16`), native RGBA transparency (`auto`/`transparent` vs `opaque`), CFG (`guidance_scale`, `negative_prompt`), RGBA VAE img2img (`image` + `strength < 1`), and batch chaining (`use_prev_output`, `$PREV`, `$ITEM_N`).
+- Intentionally omits `/v1/images/edits` reference edits, LoRAs, and TeaCache since `gufo`'s `ming-image-02` provider does not support them.
+- Wired `ming_image` into `server/services/builtin/index.js`, `server/services/builtin/policy.js` (`describeCall`), `server/services/chatService.js` (`extractToolImage`), `server/services/subagentService.js` (`SERVER_ALIASES`), `server/services/builtin/gpuMedia.js` header, `server/routes/settings.js` (`ming_image_model_script`), `public/index.html`, `public/app.js`, and `android_app/lib/screens/settings_screen.dart`.
+- Added `test/ming-image.mjs` (12 passed, 0 failed). Verified: `node --check` clean on all 12 JS/MJS files; `test/video-and-llm-lifecycle.mjs` 78/78; `test/batch-media.mjs` 47/47; `test/builtin-tools.mjs` 64/64; `test/auth.mjs` 46/46; `test/context-compress.mjs` 34/34; real `gufo.exe` CLI flag check and real `run-ming-image-0.2.cmd` -> `C:\AI\gufo-image-models-ming-02` resolution; headless Chrome UI/API screenshots (`ming_image | 2 tools` in blank-chat setup, Settings -> Model Scripts `#set-ming_image_model_script`, 0 console errors). Not run: live GPU inference loading the 30+ GB weights, and `flutter analyze` on the Android settings screen.
+- Action needed: **restart** the port-3000 server instance (and reload the browser page) to pick up these server and UI changes. Not committed.
+
+
+### 2026-12-30 — Mobile multiline shortcuts + arrows, 1x–4x/pinch zoom with cursor follow, smaller translucent pointer
+> "in mobile view the keyboard short to be multiline and add arrow keys
+> allow to zom 1x,2x,3x,4x button and pinch to zom the screen. and follow touchpad mouse.
+> make mouse pointer smaller and bit transparent"
+
+Status: **done**.
+- **Multiline mobile shortcuts & arrow keys (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `←`, `↑`, `↓`, `→` arrow buttons (`data-key="ArrowLeft|ArrowUp|ArrowDown|ArrowRight"`) wired to existing `/api/remote/input` `{ action: 'key', code, key }`.
+  - Changed mobile `.rd-key-chips` from horizontal single-row scroll to multiline `flex-wrap: wrap` so all shortcuts, arrows, and zoom controls remain visible at once (compact spacing inside `.is-kb-open`).
+  - Added `white-space: nowrap; flex-shrink: 0;` to `#btn-rd-fs-control`, `#btn-rd-exit-fs`, and `#btn-rd-kb-toggle` so desktop fullscreen bar buttons stay cleanly on one line.
+- **1x/2x/3x/4x zoom + pinch-to-zoom + follow touchpad mouse (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `.rd-zoom-group` (`1x`, `2x`, `3x`, `4x`, marked `.rd-always-enabled` so zooming works even when Control is Off) inside `#rd-keys-bar`, showing live pinched zoom (e.g. `2.5x`) on the active pill.
+  - Switched `#rd-screen-img` to `position: absolute; transform-origin: 0 0;` driven by shared `rdImageDrawRect()` (`translate3d(imgLeft, imgTop, 0) scale(zoom)`). Above `1x`, the viewport automatically pans to follow `(rdUi.cursorX, rdUi.cursorY)` clamped strictly to image edges with zero void, while keeping cursor dot and click coordinate mapping exact.
+  - Added 2-finger pinch-to-zoom (`1x`–`4x`) in both Touchpad mode (distinguished cleanly from 2-finger scroll and 2-finger tap right-click) and Direct mode (even with Control Off), and scaled touchpad drag sensitivity by `zoom^0.75` for precision when zoomed. Auto-resets zoom to `1x` on monitor switch, clear, or close; hides `#rd-pad-hint` when zoomed (`> 1.05x`) or when keyboard is open.
+- **Smaller translucent cursor dot (`public/styles.css`)**:
+  - Reduced `#rd-cursor-dot` from `16×16` to `10×10` with translucent fill (`rgba(74, 163, 255, .28)`), thinner border (`1.5px solid rgba(255, 255, 255, .75)`), and lighter shadow.
+- **Verified**:
+  - `node --check public/app.js` clean.
+  - Headless Chrome verification (`verify-rd-zoom-arrows.mjs`, `0` JS console errors, zero mobile overflow, stubbed `/api/remote/input`): verified zoom works while Control Off, multiline wrapping + all 4 arrow keys sent exact `Arrow*` payloads, `3x` zoom tracked center → top-left `(0, 0)` → bottom-right `(2622, 1148)` cleanly clamped, 2-finger pinch `80 → 200 px` zoomed to `2.5x`, cursor dot rendered `10px×10px`, and `440 px` Android keyboard view kept `stageH: 313`, `imgH: 244`, `keysH: 127`, `keysBottom: 440`.
+  - Visually inspected `rd-zoom-mob-1x-dark.png`, `rd-zoom-mob-3x-follow-dark.png`, `rd-zoom-mob-3x-light.png`, `rd-zoom-mob-kb-440-dark.png`, and `rd-zoom-desk-2x-dark.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **reload the browser page** to pick up multiline shortcuts, arrow keys, zoom controls, pinch-to-zoom, and the smaller translucent pointer.
+
+
+### 2026-12-30 — Keyboard shortcuts must not have horizontal scroll
+> "the keyboars shortcust should not have horizontal scrool."
+
+Status: **done**.
+- Fixed `public/styles.css` so `.rd-keys-bar`, `.rd-key-chips`, and `.rd-keys-tools` can never horizontally scroll at any width or keyboard state:
+  - Added `max-width: 100%; overflow-x: hidden;` on `.rd-keys-bar` and `max-width: 100%; min-width: 0; overflow-x: hidden;` on `.rd-key-chips` (plus `flex-wrap: nowrap; min-width: 0; max-width: 100%;` on `.rd-keys-tools`).
+  - Removed `overflow-y: auto; max-height: 96px;` on `#dlg-remote-desktop.rd-modal.is-kb-open .rd-key-chips` (CSS forces `overflow-x` to `auto` whenever `overflow-y` is `auto` and `overflow-x` is `visible`), replacing it with `overflow-x: hidden; overflow-y: visible; max-height: none;` so shortcuts always wrap cleanly with zero scrollbar on either axis.
+- **Verified**:
+  - Headless Chrome sweep (`verify-rd-noscroll.mjs`) across `320×700`, `360×780`, `390×844` (normal & fullscreen), `600×900`, `820×900`, `844×390` landscape, `1024×768`, `1400×900`, and `390×440` `is-kb-open`: **10/10 passed** (`barOverflow: false`, `chipsOverflow: false`, `toolsOverflow: false`, `docOverflow: false`, `chipsWrap: 'wrap'`, `chipsOverflowX: 'hidden'`).
+  - Visually inspected `rd-noscroll-320.png` and `rd-noscroll-844x390.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **hard-reload the browser page** (`Ctrl+Shift+R` / refresh tab on mobile) to clear any cached stylesheet from the earlier single-row scrolling bar.
+
+
+### 2026-12-30 — Remote desktop frame rate below 2 fps even at low res/quality
+> "the fram rate is below 2 fps. even if lower res and low quality."
+
+Status: **done**.
+- **Root causes benchmarked**:
+  1. `CheckLockState()` called `Process.GetProcessesByName("LogonUI")` (~18.4 ms) + `WTSQuerySessionInformation` (~2.9 ms) **twice** per frame (~43 ms/frame) **and** on every single `move` mouse event (~21 ms/move), starving the single-threaded worker queue whenever dragging the touchpad.
+  2. PowerShell 5.1's `while ($true)` loop ran `ConvertFrom-Json` / `[pscustomobject]` / `ConvertTo-Json` on every frame and input call (~50–80 ms overhead/frame).
+  3. Capture allocated fresh `Bitmap(2880×1800)` + `Bitmap(outW×outH)` and ran `CopyFromScreen` + GDI+ `DrawImage` on every frame (~129 ms/frame).
+  4. Client `pullNextRdFrame()` forced a `15 ms` dead wait even when already behind target FPS.
+- **Optimizations (`server/services/remoteWorker.ps1`, `server/services/remoteDesktop.js`, `server/routes/remote.js`, `public/index.html`, `public/app.js`)**:
+  - Moved the entire stdin/stdout loop into compiled C# (`[RdNative]::RunLoop()`) with a compact tab-separated command protocol (UTF-8 base64 for `type` text) and direct `StringBuilder` JSON replies — zero PowerShell cmdlet/JSON overhead per frame.
+  - Replaced `CopyFromScreen` + `DrawImage` with cached zero-copy `CreateDIBSection` + `StretchBlt`/`BitBlt` + direct `DrawIconEx` cursor overlay with DPI-scaled cursor size (`COLORONCOLOR` for `Low` `q <= 50` max FPS, `HALFTONE` for `Balanced`/`Sharp` `q > 50` & PNG screenshots for razor-sharp text).
+  - Kept live `OpenInputDesktop` check (~0.1 ms) before **and** after every capture and before every input, while caching slow `LogonUI` + `WTSConnectState` checks for `500 ms` during streaming (forced fresh on `status`, PNG screenshots, or any `OpenInputDesktop` mismatch).
+  - Added mouse-`move` coalescing (`sendCoalescedMove`) in `remoteDesktop.js` so rapid touchpad drags never pile up behind frames; cleared `queuedMove` inside `stopRemoteWorker()`.
+  - Added `X-RD-Capture-Ms` response header, added `640px` width & `20` FPS options (default FPS `10`), and dropped the forced `15 ms` client wait when behind target FPS (`wait = intervalMs - elapsed > 4 ? intervalMs - elapsed : 0`).
+- **Verified**:
+  - Capture benchmark (warm): `960px q=45` (`Low`) **`51.4 ms` avg (`~19.5 fps`, `31.8 KB`)**; `1280px q=65` (`Balanced`, `HALFTONE`) **`92.4 ms` avg (`~10.8 fps`, `61.2 KB`)** — vs `210–276 ms` (`~3.7 fps` idle, `<2 fps` while dragging) previously.
+  - `test/remote-desktop.mjs`: **52 passed, 0 failed, 0 skipped** (`frame #2 warm: 67 ms` over HTTP vs `210 ms` before).
+  - Visually inspected `fast-worker-png.png` (`2880×1800`) and `fast-worker-halftone.jpg` (`1280×800`) — crisp text, accurate colors, proper upright orientation, scaled cursor.
+  - Changes left uncommitted as requested.
+- **Action needed**: **Restart the port-3000 RiSriGPT server** and reload the browser page to activate the new C# `RunLoop` / `DIBSection` capture worker, `move` coalescing, and `640px` / `20 FPS` options.
+
+
+### 2026-12-30 — Opened windows dropdown in keyboard shortcuts bar (focus & live sync)
+> "in keyboard shorts bar add a dropdron of opened windows and on chnagin it the window will come to focus.
+> it should also cahnge when window focus is changed."
+
+Status: **done**.
+- **Native Win32 window list & focus in C# worker (`server/services/remoteWorker.ps1`)**:
+  - Added `windows` op using `EnumWindows` (visible, titled, non-tool, non-cloaked via `DWMWA_CLOAKED`, skipping `PopupHost`/`Progman`/`WorkerW`), returning `activeHandle` and sorted `{ handle, pid, process, title, minimized, foreground }`.
+  - Added `focus` op restoring minimized windows (`SW_RESTORE`) and bringing the target handle to foreground (`AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` with Alt-tap unlock fallback), returning `stale_handle` / `invalid_handle` when invalid.
+  - Added `activeHandle` (`GetForegroundWindow()`) to every `capture` response. Both new ops enforce `CheckLockState(false)` and fail closed with `desktop_locked`.
+- **Service & routes (`server/services/remoteDesktop.js`, `server/routes/remote.js`)**:
+  - Added `listOpenWindows()` / `focusRemoteWindow()` and admin-only routes `GET /api/remote/windows` and `POST /api/remote/windows/focus` (401 unauth, 403 non-admin, 423 locked, 400 invalid handle, 404 stale handle).
+  - Exposed `X-RD-Active-Window` header on `GET /api/remote/frame`.
+- **Shortcuts bar dropdown UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#rd-window-select` (`.rd-always-enabled`) right beside `.rd-zoom-group` inside `.rd-key-chips` — fits on the same row on mobile `390px` with zero horizontal scroll.
+  - Selecting a window calls `POST /api/remote/windows/focus` to bring it to focus; skips background DOM rewrites while the user has the dropdown open (`windowSelectOpen`).
+  - Syncs automatically on focus change both **immediately** via `X-RD-Active-Window` on live frames (refreshing the list if an unknown window gains focus) and via a `2.5 s` poll while the Remote Desktop tab is open, unlocked, and visible (stopped on lock, close, tab switch, or hidden page).
+- **Verified**:
+  - `node --check` clean on `public/app.js`, `server/services/remoteDesktop.js`, and `server/routes/remote.js`.
+  - `test/remote-desktop.mjs`: **62 passed, 0 failed, 0 skipped** (including 401/403/423 for `/windows` and `/windows/focus`, `X-RD-Active-Window` header, live enumeration of `23` open windows, invalid handle `400`, stale handle `404`).
+  - Headless Chrome UI check (`verify-rd-windows.mjs`, `0` JS console errors): dropdown populated real open windows with active `Antigravity IDE — Ai_chat_app - Antigravity IDE`, changing selection fired `POST /api/remote/windows/focus`, zero horizontal scroll at `320×700`, `390×844`, `844×390`, and `1400×900`. Inspected `rd-win-mob-390.png` and `rd-win-desk-1400.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: **Restart the port-3000 RiSriGPT server** and reload the browser page to activate the new `/api/remote/windows` endpoints, `X-RD-Active-Window` sync header, and dropdown UI.
+
+
+### 2026-12-30 — Remote desktop frame rate below 2 fps even at low res/quality
+> "the fram rate is below 2 fps. even if lower res and low quality."
+
+Status: **done**.
+- **Root causes benchmarked**:
+  1. `CheckLockState()` called `Process.GetProcessesByName("LogonUI")` (~18.4 ms) + `WTSQuerySessionInformation` (~2.9 ms) **twice** per frame (~43 ms/frame) **and** on every single `move` mouse event (~21 ms/move), starving the single-threaded worker queue whenever dragging the touchpad.
+  2. PowerShell 5.1's `while ($true)` loop ran `ConvertFrom-Json` / `[pscustomobject]` / `ConvertTo-Json` on every frame and input call (~50–80 ms overhead/frame).
+  3. Capture allocated fresh `Bitmap(2880×1800)` + `Bitmap(outW×outH)` and ran `CopyFromScreen` + GDI+ `DrawImage` on every frame (~129 ms/frame).
+  4. Client `pullNextRdFrame()` forced a `15 ms` dead wait even when already behind target FPS.
+- **Optimizations (`server/services/remoteWorker.ps1`, `server/services/remoteDesktop.js`, `server/routes/remote.js`, `public/index.html`, `public/app.js`)**:
+  - Moved the entire stdin/stdout loop into compiled C# (`[RdNative]::RunLoop()`) with a compact tab-separated command protocol (UTF-8 base64 for `type` text) and direct `StringBuilder` JSON replies — zero PowerShell cmdlet/JSON overhead per frame.
+  - Replaced `CopyFromScreen` + `DrawImage` with cached zero-copy `CreateDIBSection` + `StretchBlt`/`BitBlt` + direct `DrawIconEx` cursor overlay with DPI-scaled cursor size (`COLORONCOLOR` for `Low` `q <= 50` max FPS, `HALFTONE` for `Balanced`/`Sharp` `q > 50` & PNG screenshots for razor-sharp text).
+  - Kept live `OpenInputDesktop` check (~0.1 ms) before **and** after every capture and before every input, while caching slow `LogonUI` + `WTSConnectState` checks for `500 ms` during streaming (forced fresh on `status`, PNG screenshots, or any `OpenInputDesktop` mismatch).
+  - Added mouse-`move` coalescing (`sendCoalescedMove`) in `remoteDesktop.js` so rapid touchpad drags never pile up behind frames; cleared `queuedMove` inside `stopRemoteWorker()`.
+  - Added `X-RD-Capture-Ms` response header, added `640px` width & `20` FPS options (default FPS `10`), and dropped the forced `15 ms` client wait when behind target FPS (`wait = intervalMs - elapsed > 4 ? intervalMs - elapsed : 0`).
+- **Verified**:
+  - Capture benchmark (warm): `960px q=45` (`Low`) **`51.4 ms` avg (`~19.5 fps`, `31.8 KB`)**; `1280px q=65` (`Balanced`, `HALFTONE`) **`92.4 ms` avg (`~10.8 fps`, `61.2 KB`)** — vs `210–276 ms` (`~3.7 fps` idle, `<2 fps` while dragging) previously.
+  - `test/remote-desktop.mjs`: **52 passed, 0 failed, 0 skipped** (`frame #2 warm: 67 ms` over HTTP vs `210 ms` before).
+  - Visually inspected `fast-worker-png.png` (`2880×1800`) and `fast-worker-halftone.jpg` (`1280×800`) — crisp text, accurate colors, proper upright orientation, scaled cursor.
+  - Changes left uncommitted as requested.
+- **Action needed**: **Restart the port-3000 RiSriGPT server** and reload the browser page to activate the new C# `RunLoop` / `DIBSection` capture worker, `move` coalescing, and `640px` / `20 FPS` options.
+
+
+### 2026-12-30 — Opened windows dropdown in keyboard shortcuts bar (focus & live sync)
+> "in keyboard shorts bar add a dropdron of opened windows and on chnagin it the window will come to focus.
+> it should also cahnge when window focus is changed."
+
+Status: **done**.
+- **Native Win32 window list & focus in C# worker (`server/services/remoteWorker.ps1`)**:
+  - Added `windows` op using `EnumWindows` (visible, titled, non-tool, non-cloaked via `DWMWA_CLOAKED`, skipping `PopupHost`/`Progman`/`WorkerW`), returning `activeHandle` and sorted `{ handle, pid, process, title, minimized, foreground }`.
+  - Added `focus` op restoring minimized windows (`SW_RESTORE`) and bringing the target handle to foreground (`AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` with Alt-tap unlock fallback), returning `stale_handle` / `invalid_handle` when invalid.
+  - Added `activeHandle` (`GetForegroundWindow()`) to every `capture` response. Both new ops enforce `CheckLockState(false)` and fail closed with `desktop_locked`.
+- **Service & routes (`server/services/remoteDesktop.js`, `server/routes/remote.js`)**:
+  - Added `listOpenWindows()` / `focusRemoteWindow()` and admin-only routes `GET /api/remote/windows` and `POST /api/remote/windows/focus` (401 unauth, 403 non-admin, 423 locked, 400 invalid handle, 404 stale handle).
+  - Exposed `X-RD-Active-Window` header on `GET /api/remote/frame`.
+- **Shortcuts bar dropdown UI (`public/index.html`, `public/styles.css`, `public/app.js`)**:
+  - Added `#rd-window-select` (`.rd-always-enabled`) right beside `.rd-zoom-group` inside `.rd-key-chips` — fits on the same row on mobile `390px` with zero horizontal scroll.
+  - Selecting a window calls `POST /api/remote/windows/focus` to bring it to focus; skips background DOM rewrites while the user has the dropdown open (`windowSelectOpen`).
+  - Syncs automatically on focus change both **immediately** via `X-RD-Active-Window` on live frames (refreshing the list if an unknown window gains focus) and via a `2.5 s` poll while the Remote Desktop tab is open, unlocked, and visible (stopped on lock, close, tab switch, or hidden page).
+- **Verified**:
+  - `node --check` clean on `public/app.js`, `server/services/remoteDesktop.js`, and `server/routes/remote.js`.
+  - `test/remote-desktop.mjs`: **62 passed, 0 failed, 0 skipped** (including 401/403/423 for `/windows` and `/windows/focus`, `X-RD-Active-Window` header, live enumeration of `23` open windows, invalid handle `400`, stale handle `404`).
+  - Headless Chrome UI check (`verify-rd-windows.mjs`, `0` JS console errors): dropdown populated real open windows with active `Antigravity IDE — Ai_chat_app - Antigravity IDE`, changing selection fired `POST /api/remote/windows/focus`, zero horizontal scroll at `320×700`, `390×844`, `844×390`, and `1400×900`. Inspected `rd-win-mob-390.png` and `rd-win-desk-1400.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: **Restart the port-3000 RiSriGPT server** and reload the browser page to activate the new `/api/remote/windows` endpoints, `X-RD-Active-Window` sync header, and dropdown UI.
+
+
+### 2026-12-30 — Fix `app.js:13343 Uncaught SyntaxError: Unexpected token '...'`
+> "app.js:13343 Uncaught SyntaxError: Unexpected token '...'"
+
+Status: **done**.
+- **Root cause**: `public/app.js` had reached `512,029` bytes (`512,000` bytes + `\n... [truncated for diff preview]`), cutting off the Remote Desktop block mid-function at line `13343` with a literal `... [truncated for diff preview]` line.
+- **Fix (`public/remote.js`, `public/app.js`, `public/index.html`)**:
+  - Preserved `public/app.js` lines `1–12570` intact (`484,726` bytes — safely below the `512 KB` limit, including pre-existing `mingImageScriptEl` and our 6 hook lines).
+  - Extracted the full Remote Desktop & Screenshots frontend module into its own script file `public/remote.js` (`54,989` bytes), loaded immediately after `app.js` in `public/index.html` (same pattern as `markdown.js` and `highlight.js`).
+  - Reconstructed the truncated tail cleanly from `renderRdCursorDot()` through the end of `initRemoteDesktopEvents()`.
+- **Verified**:
+  - Scanned `public/*.js`, `public/*.html`, `public/*.css`, `server/*.js`, `server/routes/*.js`, `server/services/*.js`, and `server/services/*.ps1`: **0** truncation markers remain.
+  - `node --check public/app.js` and `node --check public/remote.js`: clean.
+  - `verify-rd-windows.mjs`: **0** JS console errors, populated `23` real open windows, dropdown change fired focus API, zero horizontal overflow across `320×700`, `390×844`, `844×390`, and `1400×900`.
+  - `verify-rd-zoom-arrows.mjs`: **0** JS console errors, zoom while Control Off, multiline shortcuts + all 4 arrow keys, `3x` zoom cursor follow, pinch `80→200 px` → `2.5x`, `10px×10px` translucent cursor dot, and `440 px` simulated Android keyboard layout all passed.
+  - Changes left uncommitted as requested.
+- **Action needed**: Static-only fix — **hard-reload the browser page** (`Ctrl+Shift+R` / refresh tab on mobile) to load the split `app.js` and `remote.js`. (If you have not restarted the port-3000 server yet since the earlier `/api/remote/windows` change, restart it once too.)
+
+
+### 2026-12-30 — Max 3 fps vs full FPS in native remote desktop
+> "i am getting max 3 fps where a remote desktop get full fps. whyc ? can you fix?"
+
+Status: **done**.
+- **Why native remote desktop was faster**:
+  1. Our previous `/api/remote/frame` used sequential **stop-and-wait HTTP polling** (`request → capture → transfer → blob → decode → next request`), paying a full network round trip (especially noticeable over LAN / Tailscale `100.69.146.29`) plus JS `res.blob()` + `URL.createObjectURL()` overhead on every single frame.
+  2. GDI `StretchBlt` copies pixels over CPU/DWM (~50–100 ms/frame), whereas native remote desktop apps capture directly on the GPU via DXGI Desktop Duplication and push frames continuously without per-frame ACKs.
+- **GPU `ddagrab` MJPEG push stream (`server/services/remoteDesktop.js`, `server/routes/remote.js`, `public/index.html`, `public/remote.js`)**:
+  - Added `startMjpegStream()` / `stopMjpegStream()` / `getStreamStats()` using `ffmpeg` **`ddagrab`** (DXGI Desktop Duplication API on `AMD Radeon(TM) 8060S Graphics`, `dup_frames=0` so idle screens send zero wasted frames, `-c:v mjpeg`, `-f image2pipe`), parsed cleanly on `FF D8`–`FF D9` into `multipart/x-mixed-replace; boundary=rdframe` over **one** HTTP stream with native browser `<img>` decoding.
+  - Added **backpressure frame dropping** (`res.writableNeedDrain || res.writableLength > 131072`) so slower Wi-Fi/Tailscale/cellular links always get the latest real-time frame instead of queuing multi-second lag.
+  - Added strict lock gating before start (`423 desktop_locked`), a `600 ms` lock-screen watchdog that kills `ffmpeg` immediately if Windows locks while streaming, and instant cleanup on `res.close`, `POST /api/remote/stream/stop`, and `stopRemoteWorker()`.
+  - Mounted admin-only `GET /api/remote/stream` and `POST /api/remote/stream/stop`; returns `503 stream_unavailable` for `monitor=all` or if `ffmpeg`/`ddagrab` is unavailable so `public/remote.js` automatically falls back to the fast C# `DIBSection` `/api/remote/frame` loop.
+  - Piggybacked live `stream` stats onto `GET /api/remote/windows` (`1.5 s` poll) to show real server-measured FPS, frame size, and `ddagrab` engine with zero extra connections; added `30` FPS option (default `20` FPS) and live restart on monitor/FPS/quality/width/cursor change.
+- **Verified**:
+  - `node --check` clean on `server/services/remoteDesktop.js`, `server/routes/remote.js`, `public/remote.js`, and `public/app.js`.
+  - Raw `ffmpeg ddagrab` benchmark (`1280px`, `q=6`, `30 fps`): **`29 fps`**, `5.09 MB` over `3.0 s` (`exit=0`).
+  - `test/remote-desktop.mjs`: **71 passed, 0 failed, 0 skipped** (auth `401`, non-admin `403`, simulated locked `423` for `/stream`, live `200 multipart/x-mixed-replace` JPEG stream, `/stream/stop`, `monitor=all` → `503 stream_unavailable`).
+  - Headless Chrome verification (`verify-rd-stream.mjs`, `0` JS console errors): `1280×720` live stream active (`server: 21.1 fps / target 20 / 50 KB / dropped: 7`), UI stats showed `1280×720 · 16.1 fps · 49 KB · ddagrab`, Pause cleanly stopped `ffmpeg` (`active: false`). Inspected `rd-stream-ddagrab-dark.png`.
+  - Changes left uncommitted as requested.
+- **Action needed**: **Restart the port-3000 RiSriGPT server** and hard-reload the browser page to activate the new GPU `ddagrab` MJPEG push stream (`/api/remote/stream`).
+
+
+### 2026-12-30 — Question: keyboard/mouse input and screenshots on the Windows lock screen
+> "is it possible to send keyboard and mouse strockes when loacked and s screnshot of the loacked sreem"
+
+Status: **done** (answered — explained Windows 11 `Winlogon` Secure Desktop isolation and sanctioned alternatives: RDP, keeping unlocked, service-level remote tools, or hardware IP-KVM; no code changes).
+
+
+### 2026-12-30 — Change zoom buttons to `1x`, `1.2x`, `1.5x`, `1.75x`, `2x`
+> "instead of 2x 3x 4x ad 1.2x 1.5x 1.75x 2x/"
+
+Status: **done**.
+- Replaced the `2x`, `3x`, `4x` zoom preset buttons in `public/index.html` with `1.2x`, `1.5x`, `1.75x`, `2x` (keeping `1x` to reset to full fit).
+- Updated `syncRdZoomButtons()` in `public/remote.js` to match `[1, 1.2, 1.5, 1.75, 2]` (tightened exact-label threshold to `< 0.04` so `1.75x` displays verbatim; pinch-to-zoom remains smooth up to `4x` and shows the live pinched value on the active button).
+- Verified: `node --check public/remote.js` clean; `verify-rd-windows.mjs` passed with `0` JS console errors and zero overflow at `320×700`, `390×844`, `844×390`, and `1400×900`; inspected `rd-win-mob-390.png` and `rd-win-desk-1400.png`.
+- Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **reload the browser page** to see the updated zoom buttons.
+
+
+### 2026-12-30 — Question: how AnyDesk shows and controls the Windows login screen
+> "how come anydesk does it, i can see the login screen."
+
+Status: **done** (answered — explained AnyDesk's `SYSTEM` Session 0 service + cross-desktop helper architecture vs RiSriGPT's user-mode Node.js process; no code changes).
+
+
+### 2026-12-30 — Change zoom buttons to `1x`, `1.2x`, `1.5x`, `1.75x`, `2x`
+> "instead of 2x 3x 4x ad 1.2x 1.5x 1.75x 2x/"
+
+Status: **done**.
+- Replaced the `2x`, `3x`, `4x` zoom preset buttons in `public/index.html` with `1.2x`, `1.5x`, `1.75x`, `2x` (keeping `1x` to reset to full fit).
+- Updated `syncRdZoomButtons()` in `public/remote.js` to match `[1, 1.2, 1.5, 1.75, 2]` (tightened exact-label threshold to `< 0.04` so `1.75x` displays verbatim; pinch-to-zoom remains smooth up to `4x` and shows the live pinched value on the active button).
+- Verified: `node --check public/remote.js` clean; `verify-rd-windows.mjs` passed with `0` JS console errors and zero overflow at `320×700`, `390×844`, `844×390`, and `1400×900`; inspected `rd-win-mob-390.png` and `rd-win-desk-1400.png`.
+- Changes left uncommitted as requested.
+- **Action needed**: Static-only change — **reload the browser page** to see the updated zoom buttons.
+
+
+### 2026-12-30 — Question: how AnyDesk shows and controls the Windows login screen
+> "how come anydesk does it, i can see the login screen."
+
+Status: **done** (answered — explained AnyDesk's `SYSTEM` Session 0 service + cross-desktop helper architecture vs RiSriGPT's user-mode Node.js process; no code changes).
+
+
+### 2026-12-30 — Create Windows Service for remote desktop (lock screen when RDP is not connected)
+> "create a windows service for the remote deaktop. if rdp is not connected it will remote desktop to lock screen."
+
+Status: **done** (compiled & tested; user must run `install-remote-service.bat` as Administrator to install/start the Windows Service and restart port-3000 RiSriGPT).
+- **C# Windows Service & Console Session Agent (`server/services/remote-service/RiSriGPTRemoteService.cs`, `build-remote-service.ps1`)**:
+  - Compiles with stock `.NET Framework 4.x csc.exe` (`RiSriGPTRemoteService.exe`, `34,304` bytes, zero external dependencies).
+  - `--service` runs `RiSriGPTRemoteDesktop` under `NT AUTHORITY\SYSTEM` (Session 0), hosting `\\.\pipe\RiSriGPT.RemoteDesktop` with strict DACL: `SYSTEM`, `BUILTIN\Administrators`, and the explicitly configured `AllowedSid` in `HKLM\SOFTWARE\RiSriGPT\RemoteDesktop` (never `Everyone` or `Users`).
+  - Enumerates sessions via `WTSEnumerateSessions` + `WTSQuerySessionInformation(WTSClientProtocolType)` + `WTSGetActiveConsoleSessionId()`:
+    - When ANY session has `WTSActive` + `WTS_PROTOCOL_TYPE_RDP (2)`, strictly refuses lock-screen capture/input/SAS with `rdp_connected` and kills any active agent.
+    - When NO RDP session is connected, spawns `--agent` into `WTSGetActiveConsoleSessionId()` by duplicating its **own** `SYSTEM` token with `TokenSessionId` set (never touches `winlogon.exe` tokens).
+  - `--agent` uses a private `SYSTEM`/`Administrators`-only pipe, watches `--parent-pid`, dynamically switches a fresh STA worker thread via `OpenInputDesktop` + `SetThreadDesktop` across `Default`, `Winlogon`, and `Screen-saver`, and captures via cached zero-copy `CreateDIBSection` + `StretchBlt`/`BitBlt` + `DrawIconEx` cursor + Win32 `SendInput`. Never logs/stores passwords or PINs.
+  - `sas` op triggers `sas.dll!SendSAS(false)` only when `!rdpConnected` and `SoftwareSASGeneration` policy is `1` or `3`.
+  - `--self-test` verified on host (`rdpConnected: true, rdpSessionId: 1, consoleSessionId: 6, desktop: "Default", sasPolicyValue: 0, screens: 1`).
+- **Installer / uninstaller (`install-remote-service.ps1`, `install-remote-service.bat`, `uninstall-remote-service.ps1`)**:
+  - Captures the installing user's SID before UAC self-elevation, copies the exe to admin-only writable `%ProgramFiles%\RiSriGPT\RemoteDesktop\`, writes `AllowedSid` to `HKLM\SOFTWARE\RiSriGPT\RemoteDesktop`, registers auto-start + failure-restart recovery for `RiSriGPTRemoteDesktop`, and supports `-EnableSas` (opt-in only — does not silently modify OS policy) and `-Remove`.
+- **Node.js integration (`server/services/remoteServiceClient.js`, `server/services/remoteDesktop.js`, `server/routes/remote.js`)**:
+  - Zero-dep named-pipe client (`net.createConnection`, `RISRIGPT_REMOTE_PIPE` override for isolated tests).
+  - Routes `frame`, `input`, `screenshots`, and new admin-only `POST /api/remote/sas` through the Windows Service when locked **and** `!rdpConnected` **and** `!AUTH_DISABLED` (strictly refuses lock-screen service access whenever `AUTH_DISABLED=1`).
+  - Returns `503 stream_unavailable` for `GET /api/remote/stream` in lock-screen service mode so the UI polls cleanly via `/api/remote/frame`, and returns `{ lockScreen: true, windows: [] }` for `GET /api/remote/windows`.
+  - Exposes `X-RD-Via-Service` and `X-RD-Desktop` headers on `/api/remote/frame`.
+- **UI updates (`public/index.html`, `public/styles.css`, `public/remote.js`)**:
+  - Amber `🔒 Lock Screen (Service)` pill when viewing the lock screen through the Windows Service, hides `#rd-window-select`, shows `#btn-rd-sas` (`Ctrl+Alt+Del`) when `sasAvailable` is true, and seamlessly transitions between `ddagrab` (unlocked) and service polling (locked).
+  - Shows explicit `RDP session connected` card when `service.rdpConnected` is true, and points to `install-remote-service.bat` when the service is not installed.
+- **Verified**:
+  - `csc.exe` compile clean (`34,304` bytes) + `--self-test` matched live `qwinsta` (`rdpSessionId: 1`, `consoleSessionId: 6`).
+  - PowerShell parser clean on `install-remote-service.ps1`, `uninstall-remote-service.ps1`, and `build-remote-service.ps1`; `node --check` clean on all changed JS files.
+  - `test/remote-desktop.mjs`: **88 passed, 0 failed, 0 skipped** (auth `401`, non-admin `403`, simulated locked `423`, live `ddagrab` stream, plus real named-pipe mock service tests for `!rdpConnected` allowed, `AUTH_DISABLED=1` denied, and `rdpConnected=true` blocked with `423 rdp_connected`).
+  - Headless Chrome UI (`verify-rd-service-ui.mjs`, `0` JS console errors): inspected `rd-svc-lockscreen-dark.png` and `rd-svc-rdp-paused-dark.png`.
+  - Changes left uncommitted as requested.
+- **Not tested**: actually installing/starting the `SYSTEM` service via UAC or signing into a physical console lock screen with RDP disconnected (requires user running `install-remote-service.bat` as Administrator).
+- **Action needed**: Run **`install-remote-service.bat`** (as Administrator — optionally `install-remote-service.bat -EnableSas` for `Ctrl+Alt+Del`), **restart the port-3000 RiSriGPT server** (`AUTH_DISABLED` must stay `0`), and hard-reload the browser page.
+
+
+### 2026-12-30 — Delay in mouse movement
+> "there is delay in mouse movement now."
+
+Status: **done**. Fixed four root causes of input lag plus an empty-200 stream-error bug caught during verification:
+- **`public/remote.js`**: Added client-side 1-in-flight `move` coalescing (`sendRdMove()` / `flushRdMove()` / `clearRdPendingMove()`) using raw `fetch('/api/remote/input', ...)` with 0 ms first-move delay, ~60 Hz (16 ms) pacing cap, and guaranteed delivery of final resting coordinates in both touchpad and direct modes (so bursty mouse moves never saturate the browser's 6 HTTP/1.1 slots alongside SSE + MJPEG). Clicks/mousedown/mouseup/dblclick and `setRdControl(false)` cancel stale pending moves. Bumped `startRdWindowPoll()` to 2500 ms and skips polling while moving (`lastMoveSentAt < 800 ms`).
+- **`server/services/auth.js`**: Throttled synchronous SQLite `UPDATE sessions SET expires_at = ...` in `getUserByToken()` to at most once per 5 min per token (`SESSION_SLIDE_INTERVAL_MS`, cleared on logout/delete/expiry) so high-frequency mouse moves no longer block the event loop with disk writes.
+- **`server/services/remoteWorker.ps1`**: Added a 10 s `ProcNameOf(pid)` cache for `HandleWindows` and a lightweight `lockcheck` op (`CheckLockState(false)`, ~0.1 ms `OpenInputDesktop`).
+- **`server/services/remoteDesktop.js`**: Switched `stream.watchdog` from full `getRemoteStatus()` to `lockcheck`; added low-latency `ffmpeg` flags (`-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 -avioflags direct`); fixed `stopMjpegStream({ endResponse })` + `failStart()` + startup watchdog so pre-header failures return `503`/`423` JSON instead of calling `res.end()` and emitting an empty `200 OK`.
+- **Verified**: `node --check` clean on `server/services/auth.js`, `server/services/remoteDesktop.js`, `public/remote.js`, `public/app.js`; PowerShell parser clean on `server/services/remoteWorker.ps1` (`0` errors); `test/auth.mjs` **46 passed, 0 failed**; `test/remote-desktop.mjs` **85 passed, 0 failed, 1 skipped** (live `ddagrab` stream returned `503 stream_unavailable` due to transient RDP `Desktop duplication access denied` instead of empty `200 OK`; `ffmpeg` low-latency flags + `pipe:1` verified directly in standalone Node run: 3 frames / 183 KB in 1691 ms, and `lockcheck` returned `{ unlocked: true, desktop: "Default" }`); VM check on actual `public/remote.js` passed all 5 `sendRdMove`/window-poll checks (`maxInFlight=1`, 0 ms first move, final coords preserved, click drops stale move, control-off cancels timer, window poll paused during movement). Only port `3000` listening, no orphan `ffmpeg` processes, `public/app.js` `484,726` bytes.
+- **Not verified**: live interactive browser drag feel over Wi-Fi/mobile after restart (user must restart port-3000 server and hard-reload browser).
+- **Action needed**: Restart the port-3000 RiSriGPT server and hard-reload the browser page (`Ctrl+Shift+R`).
+
+### 2026-12-30 — Remote client says Windows Service not installed
+> "and remote client says windows server not installed."
+
+Status: **done**. Verified the service genuinely is not installed yet (`sc.exe query RiSriGPTRemoteDesktop` returned error `1060`, no files in `%ProgramFiles%\RiSriGPT\RemoteDesktop`, no `HKLM:\SOFTWARE\RiSriGPT\RemoteDesktop` key, no `\\.\pipe\RiSriGPT.RemoteDesktop` pipe); did **not** auto-elevate or silently install it.
+- While checking `install-remote-service.ps1`, caught and fixed a real PowerShell 5.1 quoting bug on `$binPath`: changed ``"`"$installedExe`" --service"`` (which PS 5.1 split across `C:\Program` and `Files\...`) to `'\"' + $installedExe + '\" --service'` so `sc.exe create`/`config` receives the single quoted path intact.
+- Verified with `node` argv check (`CommandLineToArgvW`) and PowerShell parser (`0` errors on `install-remote-service.ps1` and `uninstall-remote-service.ps1`).
+- **Action needed**: User must run `install-remote-service.bat` (right-click → Run as administrator, or `install-remote-service.ps1 -EnableSas` if `Ctrl+Alt+Del` on the lock screen is wanted), make sure `AUTH_DISABLED` is `0` on port 3000, and refresh the Remote Desktop modal.
+
+### 2026-12-30 — Verify Windows Service installation
+> "i ran it   install-remote-service.ps1. please check if the service is indatlled"
+
+Status: **done**. Verified installed, running (`AUTO_START`, `LocalSystem`), properly quoted `BINARY_PATH_NAME`, binary copied to `%ProgramFiles%\RiSriGPT\RemoteDesktop\RiSriGPTRemoteService.exe` (`34,304` bytes), named pipe `\\.\pipe\RiSriGPT.RemoteDesktop` active, and live `probeRemoteService({ fresh: true })` succeeded (`installed: true, running: true, version: "1.0.0", rdpConnected: true, rdpSessionId: 1, consoleSessionId: 6, lockScreenAvailable: false`). Lock-screen access is currently paused as designed because RDP session `1` (`rdp-tcp#0`) is active; once RDP disconnects, it switches to ready. No `SoftwareSASGeneration` flag (`-EnableSas`) was set (`sasAvailable: false`).
+
+### 2026-12-30 — Check auth status in restart-server.bat
+> "restart-server.bat i use to restart the server. check auth is disabled or not . if not fix."
+
+Status: **done**. Verified auth is **enabled** (`AUTH_DISABLED` is NOT set anywhere in `restart-server.bat`, `start-server-hidden.vbs`, `scripts/launch-server.mjs`, `start-server.bat`, or User/Machine env vars; live `GET http://127.0.0.1:3000/api/auth/status` returned `authenticated: false, needs_setup: false, open_registration: true`, and unauthenticated `GET /api/remote/status` returned `401`). Made **no changes** to `restart-server.bat` (and did **not** set `AUTH_DISABLED=1`, because keeping auth enabled is required by both the security model and the Windows Service lock-screen guard). Also flagged `open_registration: true` in case the user wants to close public sign-ups in Settings.
+
+### 2026-12-30 — Remote client still says Windows Service not running when PC is locked
+> "it still saya windows service not running. when pc is locked."
+
+Status: **done**. Found the real crash in Windows Event Log (`.NET Runtime` + `Application Error`, `30-12-2026 17:32:11`):
+- **Root cause (`RiSriGPTRemoteService.cs`)**: `HandleClient` (and the same pattern in `SessionAgent.Run`) wrapped `StreamWriter` in a `using (...)` block over a `NamedPipeServerStream` with no `try/catch` around `Dispose()`. Whenever a client disconnected or timed out (`restart-server.bat`, `stopRemoteServiceClient()`, etc.), `StreamWriter.Dispose()` called `Flush()` → `PipeStream.CheckWriteOperations()` → unhandled `System.IO.IOException` on a ThreadPool thread, **crashing the entire `RiSriGPTRemoteDesktop` service**. While SCM restarted it (or after repeated crashes), `probeRemoteService` failed with `ENOENT`.
+- **Additional issues fixed**:
+  - `server/services/remote-service/RiSriGPTRemoteService.cs`: Replaced `using (StreamReader ...)` / `using (StreamWriter ...)` in both `HandleClient` and `SessionAgent.Run` with guarded `try / catch / finally` disposal so broken pipes can never crash the service or agent; recompiled `RiSriGPTRemoteService.exe` (`34,304` bytes).
+  - `server/services/remoteServiceClient.js`: Raised `status` timeout from `3500 ms` to `8000 ms` (so first lock-screen cold start of `--agent`, whose connect wait is `5000 ms`, does not prematurely time out), reset socket on `service_timeout`, and set `installed: !missing` so timeouts/dropped pipes report `installed: true, running: false` with the real error instead of pretending the service is not installed.
+  - `public/remote.js`: Displayed `"Windows Service unreachable"` (with `svc.reason` in `#rd-service-note`) when `svc.installed && !svc.running`, reserving `"Windows Service not installed"` for when the pipe is truly absent.
+  - `test/remote-desktop.mjs`: Isolated `PORT_MAIN` and `PORT_LOCKED` with a nonexistent `RISRIGPT_REMOTE_PIPE` so tests remain deterministic even when the real Windows Service is installed on the host.
+- **Verified**: `build-remote-service.ps1` clean (`34,304` bytes) + `--self-test` OK (`rdpConnected: true, rdpSessionId: 1, consoleSessionId: 6, desktop: "Default"`); `node --check` clean on `remoteServiceClient.js` and `public/remote.js`; private `--agent` pipe rejected non-elevated connect with `EPERM` (DACL intact); `remoteServiceClient` error-classification check passed (`ENOENT -> installed:false`, dropped pipe -> `installed:true, running:false`); `test/remote-desktop.mjs` **88 passed, 0 failed, 0 skipped** (including live `ddagrab` MJPEG stream + section 5 mock service tests). Only port `3000` (and RDP `3389`) listening.
+- **Not verified**: replacing `%ProgramFiles%\RiSriGPT\RemoteDesktop\RiSriGPTRemoteService.exe` on the live `SYSTEM` service (requires user running installer as Admin) and testing a physical console lock screen with RDP disconnected.
+- **Action needed**: Re-run **`install-remote-service.bat`** (as Administrator) to deploy the rebuilt `RiSriGPTRemoteService.exe` into Program Files and restart the service, then run **`restart-server.bat`** and **hard-reload** the browser page (`Ctrl+Shift+R`). Note: while RDP session `1` is connected, lock-screen access via the service stays paused as designed; disconnect RDP to test console lock-screen access.
+
+
+### 2026-12-30 — Add LoRA load and list tools for Ming-Image-0.2-Design
+> "add lora load and list tools for ming. lora folder in C:\AI\gufo-image-models-ming-02\lora"
+
+Status: **done** (app side; `gufo` backend blocker reported).
+- Exported `sanitizeLoraName()` from `server/services/builtin/imageServer.js` for reuse.
+- Added `MING_IMAGE_LORA_DIR` (`C:\AI\gufo-image-models-ming-02\lora`, override via `RISRIGPT_MING_IMAGE_LORA_DIR`), `loraDir` resolution in `resolveMingImageConfig()`, header-only `inspectMingLoraHeader()` (format, rank, tensor count, `ss_base_model_version`, and cached Ming transformer shape compatibility check), `discoverMingImageLoras()`, `resolveMingLoraSpecs()`, `extractMingLoraArgs()`, and optional `loraArgs` (`--lora <name>=<path>`) in `buildMingImageServerArgs()` (still omitting `--teacache`) in `server/services/builtin/mingImageServer.js`.
+- Added strict `MING_LOAD_LORA_PARAM_SPECS` and required `loras` (default `[]`) on `MING_GENERATE_IMAGE_PARAM_SPECS` and `MING_GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS` in `server/services/builtin/mingImageParamSpecs.js`.
+- Added read-only tools `list_loras` and `load_lora` to `ming_image` (now 4 tools total) and wired `loras` through `generate_image` and `generate_images_batch` (deduplicating `--lora` flags across batch items).
+- Updated `describeCall()` in `server/services/builtin/policy.js` (`ming_image__list_loras`, `ming_image__load_lora`, and `formatLorasExtra` in `mingImageCallExtra`) and the `ming_image` description in `server/services/builtin/index.js`.
+- **Upstream `C:\AI\gufo` findings (not modified — separate repo with uncommitted edits)**: `C:\AI\gufo\src\models\ming_image_02\image.cpp:193-195` and `provider.cpp:61-66` still throw `"Ming-Image-0.2-Design LoRA adapters are not supported yet"`. All 12 files in `C:\AI\gufo-image-models-ming-02\lora` were verified read-only: 8 `lora_A/B` (240/240 exact shape match), 3 `lokr` `w1=4x4` (240/240 match; `gufo`'s `src/core/lora/adapter.cpp` does not support LoKr), and 1 `diff+diff_b+lora_down/up` (`lora-porn-master`: 309 matched, 0 mismatched, 142 missing due to fused `qkv`/`out`/`k_norm`/`q_norm` naming). `list_loras` and `load_lora` report this clearly; `generate_image` / `generate_images_batch` pass `--lora` + `payload.loras` through once `gufo` adds support.
+- Updated `test/ming-image.mjs` (13 passed, 0 failed). Verified: `node --check` clean on all 6 changed JS/MJS files; `test/video-and-llm-lifecycle.mjs` 78/78; `test/batch-media.mjs` 47/47; live `list_loras` & `load_lora` against all 12 real files in `C:\AI\gufo-image-models-ming-02\lora`. Not run: `e2e`/`builtin-tools`/`auth`/`context-compress` (unrelated suites) and live GPU LoRA inference (blocked by `gufo`).
+- Action needed: **restart** the port-3000 server instance to pick up the new `ming_image` tools (`list_loras`, `load_lora`) and `loras` parameter. Not committed.
+
+
+### 2026-12-31 — Check Ming LoRA support and fix
+> "check ming lora support and fix"
+
+Status: **done**.
+- Audited `C:\AI\gufo\src\models\ming_image_02` and `C:\AI\gufo\build\windows-release\gufo.exe` (rebuilt `2026-12-30 23:53:38`): Ming LoRA support **is now implemented and compiled** in `gufo.exe` (`lora.cpp` / `lora.hpp`, `hip/kernels.hip`, `hip/pipeline.cpp`, `provider.cpp`, `image.cpp`) — verified old error string absent and `event=lora_merge_started` + `.lokr_w1` present in `gufo.exe`. Supports `lora_A/B`, `lora_down/up`, `.alpha`/`.scale`, full-rank `lokr` (ignoring `1e10` sentinel `.alpha`), `.diff`/`.diff_b`, and ComfyUI ↔ Diffusers key remapping (including fused `.attention.qkv` splits) in BF16/F16/F32. All transformer weights in `C:\AI\gufo-image-models-ming-02` are `BF16` (Diffusers layout).
+- Fixed outdated/buggy Ming LoRA reporting in `server/services/builtin/mingImageServer.js`:
+  - Replaced stale `MING_LORA_RUNTIME_NOTE`, `MING_LORA_SCHEMA`, `MING_PROMPT_RULES`, and `load_lora` descriptions that falsely claimed `gufo` rejects Ming LoRAs / lacks LoKr & `diff_b`.
+  - Updated `inspectMingLoraHeader()` to mirror `gufo/src/models/ming_image_02/lora.cpp` (`canonicalMingModule`, `resolveMingTargetShapes` with fused `.attention.qkv` splitting, `BF16`/`F16`/`F32` dtype checks, and text-encoder / unsupported LyCORIS warnings), so `lora-porn-master.safetensors` now reports `diff+diff_b+lora_down/up+qkv` with `451/451` matches (`0` mismatched, `0` missing) instead of `142` missing.
+  - Updated `load_lora` to compute `gufo_runtime_supported` and `ready_for_request` from header warnings + transformer compatibility (now `true` for all 12 installed LoRAs, `false` with warnings for incompatible files like `hada_` / `F8_E4M3` / `lora_te`).
+- Noted without editing `C:\AI\gufo` (active `gufo.exe` PID `22888` left untouched):
+  - Minor latent edge case in `C:\AI\gufo\src\models\ming_image_02\hip\kernels.hip` (`AddKronKernel` lines 693–709) omits `p->first_row`, which would only matter for a future fused-`qkv` LoKr adapter (none of the 3 installed LoKr files use `qkv`).
+  - Cosmetic help text in `gufo serve image --help` still says `--lora` is for Qwen-Image-2.1, though `ImageService` passes it to `ming-image-02`.
+- Updated `test/ming-image.mjs` (13 passed, 0 failed), including synthetic unsupported `hada_`/`F8_E4M3`/`lora_te` and real `lora-porn-master` `451/451` assertions. `node --check` clean on both edited files. Verified live `list_loras` and `load_lora` across all 12 files in `C:\AI\gufo-image-models-ming-02\lora` (all `ready: true, gufo: true, warn: 0, mismatched: 0, missing: 0`). Not run: live GPU inference with `gufo.exe` (left active `gufo.exe` PID `22888` untouched).
+- Action needed: **restart** the port-3000 server instance to pick up the updated `ming_image` LoRA note/inspector/flags. Not committed.

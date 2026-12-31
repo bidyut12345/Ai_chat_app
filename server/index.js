@@ -17,12 +17,14 @@ import eventsRouter from './routes/events.js';
 import tasksRouter from './routes/tasks.js';
 import memoriesRouter from './routes/memories.js';
 import ideRouter from './routes/ide.js';
+import remoteRouter from './routes/remote.js';
 import authRouter from './routes/auth.js';
 import { attachUser, requireAuth, requireAdmin } from './services/auth.js';
 import { connectAll, stopAll } from './services/mcpManager.js';
 import { BUILTIN_SERVERS } from './services/builtin/index.js';
 import { denyAll } from './services/approvals.js';
 import { stopSystemMetrics } from './services/systemMetrics.js';
+import { stopRemoteWorker } from './services/remoteDesktop.js';
 import { registerShutdownHandler, serverBootInfo } from './services/selfRestart.js';
 
 import os from 'node:os';
@@ -106,6 +108,7 @@ app.use('/api/events', eventsRouter);
 app.use('/api/tasks', tasksRouter);
 app.use('/api/memories', memoriesRouter);
 app.use('/api/ide', requireAdmin, ideRouter);
+app.use('/api/remote', requireAdmin, remoteRouter);
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 
@@ -167,6 +170,7 @@ async function shutdown(signal, { exitCode = 0, reason = 'shutdown' } = {}) {
       : 'The app shut down while waiting for your decision.'
   );
   stopSystemMetrics();
+  stopRemoteWorker();
   await Promise.race([
     Promise.resolve(stopAll()).catch(() => {}),
     new Promise((r) => setTimeout(r, 2000))

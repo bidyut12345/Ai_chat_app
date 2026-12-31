@@ -575,10 +575,38 @@ try {
       assert.notEqual(last.parsed.segments[0].prompt, last.parsed.segments[1].prompt);
       assert.equal(last.parsed.segments[0].negative_prompt, 'dark shadows');
       assert.equal(last.parsed.segments[1].negative_prompt, 'flicker, jitter');
+      assert.equal(last.parsed.segments[0].seed, undefined);
+      assert.equal(last.parsed.segments[1].seed, 99, 'single explicit segment seed override should be preserved');
       assert.ok(last.uploadedFields.includes('reference_image_0'));
       assert.ok(last.uploadedFields.includes('reference_audio_0'));
       assert.ok(last.uploadedFields.includes('seg_0_reference_image_0'));
       assert.ok(last.uploadedFields.includes('seg_0_reference_audio_0'));
+    });
+
+    await test('buildLongVideoRequest deduplicates repeated identical per-segment seeds while keeping distinct seeds', async () => {
+      const { buildLongVideoRequest } = await import('../server/services/builtin/longVideo.js');
+      const dup = buildLongVideoRequest(
+        { size: '512x512', seed: 42 },
+        [
+          { prompt: SAMPLE_PROMPT_1, seconds: 5, seed: 42 },
+          { prompt: SAMPLE_PROMPT_2, seconds: 5, seed: 42 },
+          { prompt: SAMPLE_PROMPT_1, seconds: 5, seed: 42 }
+        ]
+      );
+      assert.equal(dup.payload.gufo.seed, 42);
+      assert.equal(dup.payload.segments[0].seed, undefined);
+      assert.equal(dup.payload.segments[1].seed, undefined);
+      assert.equal(dup.payload.segments[2].seed, undefined);
+
+      const distinct = buildLongVideoRequest(
+        { size: '512x512', seed: 42 },
+        [
+          { prompt: SAMPLE_PROMPT_1, seconds: 5, seed: 101 },
+          { prompt: SAMPLE_PROMPT_2, seconds: 5, seed: 102 }
+        ]
+      );
+      assert.equal(distinct.payload.segments[0].seed, 101);
+      assert.equal(distinct.payload.segments[1].seed, 102);
     });
 
     await test('edit_long_video enables ace_music and process_long_video spawns gufo with --music-model', async () => {

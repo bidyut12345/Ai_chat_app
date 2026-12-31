@@ -2220,7 +2220,7 @@ export const videoAgentTools = [
           } finally {
             if (child) await killChild(child);
           }
-        }, { signal: reporter.signal });
+        }, { signal: reporter.signal, awaitLlmRestart: false });
 
         // Mix any per-shot reference_audios (dialogue, SFX, BGM) now that GPU video server is closed
         for (const { shot, finalShotAbs } of pendingAudioMixes) {
@@ -2588,8 +2588,8 @@ const AGENT_LONG_SEGMENT_PROPS = {
   seconds: { type: 'number', description: 'Segment duration in seconds: 5..14.375 (default: project shot_seconds = 8; or 1 for dev). Total across all segments <= 600s (10 min).' },
   prompt: { type: ['string', 'null'], description: 'Optional explicit Ref2VA 6-section prompt ("" or null to compile automatically from refs + action/dialogue fields).' },
   negative_prompt: { type: ['string', 'null'], description: 'Optional per-segment negative prompt overriding shared negative_prompt ("" or null for none).' },
-  seed: { type: ['number', 'null'], description: 'Optional per-segment RNG seed (or null).' },
-  cut_transition: { type: 'boolean', description: 'Hard scene cut at start of this segment instead of visual continuation (default false).' },
+  seed: { type: ['number', 'null'], description: 'Optional per-segment RNG seed. Pass null (recommended) so each segment automatically gets a unique seed (base_seed + index); NEVER repeat the same seed across multiple segments.' },
+  cut_transition: { type: 'boolean', description: 'Set false (default) to continue seamlessly from the previous segment\'s ending visuals in latent space (no extra <Picture N> slot is added—do NOT write [keyframe completion] unless attaching first_frame/last_frame). Set true for a new camera angle, framing, pose, or scene cut.' },
   first_frame: { type: ['string', 'null'], description: 'Optional segment opening keyframe image path ("" or null for none).' },
   last_frame: { type: ['string', 'null'], description: 'Optional segment closing keyframe image path ("" or null for none).' },
   character_refs: { type: 'array', description: 'Additional per-segment character sheet refs from studio/project.json ([] for none).' },

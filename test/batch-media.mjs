@@ -25,6 +25,8 @@ const upscalerDir = path.join(tmpDir, 'upscaler-seedvr2');
 const jobsDir = path.join(tmpDir, 'jobs');
 const manifestPath = path.join(vidModelDir, 'manifest.json');
 const imgStartsLog = path.join(tmpDir, 'img-starts.log');
+const imgArgsLog = path.join(tmpDir, 'img-args.log');
+const imgReqsLog = path.join(tmpDir, 'img-reqs.log');
 const vidStartsLog = path.join(tmpDir, 'vid-starts.log');
 const vidReqsLog = path.join(tmpDir, 'vid-reqs.log');
 const vidCancelLog = path.join(tmpDir, 'vid-cancels.log');
@@ -130,6 +132,7 @@ for (let i = 0; i < args.length; i++) {
 }
 const isVideo = args.includes('video');
 fs.appendFileSync(isVideo ? ${JSON.stringify(vidStartsLog)} : ${JSON.stringify(imgStartsLog)}, 'start\\n');
+if (!isVideo) fs.appendFileSync(${JSON.stringify(imgArgsLog)}, JSON.stringify(args) + '\\n');
 
 let seq = 0;
 const jobs = new Map();
@@ -142,7 +145,24 @@ const srv = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ ok: true }));
   }
   if (!isVideo && req.method === 'POST' && (url.pathname === '/v1/images/generations' || url.pathname === '/v1/images/edits')) {
-    for await (const _ of req) {}
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const ct = String(req.headers['content-type'] || '');
+    let size = null;
+    let hasTeacacheField = false;
+    if (ct.includes('application/json')) {
+      try {
+        const parsed = JSON.parse(body);
+        size = parsed.size ?? null;
+        hasTeacacheField = 'enable_teacache' in parsed || 'teacache' in parsed;
+      } catch {}
+    } else {
+      const m = body.match(/name="size"\\r\\n\\r\\n([\\s\\S]*?)\\r\\n--/);
+      size = m ? m[1] : null;
+      hasTeacacheField = /name="(enable_teacache|teacache)"/.test(body);
+    }
+    fs.appendFileSync(${JSON.stringify(imgReqsLog)}, JSON.stringify({ path: url.pathname, size, hasTeacacheField }) + '\\n');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ data: [{ b64_json: ${JSON.stringify(samplePngB64)} }] }));
   }
@@ -301,6 +321,12 @@ const {
   PROCESS_VIDEO_BATCH_PARAM_SPECS
 } = await import('../server/services/builtin/videoServer.js');
 
+const {
+  buildDefaultImageParams,
+  GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS
+} = await import('../server/services/builtin/imageServer.js');
+
+const imgBatchItemArgs = (ov = {}) => buildDefaultImageParams(GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS, ov);
 const genArgs = (ov = {}) => buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, ov);
 const editArgs = (ov = {}) => buildDefaultVideoParams(EDIT_VIDEO_PARAM_SPECS, ov);
 const addArgs = (ov = {}) => buildDefaultVideoParams(ADD_VIDEO_BATCH_PARAM_SPECS, ov);
@@ -443,17 +469,58 @@ try {
       picErr && /no image\/index was attached/i.test(picErr.message), picErr?.message);
   });
 
-  console.log('\n== 2. Image batch runs 3 items on ONE gufo session with prev refs ==');
+  console.log('\n== 2. Image batch runs 3 items on ONE gufo session with prev refs & 1280x800 default ==');
   await runWithPolicy(policy, async () => {
+    let imgBatchMissingTopErr = null;
+    try {
+      await imgBatchTool.handler({ items: [{ prompt: 'missing defaults' }] });
+    } catch (e) {
+      imgBatchMissingTopErr = e;
+    }
+    let imgBatchMissingErr = null;
+    try {
+      await imgBatchTool.handler({ enable_teacache: false, items: [{ prompt: 'missing defaults' }] });
+    } catch (e) {
+      imgBatchMissingErr = e;
+    }
+    check('generate_images_batch rejects missing top-level enable_teacache and items missing default parameters',
+      imgBatchMissingTopErr
+      && imgBatchMissingTopErr.message.includes('- enable_teacache: accepted: boolean (true | false) | default: false')
+      && imgBatchMissingErr
+      && imgBatchMissingErr.message.includes('items[0] is missing')
+      && imgBatchMissingErr.message.includes('- size: accepted:')
+      && imgBatchMissingErr.message.includes('default: "1280x800"')
+      && imgBatchMissingErr.message.includes('- background: accepted:'),
+      `${imgBatchMissingTopErr?.message}\n---\n${imgBatchMissingErr?.message}`);
+
     const out = await imgBatchTool.handler({
+      enable_teacache: false,
       items: [
-        { prompt: 'first shot', path: 'ai_images/b1.png' },
-        { prompt: 'edit previous', use_prev_output: true, path: 'ai_images/b2.png' },
-        { prompt: 'combine <image1> and <image2>', images: ['$ITEM_0', '$PREV'], path: 'ai_images/b3.png' }
+        imgBatchItemArgs({ prompt: 'first shot', path: 'ai_images/b1.png' }),
+        imgBatchItemArgs({ prompt: 'edit previous', use_prev_output: true, path: 'ai_images/b2.png' }),
+        imgBatchItemArgs({ prompt: 'combine <image1> and <image2>', images: ['$ITEM_0', '$PREV'], path: 'ai_images/b3.png' })
       ]
     });
     const imgStarts = fs.readFileSync(imgStartsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    check('image gufo server started ONCE for all 3 items', imgStarts.length === 1, `starts=${imgStarts.length}`);
+    const imgArgs = fs.readFileSync(imgArgsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    const imgReqs = fs.readFileSync(imgReqsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    check('image gufo server started ONCE for all 3 items with --teacache=false',
+      imgStarts.length === 1 && imgArgs.length === 1 && imgArgs[0].includes('--teacache=false'),
+      `starts=${imgStarts.length} args=${JSON.stringify(imgArgs)}`);
+    check('all 3 image batch requests sent default resolution 1280x800 without teacache body field',
+      imgReqs.length === 3 && imgReqs.every((r) => r.size === '1280x800' && r.hasTeacacheField === false),
+      JSON.stringify(imgReqs));
+
+    await imgBatchTool.handler({
+      enable_teacache: true,
+      items: [
+        imgBatchItemArgs({ prompt: 'teacache enabled shot', path: 'ai_images/b-tc-on.png' })
+      ]
+    });
+    const imgArgsAfterOn = fs.readFileSync(imgArgsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    check('generate_images_batch with enable_teacache=true spawns gufo with --teacache=true',
+      imgArgsAfterOn.length === 2 && imgArgsAfterOn[1].includes('--teacache=true'),
+      JSON.stringify(imgArgsAfterOn));
     check('all 3 batch images created in ai_images/',
       fs.existsSync(path.join(workDir, 'ai_images', 'b1.png'))
       && fs.existsSync(path.join(workDir, 'ai_images', 'b2.png'))

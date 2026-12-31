@@ -800,12 +800,12 @@ export const ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS = [
   {
     name: 'seed',
     defaultValue: null,
-    accepted: 'non-negative integer, or null (use shared base seed)'
+    accepted: 'null (recommended: auto-derives unique seed base+index per segment; never repeat the same seed across segments), or a distinct non-negative integer'
   },
   {
     name: 'cut_transition',
     defaultValue: false,
-    accepted: 'boolean (true | false)'
+    accepted: 'boolean (false = continue from previous segment ending in latent space without adding a <Picture N> slot; true = hard scene/angle cut without carrying over the previous segment ending)'
   },
   {
     name: 'first_frame',
@@ -1053,12 +1053,12 @@ export const VIDEO_AGENT_ADD_LONG_VIDEO_SEGMENT_PARAM_SPECS = [
   {
     name: 'seed',
     defaultValue: null,
-    accepted: 'non-negative integer, or null'
+    accepted: 'null (recommended: auto-derives unique seed base+index per segment; never repeat the same seed across segments), or a distinct non-negative integer'
   },
   {
     name: 'cut_transition',
     defaultValue: false,
-    accepted: 'boolean (true | false)'
+    accepted: 'boolean (false = continue from previous segment ending in latent space without adding a <Picture N> slot; true = hard scene/angle cut without carrying over the previous segment ending)'
   },
   {
     name: 'first_frame',

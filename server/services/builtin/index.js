@@ -15,6 +15,7 @@ import { browserTools } from './browserServer.js';
 import { subagentTools } from './subagentServer.js';
 import { backgroundTools } from './backgroundServer.js';
 import { imageTools, stopImageServer } from './imageServer.js';
+import { mingImageTools } from './mingImageServer.js';
 import { videoTools } from './videoServer.js';
 import { videoAgentTools } from './videoAgentServer.js';
 import { ttsTools, stopTtsServer } from './ttsServer.js';
@@ -80,6 +81,12 @@ export const BUILTIN_SERVERS = {
     version: '1.0.0',
     description: 'Generate and edit images with Qwen-Image-2.1. Starts the gufo image server one-shot (load model, generate, close) and saves the PNG into the chat folder.',
     tools: imageTools
+  },
+  ming_image: {
+    label: 'Built-in Ming-Image-0.2-Design generation',
+    version: '1.0.0',
+    description: 'Generate visual-design images, UI mockups, posters, typography, and native RGBA transparent assets with Ming-Image-0.2-Design (natural-language or Figma-style JSON prompts, RGBA VAE img2img, plus LoRA listing/validation/loading from C:\\AI\\gufo-image-models-ming-02\\lora). Starts the gufo image server one-shot and saves PNGs into the chat folder.',
+    tools: mingImageTools
   },
   minimax_video: {
     label: 'Built-in MiniMax H3 video generation',

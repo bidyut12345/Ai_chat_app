@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const FRAME_RESTORE_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'frameRestore.py');
 import { resolvePath, fileRoot, PolicyError } from './policy.js';
 import { db, getSetting } from '../../db.js';
-import { GUFO_EXE, withGpuExclusive, setActiveGpuChild, killChild, freePort, stamp, parseScriptVars, makeAbortError, spawnExecutable, pipeLines, abortableSleep, createProgressReporter } from './gpuMedia.js';
+import { GUFO_EXE, withGpuExclusive, setActiveGpuChild, killChild, freePort, stamp, parseScriptVars, makeAbortError, spawnExecutable, pipeLines, abortableSleep, createProgressReporter, waitForPendingLlmRestart } from './gpuMedia.js';
 import {
   LONG_VIDEO_LIMITS,
   LONG_VIDEO_ACE_MUSIC_SCHEMA,
@@ -157,7 +157,7 @@ export const MINIMAX_H3_PROMPT_RULES =
   'Because the video server runs MiniMax-H3 Ref2VA, ALWAYS format EVERY video prompt (with or without images/videos) using all 6 Ref2VA sections in exact order inside the single "prompt" string (NEVER pass section names as separate JSON tool fields).\n' +
   'Put each section header on its own line (`header:\\n<body>`) and separate sections with a blank line (`\\n\\n`):\n' +
   '1) `subject_definitions:` — Define each reusable entity, subject, prop, outfit, or environment on its own line (`<Subject 1> is the ... in <Picture 1>, ...`). In gufo, `<Picture 1>`, `<Picture 2>`, ... index attached images strictly in order: `reference_images` first (plus `pose_continuation_image` if any), then `first_frame`, then `last_frame`. Cite `<Picture N>` inside `<Subject N>` when the image only supplies a subject/scene; add a standalone `<Picture N>` line ONLY when `first_frame` (or `first_frame_from_last_video: true`) or `last_frame` (or `last_frame_from_last_video: true`) anchors a shot keyframe. CRITICAL: when `first_frame` or `first_frame_from_last_video: true` supplies the opening frame (EVEN if extracted from the previous video\'s last frame), ALWAYS label it `<Picture N> is the first frame of [Shot 1], showing ...` (NEVER write "is the last frame" or "last frame of the previous shot", or MiniMax H3 will treat it as the ending frame). Only label `<Picture N> is the last frame of [Shot 1], showing ...` when `last_frame` / `last_frame_from_last_video: true` anchors the ending frame. Add `<Video 1> is the source video...` when `video` is passed. If text-only with NO images/videos attached, write `None.` and NEVER mention `<Picture 1>` or `<Subject 1>`.\n' +
-  '2) `summary:` — Begin with a square-bracketed task-type prefix combined with `+` (`[reference generation]`, `[keyframe completion]`, `[reference generation + keyframe completion]`, `[video editing]`, `[video continuation + keyframe completion]`, `+ audio reuse`/`+ audio reference`, or `[text-to-video]` when no assets are attached), followed by 1 concise English summary paragraph. NEVER write Base-mode alignment headers like "For the target video, at 0.00 seconds...".\n' +
+  '2) `summary:` — Begin with a square-bracketed task-type prefix combined with `+` (`[reference generation]`, `[keyframe completion]`, `[reference generation + keyframe completion]`, `[video editing]`, `[video continuation + keyframe completion]`, `+ audio reuse`/`+ audio reference`, or `[text-to-video]` when no assets are attached), followed by 1 concise English summary paragraph. Only include `keyframe completion` when an explicit `first_frame` or `last_frame` image file is attached (in long-video mode with `cut_transition: false` and `first_frame: null`, visual continuation is handled automatically in latent space with NO extra `<Picture N>` slot, so use `[reference generation]` or `[text-to-video]` and NEVER label any `<Picture N>` as the previous segment\'s final frame). NEVER write Base-mode alignment headers like "For the target video, at 0.00 seconds...".\n' +
   '3) `retention_analysis:` — One line per defined label using exact fixed markers `fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference` (e.g. `<Subject 1> (appears in [Shot 1]): fully_preserved - ...`; or `None.` if text-only). Never put speaker IDs `(S1)` here.\n' +
   '4) `detailed_description:` — Open with 1-2 English visual-style sentences BEFORE `[Shot 1]` (e.g. "The target video uses a live-action, cinematic style with cool night lighting."). Then `[Shot 1]` (NO timestamp on Shot 1; omit resolution tags like "320p"), weaving in `<Subject N>` / `<Picture N>` ("the shot begins from <Picture N>"). Subsequent cuts use `[Shot 2] At 00:03.500, the camera cuts to...` (< seconds). Express camera motion in natural English as Motion Type (`Push In / Pull Out / Pan Left / Pan Right / Truck Left / Truck Right / Tilt Up / Tilt Down / Pedestal Up / Pedestal Down / Arc Shot / Tracking Shot / Static Shot / Shake Slightly / Shake Strongly / POV / Roll Clockwise / Roll Counterclockwise`) + Amplitude (`with small/large amplitude`) + Speed (`at slow/fast speed`), e.g. "The camera moves in an arc around <Subject 1> with small amplitude at slow speed". Only vocalizing speakers get `(S1)`, `(S2)`: place `<Subject N> (S1)` and voice traits OUTSIDE `<d>`, and put ONLY `[Language] Exact speech.` inside `<d>[English] Exact speech.</d>` (off-screen: `says in an off-screen voiceover: <d>...</d> while lips remain completely closed`; cross-cut speech: `<scenetrans>`). Put visible screen text in double quotes "TEXT". Describe rich, continuous physical motion and synchronized sound in playback order.\n' +
   '5) `overall_soundscape:` — 1-4 English sentences summarizing ambient noise, physical Foley/action SFX, and non-verbal human sounds (no dialogue or music; use `N/A` only for total silence).\n' +
@@ -1013,7 +1013,7 @@ export function downloadVideoContent(port, jobId, outAbs, reporter = null) {
       cleanup();
       reject(err);
     };
-    const req = http.get({ hostname: '127.0.0.1', port, path: contentPath }, (res) => {
+    const req = http.get({ hostname: '127.0.0.1', port, path: contentPath, agent: false }, (res) => {
       if ((res.statusCode || 0) !== 200) {
         const chunks = [];
         res.on('data', (d) => chunks.push(d));
@@ -1118,7 +1118,7 @@ async function runVideoJob(reqSpec, outRel, toolName = 'generate_video') {
         ctrl.child = null;
         await killChild(child);
       }
-    }, { signal: reporter.signal });
+    }, { signal: reporter.signal, awaitLlmRestart: false });
   } finally {
     activeVideoRuns.delete(ctrlKey);
     reporter.flush();
@@ -1249,7 +1249,7 @@ export async function upscaleVideo({ srcAbs, model = '3b', scale = 2, targetHeig
   assertUpscalerReady();
   return withGpuExclusive(
     () => runUpscaleVideoOnce({ srcAbs, model, scale, targetHeight, steps, seed, outDir, outRel, reporter }),
-    { signal: reporter?.signal }
+    { signal: reporter?.signal, awaitLlmRestart: false }
   );
 }
 
@@ -3614,10 +3614,31 @@ export const videoTools = [
             }
 
             return { pausedBetweenClips, orderedClips };
-          }, { signal: reporter.signal });
+          }, { signal: reporter.signal, awaitLlmRestart: false });
 
           if (sessionOut.pausedBetweenClips) {
             if (ctrl.pauseState === 'resuming' && ctrl.pauseMode !== 'after_current') {
+              ctrl.pauseState = 'running';
+              continue;
+            }
+            const waitRestartAc = new AbortController();
+            const onReporterAbort = () => waitRestartAc.abort();
+            reporter.signal?.addEventListener('abort', onReporterAbort, { once: true });
+            let resumedEarly = false;
+            ctrl.resumeWaiter = {
+              resolve: () => { resumedEarly = true; waitRestartAc.abort(); },
+              reject: () => { waitRestartAc.abort(); }
+            };
+            try {
+              await waitForPendingLlmRestart(waitRestartAc.signal);
+            } catch (e) {
+              if (reporter.signal?.aborted) throw makeAbortError();
+              if (!resumedEarly) throw e;
+            } finally {
+              reporter.signal?.removeEventListener('abort', onReporterAbort);
+              ctrl.resumeWaiter = null;
+            }
+            if (resumedEarly || (ctrl.pauseState === 'resuming' && ctrl.pauseMode !== 'after_current')) {
               ctrl.pauseState = 'running';
               continue;
             }
@@ -3763,7 +3784,7 @@ export const videoTools = [
           return `Upscaled ${upscaled.length} clip(s) with SeedVR2 (${upscaled[0]?.variant || 'seedvr2-3b'}, ${upscaled[0]?.scale || 2}x) and merged into ${merged.rel} (${Math.round(merged.bytes / 1024)} KB) [${merged.method}]:\n` +
             upLines.join('\n') +
             `\nThe LLM server was restarted.`;
-        }, { signal: reporter.signal });
+        }, { signal: reporter.signal, awaitLlmRestart: false });
       } finally {
         reporter.flush();
       }

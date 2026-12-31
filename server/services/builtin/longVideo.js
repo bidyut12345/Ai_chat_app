@@ -708,6 +708,23 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
   const sharedRefImgFiles = (config.reference_images || []).map((p, idx) => addFile(`reference_image_${idx}`, p)).filter(Boolean);
   const sharedRefAudFiles = (config.reference_audios || []).map((p, idx) => addFile(`reference_audio_${idx}`, p)).filter(Boolean);
 
+  const sharedSeed = (config.seed !== undefined && config.seed !== null) ? Math.floor(Number(config.seed)) : 42;
+  let dropRepeatedSeeds = false;
+  let repeatedSeedBase = null;
+  if (segments.length > 1) {
+    const explicitSeeds = segments
+      .map((s) => (s.seed !== undefined && s.seed !== null ? Math.floor(Number(s.seed)) : null));
+    const nonNull = explicitSeeds.filter((v) => v !== null);
+    if (nonNull.length > 1) {
+      const firstVal = nonNull[0];
+      const allMatch = explicitSeeds.every((v) => v === firstVal || (v === null && firstVal === sharedSeed));
+      if (allMatch) {
+        dropRepeatedSeeds = true;
+        repeatedSeedBase = firstVal;
+      }
+    }
+  }
+
   const segmentPayloads = segments.map((seg, k) => {
     const segFirst = addFile(`seg_${k}_first_frame`, seg.first_frame);
     const segLast = addFile(`seg_${k}_last_frame`, seg.last_frame);
@@ -719,7 +736,7 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
       seconds: Number(seg.seconds) || 5
     };
     if (seg.negative_prompt) obj.negative_prompt = seg.negative_prompt;
-    if (seg.seed !== undefined && seg.seed !== null) obj.seed = Math.floor(Number(seg.seed));
+    if (!dropRepeatedSeeds && seg.seed !== undefined && seg.seed !== null) obj.seed = Math.floor(Number(seg.seed));
     if (seg.cut_transition === true) obj.cut_transition = true;
     return {
       json: obj,
@@ -730,7 +747,8 @@ export function buildLongVideoRequest(config, segments, { resolveVideoLoras } = 
   // Only send gufo options accepted by /v1/long-videos (NEVER s3_corrector).
   const gufo = {};
   if (config.preset) gufo.preset = config.preset;
-  if (config.seed !== undefined && config.seed !== null) gufo.seed = Math.floor(Number(config.seed));
+  if (dropRepeatedSeeds && repeatedSeedBase !== null) gufo.seed = repeatedSeedBase;
+  else if (config.seed !== undefined && config.seed !== null) gufo.seed = Math.floor(Number(config.seed));
   if (config.steps !== undefined && config.steps !== null) gufo.steps = Math.floor(Number(config.steps));
   else if (turbo) gufo.steps = 8;
   if (!turbo && config.cfg_scale !== undefined && config.cfg_scale !== null && Number(config.cfg_scale) > 1) {
@@ -1106,7 +1124,7 @@ export function downloadLongVideoContent(port, jobId, outAbs, reporter = null) {
       cleanup();
       reject(err);
     };
-    const req = http.get({ hostname: '127.0.0.1', port, path: contentPath }, (res) => {
+    const req = http.get({ hostname: '127.0.0.1', port, path: contentPath, agent: false }, (res) => {
       if ((res.statusCode || 0) !== 200) {
         const chunks = [];
         res.on('data', (d) => chunks.push(d));
@@ -1249,7 +1267,7 @@ export async function executeLongVideoJob({
         ctrl.child = null;
         await killChild(child);
       }
-    }, { signal: reporter.signal });
+    }, { signal: reporter.signal, awaitLlmRestart: false });
   } finally {
     activeVideoRuns?.delete(ctrlKey);
     reporter.flush();
@@ -1390,8 +1408,8 @@ export function createLongVideoSegmentSchemaProps() {
     prompt: { type: 'string', description: 'MiniMax H3 Ref2VA 6-section prompt plain text for this segment.' },
     negative_prompt: { type: ['string', 'null'], description: 'Optional segment-specific negative prompt ("" or null for none).' },
     seconds: { type: 'number', description: 'Segment duration in seconds: 5 to 14.375 (default 5; or 1 for dev preset). Total across all segments <= 600s (10 minutes).' },
-    seed: { type: ['number', 'null'], description: 'Optional per-segment non-negative integer RNG seed (or null to use shared base seed).' },
-    cut_transition: { type: 'boolean', description: 'Set true for a hard scene cut instead of continuing visuals from the previous segment (default false).' },
+    seed: { type: ['number', 'null'], description: 'Optional per-segment non-negative integer RNG seed. Pass null (recommended) so each segment automatically gets a unique seed (base_seed + index); NEVER repeat the same seed across multiple segments.' },
+    cut_transition: { type: 'boolean', description: 'Set false (default) to continue seamlessly from the previous segment\'s ending visuals in latent space (no extra <Picture N> slot is added—do NOT write [keyframe completion] or claim a <Picture N> is the previous segment\'s final frame unless you attach first_frame/last_frame). Set true for a new camera angle, framing, pose, or scene cut.' },
     first_frame: { type: ['string', 'null'], description: 'Optional opening keyframe image path specific to this segment ("" or null for none).' },
     last_frame: { type: ['string', 'null'], description: 'Optional closing keyframe image path specific to this segment ("" or null for none).' },
     reference_images: { type: 'array', items: { type: 'string' }, description: 'Additional segment-specific reference image paths (combined shared + segment <= 9; [] for none). Kept separate from reference_audios.' },

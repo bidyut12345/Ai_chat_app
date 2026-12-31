@@ -81,7 +81,7 @@ const { db, initDb, setSetting } = await import('../server/db.js');
 initDb();
 const { BUILTIN_SERVERS } = await import('../server/services/builtin/index.js');
 const { describeCall, runWithPolicy, PolicyError } = await import('../server/services/builtin/policy.js');
-const { withGpuExclusive, resolveLlmStartCmd } = await import('../server/services/builtin/gpuMedia.js');
+const { withGpuExclusive, resolveLlmStartCmd, hasPendingLlmRestart, waitForPendingLlmRestart, cancelPendingLlmRestart } = await import('../server/services/builtin/gpuMedia.js');
 const {
   discoverVideoLoras,
   buildVideoRequest,
@@ -91,7 +91,22 @@ const {
   EDIT_VIDEO_PARAM_SPECS,
   UPSCALE_VIDEO_PARAM_SPECS
 } = await import('../server/services/builtin/videoServer.js');
-const { resolveImageConfig } = await import('../server/services/builtin/imageServer.js');
+const {
+  resolveImageConfig,
+  IMAGE_LORA_DIR,
+  discoverImageLoras,
+  DEFAULT_SIZE: DEFAULT_IMAGE_SIZE,
+  commonArgs: buildImageCommonArgs,
+  buildImageServerArgs,
+  buildDefaultImageParams,
+  GENERATE_IMAGE_PARAM_SPECS,
+  EDIT_IMAGE_PARAM_SPECS,
+  SCALE_IMAGE_PARAM_SPECS,
+  CROP_IMAGE_PARAM_SPECS,
+  DETECT_FACES_PARAM_SPECS,
+  GENERATE_IMAGES_BATCH_PARAM_SPECS,
+  GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS
+} = await import('../server/services/builtin/imageServer.js');
 
 let passed = 0;
 let failed = 0;
@@ -200,6 +215,63 @@ try {
     const startCount = fs.existsSync(hitFile) ? fs.readFileSync(hitFile, 'utf8').trim().split(/\r?\n/).length : 0;
     check('withGpuExclusive still restarts LLM even when media job throws', threw && readyRes2.ok && startCount === 2, `threw=${threw}, ok=${readyRes2.ok}, starts=${startCount}`);
     killPidFile();
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Non-blocking restart (used by video generation tools): tool call ends immediately
+    // even when the LLM server takes ~1.5s to become ready, while restart runs in background.
+    const slowLlmScript = path.join(tmpDir, 'slow-mock-llm.mjs');
+    fs.writeFileSync(slowLlmScript, `
+import http from 'node:http';
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setTimeout(() => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/ready' || req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, data: [{ id: 'mock' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  srv.listen(${llmPort}, '127.0.0.1');
+}, 1400);
+setTimeout(() => process.exit(0), 30000).unref();
+`);
+    const slowStartCmd = path.join(tmpDir, 'start-slow-llm.cmd');
+    fs.writeFileSync(slowStartCmd, `@echo off\r\n"${process.execPath}" "${slowLlmScript}"\r\n`);
+    setSetting('llm_model_script', slowStartCmd);
+
+    const tNonBlock = Date.now();
+    const valFast = await withGpuExclusive(async () => 'video-done-now', { awaitLlmRestart: false });
+    const fastElapsed = Date.now() - tNonBlock;
+    const pendingRightAfter = hasPendingLlmRestart();
+    check('withGpuExclusive(awaitLlmRestart=false) returns immediately while LLM restarts in background',
+      valFast === 'video-done-now' && fastElapsed < 900 && pendingRightAfter === true,
+      `elapsed=${fastElapsed}ms pending=${pendingRightAfter}`);
+
+    const waitedOk = await waitForPendingLlmRestart();
+    const readyRes3 = await fetch(`http://127.0.0.1:${llmPort}/ready`);
+    check('waitForPendingLlmRestart() resolves once background LLM restart is ready',
+      waitedOk === true && readyRes3.ok && hasPendingLlmRestart() === false,
+      `waitedOk=${waitedOk} ok=${readyRes3.ok} pending=${hasPendingLlmRestart()}`);
+    killPidFile();
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Crashing LLM startup script fails fast instead of hanging until full 10s/300s timeout.
+    const crashCmd = path.join(tmpDir, 'crash-llm.cmd');
+    fs.writeFileSync(crashCmd, '@echo off\r\nexit /b 1\r\n');
+    setSetting('llm_model_script', crashCmd);
+    const tCrash = Date.now();
+    await withGpuExclusive(async () => 'gpu-before-crash', { awaitLlmRestart: false });
+    const crashReady = await waitForPendingLlmRestart();
+    const crashElapsed = Date.now() - tCrash;
+    check('crashing LLM startup script fails fast instead of hanging until full timeout',
+      crashReady === false && crashElapsed < 6000,
+      `crashReady=${crashReady} elapsed=${crashElapsed}ms`);
+
+    cancelPendingLlmRestart();
+    setSetting('llm_model_script', '');
   } else {
     console.log('  (skipping Windows .cmd restart test on non-Windows)');
   }
@@ -476,25 +548,25 @@ try {
     const faceTool = imgMod.tools.find((t) => t.name === 'detect_faces');
     const imgPolicy = { approval_mode: 'auto', file_access: 'restricted', shell_access: 'restricted', workdir: imgUtilWork };
     await runWithPolicy(imgPolicy, async () => {
-      const sOut = await scaleTool.handler({ image: 'big.png', scale: 0.5, path: 'half.png' });
+      const sOut = await scaleTool.handler(buildDefaultImageParams(SCALE_IMAGE_PARAM_SPECS, { image: 'big.png', scale: 0.5, path: 'half.png' }));
       const { pngSize } = await import('../server/services/builtin/imageServer.js');
       const halfDim = pngSize(path.join(imgUtilWork, 'half.png'));
       check('scale_image downscales 200x100 by 0.5 -> 100x50',
         sOut.includes('100x50') && halfDim?.width === 100 && halfDim?.height === 50,
         `${sOut} ${JSON.stringify(halfDim)}`);
 
-      const cOut = await cropTool.handler({ image: 'big.png', x: 20, y: 10, width: 80, height: 40, path: 'cropped.png' });
+      const cOut = await cropTool.handler(buildDefaultImageParams(CROP_IMAGE_PARAM_SPECS, { image: 'big.png', x: 20, y: 10, width: 80, height: 40, path: 'cropped.png' }));
       const cropDim = pngSize(path.join(imgUtilWork, 'cropped.png'));
       check('crop_image crops [20,10,100,50] -> 80x40',
         cOut.includes('80x40') && cropDim?.width === 80 && cropDim?.height === 40,
         `${cOut} ${JSON.stringify(cropDim)}`);
 
-      const fOut = JSON.parse(await faceTool.handler({ image: 'big.png' }));
+      const fOut = JSON.parse(await faceTool.handler(buildDefaultImageParams(DETECT_FACES_PARAM_SPECS, { image: 'big.png' })));
       check('detect_faces returns structured dimensions & count=0 on solid image',
         fOut.image_width === 200 && fOut.image_height === 100 && fOut.count === 0 && Array.isArray(fOut.faces),
         JSON.stringify(fOut));
 
-      const tmpScaleOut = await scaleTool.handler({ image: 'big.png', scale: 0.5 });
+      const tmpScaleOut = await scaleTool.handler(buildDefaultImageParams(SCALE_IMAGE_PARAM_SPECS, { image: 'big.png', scale: 0.5 }));
       check('scale_image default output goes into .tmp/', tmpScaleOut.includes('.tmp/') && fs.existsSync(path.join(imgUtilWork, '.tmp')));
 
       check('generate_image & generate_video default paths use ai_images/ and ai_videos/',
@@ -613,6 +685,230 @@ try {
       && Array.isArray(genTool.inputSchema.properties.last_frame.type)
       && genTool.inputSchema.properties.last_frame.type.includes('null'),
       JSON.stringify({ files: nullStringSpec.files, neg: nullStringSpec.payload.negative_prompt }));
+  });
+
+  console.log('\n== 9. Strict qwen_image mandatory parameters, accepted-value errors & 1280x800 default ==');
+  await runWithPolicy(policy, async () => {
+    const imgEditTool = imgMod.tools.find((t) => t.name === 'edit_image');
+    const imgScaleTool = imgMod.tools.find((t) => t.name === 'scale_image');
+    const imgCropTool = imgMod.tools.find((t) => t.name === 'crop_image');
+    const imgFaceTool = imgMod.tools.find((t) => t.name === 'detect_faces');
+    const imgBatchTool = imgMod.tools.find((t) => t.name === 'generate_images_batch');
+
+    check('qwen_image DEFAULT_SIZE is 1280x800', DEFAULT_IMAGE_SIZE === '1280x800', DEFAULT_IMAGE_SIZE);
+
+    const imgSchemaMismatches = imgMod.tools.filter((t) => {
+      const pKeys = Object.keys(t.inputSchema.properties || {}).sort();
+      const rKeys = [...(t.inputSchema.required || [])].sort();
+      return JSON.stringify(pKeys) !== JSON.stringify(rKeys);
+    }).map((t) => t.name);
+    const batchItemSchema = imgBatchTool.inputSchema.properties.items.items;
+    const batchItemProps = Object.keys(batchItemSchema.properties || {}).sort();
+    const batchItemReq = [...(batchItemSchema.required || [])].sort();
+    check('every qwen_image tool has 1-to-1 inputSchema.properties === required and no duplicate guidance alias',
+      imgSchemaMismatches.length === 0
+      && JSON.stringify(batchItemProps) === JSON.stringify(batchItemReq)
+      && !('guidance' in imgGenTool.inputSchema.properties)
+      && !('guidance' in imgEditTool.inputSchema.properties)
+      && !('guidance' in batchItemSchema.properties)
+      && GENERATE_IMAGE_PARAM_SPECS.every((s) => imgGenTool.inputSchema.required.includes(s.name))
+      && EDIT_IMAGE_PARAM_SPECS.every((s) => imgEditTool.inputSchema.required.includes(s.name))
+      && GENERATE_IMAGES_BATCH_PARAM_SPECS.every((s) => imgBatchTool.inputSchema.required.includes(s.name))
+      && GENERATE_IMAGE_BATCH_ITEM_PARAM_SPECS.every((s) => batchItemSchema.required.includes(s.name))
+      && imgGenTool.inputSchema.properties.enable_teacache?.type === 'boolean'
+      && imgEditTool.inputSchema.properties.enable_teacache?.type === 'boolean'
+      && imgBatchTool.inputSchema.properties.enable_teacache?.type === 'boolean',
+      `mismatches=${JSON.stringify(imgSchemaMismatches)}`);
+
+    // 9a. generate_image missing defaults throws PolicyError listing accepted values + 1280x800 default
+    let imgGenMissingErr = null;
+    try { await imgGenTool.handler({ prompt: 'Only prompt supplied' }); } catch (e) { imgGenMissingErr = e; }
+    check('generate_image rejects missing default parameters with accepted values, 1280x800 size, and enable_teacache=false default',
+      imgGenMissingErr instanceof PolicyError
+      && imgGenMissingErr.message.includes('Missing 13 parameter(s):')
+      && imgGenMissingErr.message.includes('- size: accepted:') && imgGenMissingErr.message.includes('default: "1280x800"')
+      && imgGenMissingErr.message.includes('- guidance_scale: accepted:') && imgGenMissingErr.message.includes('default: 1')
+      && imgGenMissingErr.message.includes('- strength: accepted:') && imgGenMissingErr.message.includes('default: 1')
+      && imgGenMissingErr.message.includes('- background: accepted: "auto" | "opaque" | "transparent" | default: "auto"')
+      && imgGenMissingErr.message.includes('- enable_teacache: accepted: boolean (true | false) | default: false'),
+      imgGenMissingErr?.message);
+
+    // 9b. generate_image missing just one default param (size) reports only that param
+    const almostFullImg = buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'Almost full' });
+    delete almostFullImg.size;
+    let oneImgMissingErr = null;
+    try { await imgGenTool.handler(almostFullImg); } catch (e) { oneImgMissingErr = e; }
+    check('generate_image missing 1 default param reports exactly 1 missing param with accepted values & 1280x800 default',
+      oneImgMissingErr instanceof PolicyError
+      && oneImgMissingErr.message.includes('Missing 1 parameter(s):')
+      && oneImgMissingErr.message.includes('- size: accepted:')
+      && oneImgMissingErr.message.includes('| default: "1280x800"'),
+      oneImgMissingErr?.message);
+
+    // 9c. edit_image, scale_image, crop_image, detect_faces, generate_images_batch reject missing defaults
+    let imgEditMissingErr = null;
+    try { await imgEditTool.handler({ prompt: 'Edit only prompt' }); } catch (e) { imgEditMissingErr = e; }
+    check('edit_image rejects missing default parameters with accepted values, 1280x800 size, and enable_teacache=false default',
+      imgEditMissingErr instanceof PolicyError
+      && imgEditMissingErr.message.includes('Missing 12 parameter(s):')
+      && imgEditMissingErr.message.includes('- images: accepted:')
+      && imgEditMissingErr.message.includes('- size: accepted:') && imgEditMissingErr.message.includes('default: "1280x800"')
+      && imgEditMissingErr.message.includes('- enable_teacache: accepted: boolean (true | false) | default: false'),
+      imgEditMissingErr?.message);
+
+    let imgScaleMissingErr = null;
+    try { await imgScaleTool.handler({ image: 'big.png' }); } catch (e) { imgScaleMissingErr = e; }
+    check('scale_image rejects missing default parameters with accepted values',
+      imgScaleMissingErr instanceof PolicyError
+      && imgScaleMissingErr.message.includes('Missing 6 parameter(s):')
+      && imgScaleMissingErr.message.includes('- resample: accepted: "lanczos" | "bicubic" | "bilinear" | "nearest" | default: "lanczos"'),
+      imgScaleMissingErr?.message);
+
+    let imgCropMissingErr = null;
+    try { await imgCropTool.handler({ image: 'big.png' }); } catch (e) { imgCropMissingErr = e; }
+    check('crop_image rejects missing default parameters with accepted values',
+      imgCropMissingErr instanceof PolicyError
+      && imgCropMissingErr.message.includes('Missing 10 parameter(s):')
+      && imgCropMissingErr.message.includes('- normalized: accepted:'),
+      imgCropMissingErr?.message);
+
+    let imgFaceMissingErr = null;
+    try { await imgFaceTool.handler({ image: 'big.png' }); } catch (e) { imgFaceMissingErr = e; }
+    check('detect_faces rejects missing default parameters with accepted values',
+      imgFaceMissingErr instanceof PolicyError
+      && imgFaceMissingErr.message.includes('Missing 7 parameter(s):')
+      && imgFaceMissingErr.message.includes('- min_size: accepted: integer 10..2048 | default: 30'),
+      imgFaceMissingErr?.message);
+
+    let imgBatchMissingErr = null;
+    try { await imgBatchTool.handler({}); } catch (e) { imgBatchMissingErr = e; }
+    check('generate_images_batch rejects missing items and enable_teacache parameters with accepted values',
+      imgBatchMissingErr instanceof PolicyError
+      && imgBatchMissingErr.message.includes('- items: accepted:')
+      && imgBatchMissingErr.message.includes('- enable_teacache: accepted: boolean (true | false) | default: false'),
+      imgBatchMissingErr?.message);
+
+    // 9d. Invalid parameter values report accepted values
+    const invalidCases = [
+      ['size format', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', size: 'badsize' }), 'Accepted: "auto"'],
+      ['size non-multiple of 32', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', size: '500x500' }), 'multiples of 32'],
+      ['ratio', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', size: null, ratio: '5:4' }), '"16:9"'],
+      ['guidance_scale', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', guidance_scale: 150 }), 'Accepted: number from 0 to 100'],
+      ['strength', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', strength: 2 }), 'Accepted: number from 0.01 to 1'],
+      ['steps', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', steps: 1 }), 'Accepted: integer from 2 to 100'],
+      ['n', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', n: 20 }), 'Accepted: integer from 1 to 10'],
+      ['background', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', background: 'green' }), '"auto" | "opaque" | "transparent"'],
+      ['enable_teacache string', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', enable_teacache: 'yes' }), 'Accepted: boolean (true | false; default false)'],
+      ['enable_teacache null', buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'x', enable_teacache: null }), 'Accepted: boolean (true | false; default false)']
+    ];
+    const invalidFailures = [];
+    for (const [label, payload, expectedSnippet] of invalidCases) {
+      let err = null;
+      try { buildImageCommonArgs(payload); } catch (e) { err = e; }
+      if (!(err instanceof PolicyError) || !err.message.includes(expectedSnippet)) {
+        invalidFailures.push(`${label}: got ${err?.message || 'no error'}`);
+      }
+    }
+    check('invalid qwen_image parameter values throw PolicyError naming accepted values',
+      invalidFailures.length === 0, invalidFailures.join('; '));
+
+    // 9e. Default resolution & sentinel "null"/"none" handling in commonArgs
+    const defImgReq = buildImageCommonArgs(buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, { prompt: 'Landscape view' }));
+    const nullImgReq = buildImageCommonArgs(buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, {
+      prompt: 'Null sentinels',
+      size: 'null',
+      ratio: 'none',
+      negative_prompt: 'null',
+      seed: 'null',
+      steps: 'none'
+    }));
+    check('commonArgs defaults resolution to 1280x800, enableTeacache=false, and handles null/"null"/"none" sentinels cleanly',
+      defImgReq.body.size === '1280x800'
+      && defImgReq.enableTeacache === false
+      && !('enable_teacache' in defImgReq.body)
+      && nullImgReq.body.size === '1280x800'
+      && nullImgReq.body.negative_prompt === undefined
+      && nullImgReq.body.seed === undefined
+      && nullImgReq.body.steps === undefined,
+      JSON.stringify({ def: defImgReq, nul: nullImgReq }));
+
+    const tcOnReq = buildImageCommonArgs(buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, {
+      prompt: 'TeaCache on test',
+      enable_teacache: true
+    }));
+    const argsDefault = buildImageServerArgs({ modelDir: 'C:\\models\\qwen', port: 1234 });
+    const argsOff = buildImageServerArgs({ modelDir: 'C:\\models\\qwen', port: 1234, enableTeacache: false });
+    const argsOn = buildImageServerArgs({ modelDir: 'C:\\models\\qwen', port: 1234, enableTeacache: true, loraArgs: ['a=b.safetensors'] });
+    check('enable_teacache maps to --teacache=false by default and --teacache=true when enabled (excluded from HTTP body)',
+      tcOnReq.enableTeacache === true
+      && !('enable_teacache' in tcOnReq.body)
+      && argsDefault.includes('--teacache=false')
+      && argsOff.includes('--teacache=false')
+      && argsOn.includes('--teacache=true')
+      && argsOn.includes('--lora')
+      && describeCall('qwen_image__generate_image', { prompt: 'x', enable_teacache: false }).extra.includes('TeaCache OFF')
+      && describeCall('qwen_image__generate_image', { prompt: 'x', enable_teacache: true }).extra.includes('TeaCache ON')
+      && describeCall('qwen_image__generate_images_batch', { items: [{ prompt: 'x' }], enable_teacache: false }).extra.includes('TeaCache OFF')
+      && describeCall('qwen_image__generate_images_batch', { items: [{ prompt: 'x' }], enable_teacache: true }).extra.includes('TeaCache ON'),
+      JSON.stringify({ tcOnReq, argsDefault, argsOff, argsOn }));
+
+    // 9f. qwen_image list_loras & LoRA discovery from C:\AI\gufo-image-models-int8\loras
+    const imgListLorasTool = imgMod.tools.find((t) => t.name === 'list_loras');
+    check('qwen_image exposes readOnly list_loras tool and defaults loraDir to C:\\AI\\gufo-image-models-int8\\loras',
+      !!imgListLorasTool
+      && imgListLorasTool.readOnly === true
+      && IMAGE_LORA_DIR === 'C:\\AI\\gufo-image-models-int8\\loras'
+      && describeCall('qwen_image__list_loras', {}).title.includes('Qwen-Image-2.1 LoRAs'),
+      `loraDir=${IMAGE_LORA_DIR}`);
+
+    const imgLoraTmp = path.join(tmpDir, 'qwen-image-loras');
+    fs.mkdirSync(path.join(imgLoraTmp, 'styles'), { recursive: true });
+    const imgLoraFileA = path.join(imgLoraTmp, 'qwen_turbo_v1.safetensors');
+    const imgLoraFileB = path.join(imgLoraTmp, 'styles', 'Anime Style.safetensors');
+    fs.writeFileSync(imgLoraFileA, Buffer.from('stub-a'));
+    fs.writeFileSync(imgLoraFileB, Buffer.from('stub-b'));
+
+    const prevImgLoraEnv = process.env.RISRIGPT_IMAGE_LORA_DIR;
+    try {
+      process.env.RISRIGPT_IMAGE_LORA_DIR = imgLoraTmp;
+      const discovered = discoverImageLoras();
+      check('discoverImageLoras recursively discovers .safetensors and sanitizes names',
+        discovered.length === 2
+        && discovered.some((l) => l.name === 'qwen_turbo_v1' && l.path === imgLoraFileA)
+        && discovered.some((l) => l.name === 'Anime_Style' && l.path === imgLoraFileB),
+        JSON.stringify(discovered));
+
+      const listedText = await imgListLorasTool.handler({});
+      check('qwen_image__list_loras lists discovered LoRAs with names and full paths',
+        listedText.includes('Available Qwen-Image-2.1 LoRAs (2):')
+        && listedText.includes('- qwen_turbo_v1 (')
+        && listedText.includes('- Anime_Style ('),
+        listedText);
+
+      const byNameReq = buildImageCommonArgs(buildDefaultImageParams(GENERATE_IMAGE_PARAM_SPECS, {
+        prompt: 'Portrait with LoRA by name',
+        loras: [{ name: 'qwen_turbo_v1', scale: 0.8 }, 'Anime_Style']
+      }));
+      check('commonArgs resolves discovered Qwen-Image LoRAs by name (object and string)',
+        byNameReq.body.loras.length === 2
+        && byNameReq.body.loras[0].name === 'qwen_turbo_v1'
+        && byNameReq.body.loras[0].scale === 0.8
+        && byNameReq.body.loras[1].name === 'Anime_Style'
+        && byNameReq.loraArgs.includes(`qwen_turbo_v1=${imgLoraFileA}`)
+        && byNameReq.loraArgs.includes(`Anime_Style=${imgLoraFileB}`),
+        JSON.stringify(byNameReq));
+
+      const emptyImgLoraDir = path.join(tmpDir, 'qwen-image-loras-empty');
+      fs.mkdirSync(emptyImgLoraDir, { recursive: true });
+      process.env.RISRIGPT_IMAGE_LORA_DIR = emptyImgLoraDir;
+      const emptyListed = await imgListLorasTool.handler({});
+      check('qwen_image__list_loras reports empty LoRA directory cleanly',
+        emptyListed.includes('No .safetensors LoRAs found in'),
+        emptyListed);
+    } finally {
+      if (prevImgLoraEnv === undefined) delete process.env.RISRIGPT_IMAGE_LORA_DIR;
+      else process.env.RISRIGPT_IMAGE_LORA_DIR = prevImgLoraEnv;
+    }
   });
 } finally {
   killPidFile();

@@ -239,6 +239,8 @@ async function loadSettings(opts = {}) {
   if (pyExeEl) pyExeEl.value = s.builtin_python_executable ?? '';
   $('#set-llm_model_script').value = s.llm_model_script ?? '';
   $('#set-image_model_script').value = s.image_model_script ?? '';
+  const mingImageScriptEl = $('#set-ming_image_model_script');
+  if (mingImageScriptEl) mingImageScriptEl.value = s.ming_image_model_script ?? '';
   $('#set-video_model_script').value = s.video_model_script ?? '';
   const ttsScriptEl = $('#set-tts_model_script');
   if (ttsScriptEl) ttsScriptEl.value = s.tts_model_script ?? '';
@@ -3334,6 +3336,10 @@ function formatVideoToolTitle(name) {
   if (base === 'process_video_batch') return 'Process Video Batch';
   if (base === 'process_long_video') return 'Process Long Video';
   if (base === 'merge_videos') return 'Merge Videos';
+  if (s.startsWith('ming_image__')) {
+    if (base === 'generate_images_batch') return 'Generate Images Batch (Ming-Image-0.2)';
+    return 'Generate Image (Ming-Image-0.2)';
+  }
   if (base === 'generate_image') return 'Generate Image';
   if (base === 'edit_image') return 'Edit Image';
   if (base === 'upscale_image') return 'Upscale Image (SeedVR2)';
@@ -7744,6 +7750,8 @@ function paletteEntries() {
     ...(state.currentUser?.is_admin
       ? [
           { group: 'Actions', icon: '🚀', title: 'Antigravity IDE Control', run: () => openIdeControlModal() },
+          { group: 'Actions', icon: '🖥️', title: 'Remote Desktop', run: () => openRemoteDesktopModal('desktop') },
+          { group: 'Actions', icon: '📸', title: 'Take Screenshot', run: () => openRemoteDesktopModal('screenshots', { autoCapture: true }) },
           { group: 'Actions', icon: '🔁', title: 'Restart RiSriGPT app', run: () => restartSelfApp() }
         ]
       : []),
@@ -7904,6 +7912,7 @@ async function saveSettings(e) {
     builtin_python_executable: $('#set-builtin_python_executable')?.value.trim() || '',
     llm_model_script: $('#set-llm_model_script').value.trim(),
     image_model_script: $('#set-image_model_script').value.trim(),
+    ming_image_model_script: $('#set-ming_image_model_script')?.value.trim() || '',
     video_model_script: $('#set-video_model_script').value.trim(),
     tts_model_script: $('#set-tts_model_script')?.value.trim() || '',
     maya2_tts_model_script: $('#set-maya2_tts_model_script')?.value.trim() || '',
@@ -9272,6 +9281,7 @@ function applyAdminUi() {
   $('#settings-users-card')?.classList.toggle('hidden', !admin);
   $('#btn-restart-app')?.classList.toggle('hidden', !admin);
   $('#btn-header-ide')?.classList.toggle('hidden', !admin);
+  $('#btn-header-remote')?.classList.toggle('hidden', !admin);
   for (const btn of document.querySelectorAll('.yt-upload-btn')) {
     btn.classList.toggle('hidden', !admin);
   }
@@ -9295,6 +9305,7 @@ async function doLogout() {
   if (ideDlg?.open) ideDlg.close();
   const ideFilesDlg = $('#dlg-ide-files');
   if (ideFilesDlg?.open) ideFilesDlg.close();
+  closeRemoteDesktopModal();
   if (authPollTimer) { clearInterval(authPollTimer); authPollTimer = null; }
   stopSystemMetricsPolling();
   state.currentUser = null;
@@ -9453,6 +9464,8 @@ function wire() {
   if (tasksBtn) tasksBtn.onclick = () => { openModal('#dlg-tasks'); loadBackgroundTasks(); };
   $('#btn-header-ide')?.addEventListener('click', () => openIdeControlModal());
   initIdeControlEvents();
+  $('#btn-header-remote')?.addEventListener('click', () => openRemoteDesktopModal('desktop'));
+  initRemoteDesktopEvents();
   $('#btn-filter-active-tasks')?.addEventListener('click', () => loadBackgroundTasks('active'));
   $('#btn-filter-all-tasks')?.addEventListener('click', () => loadBackgroundTasks('all'));
   $('#btn-refresh-tasks')?.addEventListener('click', () => loadBackgroundTasks());
@@ -11400,7 +11413,6 @@ async function openIdeFromForm() {
     setIdeControlsDisabled(false);
   }
 }
-
 async function browseIdePath(targetPath = '') {
   const browser = $('#ide-browser');
   const listEl = $('#ide-browser-list');

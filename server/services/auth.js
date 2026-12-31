@@ -63,7 +63,10 @@ export function createSession(userId) {
   return token;
 }
 
-/** Return the user for a valid, unexpired token, or null. Slides expiry. */
+const SESSION_SLIDE_INTERVAL_MS = 5 * 60 * 1000;
+const lastSessionSlide = new Map();
+
+/** Return the user for a valid, unexpired token, or null. Slides expiry (throttled). */
 export function getUserByToken(token) {
   if (!token) return null;
   const row = db
@@ -73,18 +76,29 @@ export function getUserByToken(token) {
        WHERE s.token = ? AND datetime(s.expires_at) > datetime('now')`
     )
     .get(token);
-  if (!row) return null;
-  // Slide the expiry so active users are not logged out mid-use.
-  db.prepare("UPDATE sessions SET expires_at = datetime('now', ?) WHERE token = ?").run(`+${SESSION_TTL_DAYS} days`, token);
+  if (!row) {
+    lastSessionSlide.delete(token);
+    return null;
+  }
+  // Slide expiry at most once per 5 min per token so high-frequency calls
+  // (like remote desktop mouse moves) never block the event loop with SQLite writes.
+  const now = Date.now();
+  const prev = lastSessionSlide.get(token) || 0;
+  if (now - prev >= SESSION_SLIDE_INTERVAL_MS) {
+    lastSessionSlide.set(token, now);
+    db.prepare("UPDATE sessions SET expires_at = datetime('now', ?) WHERE token = ?").run(`+${SESSION_TTL_DAYS} days`, token);
+  }
   return publicUser(row);
 }
 
 export function destroySession(token) {
   if (!token) return;
+  lastSessionSlide.delete(token);
   db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
 }
 
 export function destroyUserSessions(userId) {
+  lastSessionSlide.clear();
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
 }
 

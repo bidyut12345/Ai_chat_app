@@ -446,6 +446,130 @@ async function main() {
     `cancelLogs=${JSON.stringify(cancelLogs)}`);
   check('DELETE /v1/videos/{id} issued to video server', gotDelete);
   check('aborted.mp4 was NOT created after cancel', !fs.existsSync(path.join(workDir, 'aborted.mp4')));
+
+  if (process.platform === 'win32') {
+    console.log('\n== 5. Tool call ends immediately after video gen completes while LLM restarts in background ==');
+    const appPort2 = await getFreePort();
+    const llmPort2 = await getFreePort();
+    const dbPath2 = path.join(tmpDir, 'test-immediate.db');
+    const llmPidFile = path.join(tmpDir, 'delayed-llm.pid');
+    const delayedLlmWrapper = path.join(tmpDir, 'delayed-mock-llm.mjs');
+    fs.writeFileSync(delayedLlmWrapper, `
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+fs.writeFileSync(${JSON.stringify(llmPidFile)}, String(process.pid));
+const delayMs = Number(process.env.BOOT_DELAY_MS || 0);
+setTimeout(() => {
+  const child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(path.join(ROOT, 'test', 'mock-openai-server.js'))}], {
+    cwd: ${JSON.stringify(ROOT)},
+    env: { ...process.env, MOCK_PORT: ${JSON.stringify(String(llmPort2))} },
+    stdio: 'ignore'
+  });
+  fs.writeFileSync(${JSON.stringify(llmPidFile)}, String(child.pid));
+  child.on('exit', (code) => process.exit(code ?? 0));
+}, delayMs);
+`);
+    const slowRestartCmd = path.join(tmpDir, 'restart-delayed-llm.cmd');
+    fs.writeFileSync(slowRestartCmd, `@echo off\r\nset "BOOT_DELAY_MS=2200"\r\n"${process.execPath}" "${delayedLlmWrapper}"\r\n`);
+
+    // Start initial mock OpenAI immediately on llmPort2 so round 0 can issue the tool call.
+    const initialMockLlm = start('mock-openai-2', ['test/mock-openai-server.js'], { MOCK_PORT: String(llmPort2) });
+    const app2 = start('app-2', ['server/index.js'], {
+      PORT: String(appPort2),
+      DB_PATH: dbPath2,
+      AUTH_DISABLED: '1',
+      OPENAI_BASE_URL: `http://127.0.0.1:${llmPort2}/v1`,
+      OPENAI_MODEL: 'mock-gpt',
+      RISRIGPT_LLM_MANAGE: '1',
+      RISRIGPT_LLM_START_CMD: slowRestartCmd,
+      RISRIGPT_LLM_KILL_WAIT_MS: '50',
+      RISRIGPT_LLM_READY_TIMEOUT_MS: '15000',
+      RISRIGPT_LLM_PROCESS_NAME: 'risri-nonexistent-llm.exe',
+      RISRIGPT_VIDEO_EXE: mockGufoExe,
+      RISRIGPT_VIDEO_MODEL_DIR: modelDir,
+      RISRIGPT_VIDEO_MANIFEST: manifestPath,
+      RISRIGPT_VIDEO_MANIFEST_ORIG: manifestPath,
+      RISRIGPT_VIDEO_JOBS_ROOT: jobsDir
+    });
+    const base2 = `http://127.0.0.1:${appPort2}`;
+    const up2 = await waitFor(async () => (await fetch(`${base2}/api/health`)).ok);
+    const llmUp2 = await waitFor(async () => (await fetch(`http://127.0.0.1:${llmPort2}/v1/models`)).ok);
+    check('Second isolated app + mock LLM started for immediate-end verification', up2 && llmUp2);
+
+    try {
+      const conv3 = await (await fetch(`${base2}/api/conversations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'immediate end test', workdir: workDir, approval_mode: 'auto' })
+      })).json();
+
+      // Kill the initial mock LLM as soon as the video tool starts running so the
+      // post-video restart MUST actually boot via slowRestartCmd (~2.2s delay).
+      let killedInitial = false;
+      const args3 = buildDefaultVideoParams(GENERATE_VIDEO_PARAM_SPECS, {
+        prompt: h3Prompt,
+        path: 'immediate-end.mp4',
+        seconds: 5
+      });
+      const kick3 = await fetch(`${base2}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversation_id: conv3.id,
+          content: `call minimax_video__generate_video with ${JSON.stringify(args3)}`,
+          use_tools: true
+        })
+      });
+      if (!kick3.ok) throw new Error(`POST /api/chat (3) failed: ${kick3.status}`);
+
+      const stream3 = await fetch(`${base2}/api/chat/stream?conversation_id=${conv3.id}&last_event_id=0`);
+      let doneProgressAt = 0;
+      let toolResultAt = 0;
+      let restartNoticeAt = 0;
+      let doneAt = 0;
+      const events3 = [];
+
+      for await (const evt of sseEvents(stream3.body)) {
+        const now = Date.now();
+        events3.push({ ...evt, at: now });
+        if (evt.event === 'tool_progress') {
+          if (!killedInitial && evt.data?.progress >= 40) {
+            killedInitial = true;
+            try { initialMockLlm.kill(); } catch {}
+          }
+          if (evt.data?.phase === 'done' && !doneProgressAt) doneProgressAt = now;
+        } else if (evt.event === 'tool_result' && !toolResultAt) {
+          toolResultAt = now;
+        } else if (evt.event === 'notice' && /Waiting for LLM server to restart/i.test(evt.data?.message || '')) {
+          restartNoticeAt = now;
+        } else if (evt.event === 'done' || evt.event === 'idle' || evt.event === 'error') {
+          doneAt = now;
+          break;
+        }
+      }
+
+      const endLagMs = (doneProgressAt && toolResultAt) ? (toolResultAt - doneProgressAt) : -1;
+      const doneAfterToolMs = (toolResultAt && doneAt) ? (doneAt - toolResultAt) : -1;
+      const finalDone = events3.find((e) => e.event === 'done')?.data;
+
+      check('tool_result arrived immediately (<1500ms) after video gen phase=done without waiting for 2.2s LLM restart',
+        doneProgressAt > 0 && toolResultAt > 0 && endLagMs >= 0 && endLagMs < 1500,
+        `endLagMs=${endLagMs}, doneAfterToolMs=${doneAfterToolMs}`);
+      check('chatService waited for background LLM restart AFTER tool_result and emitted restart notice',
+        restartNoticeAt >= toolResultAt && doneAfterToolMs >= 1500,
+        `restartNoticeAt=${restartNoticeAt}, toolResultAt=${toolResultAt}, doneAfterToolMs=${doneAfterToolMs}`);
+      check('Turn completed cleanly after background LLM restart with no error and saved immediate-end.mp4',
+        !!finalDone && !finalDone.error && fs.existsSync(path.join(workDir, 'immediate-end.mp4')),
+        JSON.stringify(finalDone));
+    } finally {
+      try { app2.kill(); } catch {}
+      try { initialMockLlm.kill(); } catch {}
+      if (fs.existsSync(llmPidFile)) {
+        const p = parseInt(fs.readFileSync(llmPidFile, 'utf8').trim(), 10);
+        if (Number.isFinite(p)) { try { process.kill(p); } catch {} }
+      }
+    }
+  }
 }
 
 main()

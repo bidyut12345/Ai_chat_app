@@ -1,5 +1,5 @@
 /**
- * Shared GPU media lifecycle coordinator for `qwen_image`, `minimax_video`,
+ * Shared GPU media lifecycle coordinator for `qwen_image`, `ming_image`, `minimax_video`,
  * and SeedVR2 upscaling.
  *
  * Serialises all GPU media workloads behind a single exclusive lock, kills the
@@ -154,23 +154,34 @@ export function freePort(start = 8090) {
  * use taskkill /T /F to take the whole tree with it. Resolves once terminated.
  */
 export function killChild(child) {
-  if (!child) return Promise.resolve();
+  if (!child || child.exitCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
     try {
       if (IS_WINDOWS && child.pid) {
         const tk = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
           stdio: 'ignore',
           windowsHide: true
         });
-        tk.once('exit', () => resolve());
-        tk.once('error', () => resolve());
-        setTimeout(resolve, 4000).unref?.();
+        const afterTaskkill = () => {
+          if (child.exitCode !== null) return finish();
+          child.once('exit', finish);
+          setTimeout(finish, 500).unref?.();
+        };
+        tk.once('exit', afterTaskkill);
+        tk.once('error', finish);
+        setTimeout(finish, 4000).unref?.();
       } else {
         child.kill();
-        resolve();
+        finish();
       }
     } catch {
-      resolve();
+      finish();
     }
   });
 }
@@ -187,6 +198,10 @@ export function stopGpuChild() {
 /** Kill any running gufo.exe LLM server and pause briefly for VRAM release. */
 async function killLlmServer() {
   if (!LLM_MANAGE || !IS_WINDOWS) return;
+  if (llmChild && llmChild.exitCode === null) {
+    await killChild(llmChild);
+    llmChild = null;
+  }
   await new Promise((resolve) => {
     try {
       const tk = spawn('taskkill', ['/F', '/IM', LLM_PROCESS_NAME, '/T'], {
@@ -259,9 +274,10 @@ export async function isLlmEndpointReady(timeoutMs = 1000) {
 }
 
 /** Poll the configured LLM server's /ready and /models endpoints until up. */
-async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS, signal = null) {
+async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS, signal = null, watchedChild = null) {
   const { readyUrl, modelsUrl, headers } = await resolveLlmEndpoints();
   const deadline = Date.now() + timeoutMs;
+  let exitedZeroAt = 0;
 
   while (Date.now() < deadline) {
     if (signal?.aborted) throw makeAbortError();
@@ -281,7 +297,25 @@ async function waitLlmReady(timeoutMs = LLM_READY_TIMEOUT_MS, signal = null) {
         }
       }
     }
-    await abortableSleep(1200, signal);
+    if (watchedChild && watchedChild.exitCode !== null) {
+      if (watchedChild.exitCode !== 0) {
+        if (await isLlmEndpointReady(800)) return true;
+        appendLlmLog(`[llm] Startup process exited with code ${watchedChild.exitCode}; stopping readiness wait.`);
+        console.warn(`[gpuMedia] LLM startup process exited early (code ${watchedChild.exitCode})`);
+        return false;
+      }
+      if (!exitedZeroAt) exitedZeroAt = Date.now();
+      else if (Date.now() - exitedZeroAt >= 8000) {
+        if (await isLlmEndpointReady(800)) return true;
+        const procs = await listGufoProcesses();
+        if (!procs.some((p) => p.kind === 'llm')) {
+          appendLlmLog('[llm] Startup script exited (code 0) with no running LLM process; stopping readiness wait.');
+          console.warn('[gpuMedia] LLM startup script exited with no running LLM process');
+          return false;
+        }
+      }
+    }
+    await abortableSleep(1000, signal);
   }
   console.warn(`[gpuMedia] LLM server did not become ready within ${Math.round(timeoutMs / 1000)}s`);
   return false;
@@ -411,7 +445,7 @@ export async function inspectGufoLlmState() {
   const llmProcs = processes.filter((p) => p.kind === 'llm');
   const otherProcs = processes.filter((p) => p.kind !== 'llm');
 
-  if (llmProcs.length > 0 || (llmChild && llmChild.exitCode === null)) {
+  if (llmProcs.length > 0 || (llmChild && llmChild.exitCode === null) || hasPendingLlmRestart()) {
     return { status: 'llm_starting', baseUrl, isLocal, scriptPath: startCmd, hasScript, processes: llmProcs };
   }
   if (otherProcs.length > 0) {
@@ -451,6 +485,7 @@ export async function ensureLlmReady({ forceKillOthers = false, signal = null } 
 
   let closedOthers = false;
   if (state.status === 'other_gufo_running' && forceKillOthers) {
+    cancelPendingLlmRestart();
     appendLlmLog('[llm] Closing running non-LLM gufo process(es) before starting LLM…');
     stopGpuChild();
     for (const p of state.processes || []) {
@@ -476,17 +511,25 @@ export async function ensureLlmReady({ forceKillOthers = false, signal = null } 
     const stillUp = await isLlmEndpointReady(800);
     if (stillUp) return { ok: true, status: 'ready', started: false, closedOthers };
 
+    if (!closedOthers && hasPendingLlmRestart()) {
+      const restartedOk = await waitForPendingLlmRestart(signal);
+      if (restartedOk || await isLlmEndpointReady(800)) {
+        return { ok: true, status: 'ready', started: false, closedOthers };
+      }
+    }
+
     let started = false;
-    if (state.status === 'none_running' || closedOthers) {
+    let spawned = null;
+    if (state.status === 'none_running' || closedOthers || (!llmChild || llmChild.exitCode !== null)) {
       if (llmChild && llmChild.exitCode === null) {
         await killChild(llmChild);
         llmChild = null;
       }
-      spawnLlmProcess(state.scriptPath);
+      spawned = spawnLlmProcess(state.scriptPath);
       started = true;
     }
 
-    const ready = await waitLlmReady(LLM_READY_TIMEOUT_MS, signal);
+    const ready = await waitLlmReady(LLM_READY_TIMEOUT_MS, signal, spawned);
     if (!ready) {
       return {
         ok: false,
@@ -575,6 +618,7 @@ function spawnLlmProcess(startCmd) {
 }
 
 export async function launchLlmServer(scriptPath) {
+  cancelPendingLlmRestart();
   if (llmChild && llmChild.exitCode === null) {
     appendLlmLog('[llm] Stopping previous managed LLM process…');
     await killChild(llmChild);
@@ -586,6 +630,7 @@ export async function launchLlmServer(scriptPath) {
 
 /** Stop the LLM server explicitly (called from the integrated LLM terminal UI). */
 export async function stopLlmServer() {
+  cancelPendingLlmRestart();
   appendLlmLog('[llm] Stopping LLM server…');
   if (llmChild && llmChild.exitCode === null) {
     await killChild(llmChild);
@@ -605,18 +650,114 @@ export async function stopLlmServer() {
   return { ok: true, managedRunning: false };
 }
 
-/** Restart the LLM server from resolveLlmStartCmd() and wait until it is ready. */
-async function restartLlmServer() {
+let pendingLlmRestart = null;
+
+/** True while a post-GPU-tool LLM restart is currently scheduled or waiting for readiness. */
+export function hasPendingLlmRestart() {
+  return !!(pendingLlmRestart && !pendingLlmRestart.finished);
+}
+
+/** Cancel any scheduled/in-flight post-GPU-tool LLM restart (e.g. before another GPU workload). */
+export function cancelPendingLlmRestart() {
+  const cur = pendingLlmRestart;
+  if (!cur) return;
+  pendingLlmRestart = null;
+  cur.finished = true;
+  try { cur.ac.abort(); } catch { /* ignore */ }
+}
+
+/**
+ * Wait for an in-flight background LLM restart to finish.
+ * If `signal` aborts (e.g. user pressed Stop on the chat turn), stops waiting
+ * immediately with AbortError without cancelling the background LLM startup.
+ */
+export async function waitForPendingLlmRestart(signal = null) {
+  const cur = pendingLlmRestart;
+  if (!cur || cur.finished) return true;
+  if (signal?.aborted) throw makeAbortError();
+  if (!signal) return cur.promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(makeAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    cur.promise.then(
+      (ok) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(ok);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Kick off an LLM server restart from resolveLlmStartCmd() (with a brief VRAM
+ * release pause after the GPU worker exits, fail-fast exit monitoring, and one
+ * automatic retry if the LLM crashes early on VRAM contention).
+ */
+function scheduleLlmRestart({ onLog } = {}) {
   const startCmd = resolveLlmStartCmd();
-  if (!LLM_MANAGE || !IS_WINDOWS || !startCmd || !fs.existsSync(startCmd)) return;
-  try {
-    spawnLlmProcess(startCmd);
-  } catch (err) {
-    appendLlmLog(`[llm] Failed to restart LLM server via ${startCmd}: ${err.message}`);
-    console.warn(`[gpuMedia] Failed to restart LLM server via ${startCmd}:`, err.message);
-    return;
-  }
-  await waitLlmReady();
+  if (!LLM_MANAGE || !IS_WINDOWS || !startCmd || !fs.existsSync(startCmd)) return null;
+
+  cancelPendingLlmRestart();
+  const ac = new AbortController();
+  const entry = { ac, finished: false, promise: null };
+
+  entry.promise = (async () => {
+    try {
+      if (LLM_KILL_WAIT_MS > 0) {
+        await abortableSleep(LLM_KILL_WAIT_MS, ac.signal);
+      }
+      if (ac.signal.aborted) return false;
+      if (await isLlmEndpointReady(800)) return true;
+
+      onLog?.('[gpu] Restarting LLM server…');
+      let spawned;
+      try {
+        spawned = spawnLlmProcess(startCmd);
+      } catch (err) {
+        appendLlmLog(`[llm] Failed to restart LLM server via ${startCmd}: ${err.message}`);
+        console.warn(`[gpuMedia] Failed to restart LLM server via ${startCmd}:`, err.message);
+        return false;
+      }
+
+      let ready = await waitLlmReady(LLM_READY_TIMEOUT_MS, ac.signal, spawned);
+      if (!ready && !ac.signal.aborted && spawned && spawned.exitCode !== null && spawned.exitCode !== 0) {
+        if (await isLlmEndpointReady(800)) {
+          ready = true;
+        } else {
+          appendLlmLog('[llm] LLM process exited early; retrying startup once after VRAM settle…');
+          await abortableSleep(Math.max(LLM_KILL_WAIT_MS, 2000), ac.signal);
+          if (!ac.signal.aborted) {
+            if (await isLlmEndpointReady(800)) {
+              ready = true;
+            } else {
+              try {
+                const retryChild = spawnLlmProcess(startCmd);
+                ready = await waitLlmReady(LLM_READY_TIMEOUT_MS, ac.signal, retryChild);
+              } catch (err) {
+                appendLlmLog(`[llm] Retry failed via ${startCmd}: ${err.message}`);
+              }
+            }
+          }
+        }
+      }
+      if (ready && !ac.signal.aborted) onLog?.('[gpu] LLM server ready.');
+      return ready;
+    } catch (err) {
+      if (err?.name === 'AbortError' || ac.signal.aborted) return false;
+      console.warn('[gpuMedia] Unexpected error restarting LLM server:', err?.message || err);
+      return false;
+    } finally {
+      entry.finished = true;
+      if (pendingLlmRestart === entry) pendingLlmRestart = null;
+    }
+  })();
+
+  pendingLlmRestart = entry;
+  return entry.promise;
 }
 
 export function makeAbortError() {
@@ -800,7 +941,7 @@ export async function createProgressReporter(toolName, explicit = null) {
  * When `manageLlm` is false (e.g. lightweight TTS / ASR): keep the LLM running.
  */
 let busy = Promise.resolve();
-export async function withGpuExclusive(fn, { onLog, signal, manageLlm = true } = {}) {
+export async function withGpuExclusive(fn, { onLog, signal, manageLlm = true, awaitLlmRestart = true } = {}) {
   const prev = busy;
   let release;
   busy = new Promise((r) => { release = r; });
@@ -808,6 +949,7 @@ export async function withGpuExclusive(fn, { onLog, signal, manageLlm = true } =
   try {
     if (signal?.aborted) throw makeAbortError();
     if (manageLlm) {
+      cancelPendingLlmRestart();
       if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] Stopping LLM server to free VRAM…');
       await killLlmServer();
     }
@@ -817,12 +959,10 @@ export async function withGpuExclusive(fn, { onLog, signal, manageLlm = true } =
     } finally {
       setActiveGpuChild(null);
       if (manageLlm) {
-        if (LLM_MANAGE && IS_WINDOWS) {
-          const startCmd = resolveLlmStartCmd();
-          if (startCmd && fs.existsSync(startCmd)) onLog?.('[gpu] Restarting LLM server…');
+        const restartP = scheduleLlmRestart({ onLog: awaitLlmRestart ? onLog : undefined });
+        if (awaitLlmRestart && restartP) {
+          await restartP;
         }
-        await restartLlmServer();
-        if (LLM_MANAGE && IS_WINDOWS) onLog?.('[gpu] LLM server ready.');
       }
     }
   } finally {

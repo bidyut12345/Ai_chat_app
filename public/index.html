@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#212121" />
   <title>RiSriGPT</title>
   <!-- Resolve the saved theme before the stylesheet paints to avoid a flash. -->
@@ -118,6 +118,7 @@
         <button type="button" id="btn-header-memory" class="header-btn" title="View and manage persistent LLM memory (Manual &amp; Auto)"><span class="hb-ico">🧠</span><span class="hb-label">Memory</span><span id="memory-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-header-tasks" class="header-btn" title="View running background tasks"><span class="hb-ico">⚡</span><span class="hb-label">Tasks</span><span id="tasks-badge" class="badge-count hidden">0</span></button>
         <button type="button" id="btn-header-ide" class="header-btn hidden" title="Control Antigravity IDE windows and Agent conversations"><span class="hb-ico">🚀</span><span class="hb-label">IDE</span><span id="ide-badge" class="badge-count hidden">0</span></button>
+        <button type="button" id="btn-header-remote" class="header-btn hidden" title="Remote desktop and screenshots (unlocked PC only)"><span class="hb-ico">🖥️</span><span class="hb-label">Remote</span></button>
         <button type="button" id="btn-export-chat" class="header-btn" title="Download this chat as Markdown"><span class="hb-ico">⤓</span><span class="hb-label">Export</span></button>
       </header>
 
@@ -425,6 +426,11 @@
                 <span>Image model script / folder</span>
                 <input id="set-image_model_script" type="text" placeholder="C:\AI\gufo\run-qwen-image-int8.cmd" spellcheck="false" />
                 <small>Qwen-Image launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory.</small>
+              </label>
+              <label class="field">
+                <span>Ming-Image-0.2-Design script / folder</span>
+                <input id="set-ming_image_model_script" type="text" placeholder="C:\AI\gufo\run-ming-image-0.2.cmd" spellcheck="false" />
+                <small>Ming-Image-0.2-Design launcher (<code>.cmd</code>/<code>.ps1</code>) or model directory. Stops LLM during generation.</small>
               </label>
               <label class="field">
                 <span>Video model script / folder</span>
@@ -1384,6 +1390,232 @@
     </div>
   </dialog>
 
+  <!-- ───────── Remote Desktop & Screenshots dialog (Admin, Windows unlocked only) ───────── -->
+  <dialog id="dlg-remote-desktop" class="modal rd-modal" aria-label="Remote Desktop and Screenshots">
+    <div class="rd-shell">
+      <header class="modal-head rd-head">
+        <div class="rd-head-left">
+          <h3><span aria-hidden="true">🖥️</span> <span class="rd-head-title-text">Remote Desktop</span></h3>
+          <span id="rd-lock-pill" class="rd-pill rd-pill-checking">Checking…</span>
+        </div>
+        <div class="rd-head-actions">
+          <button type="button" class="btn sm" id="btn-rd-quick-shot" title="Take a screenshot now (unlocked PC only)">📸<span class="rd-mob-hide"> Screenshot</span></button>
+          <button type="button" class="btn sm" id="btn-rd-refresh" title="Check lock state, monitors, and screenshots">↻<span class="rd-mob-hide"> Refresh</span></button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-rd-maximize" aria-label="Maximize" aria-pressed="false" title="Maximize">⛶</button>
+          <button type="button" class="btn btn-ghost icon-btn" id="btn-rd-close" aria-label="Close" title="Close">✕</button>
+        </div>
+      </header>
+
+      <div id="rd-banner" class="rd-banner hidden" role="status"></div>
+
+      <div id="rd-tabs" class="rd-tabs" role="tablist" aria-label="Remote features">
+        <button type="button" id="rd-tab-desktop" class="rd-tab active" role="tab" aria-selected="true">🖥️ Remote Desktop</button>
+        <button type="button" id="rd-tab-screenshots" class="rd-tab" role="tab" aria-selected="false">📸 Screenshots <span id="rd-shot-count" class="rd-tab-count">0</span></button>
+      </div>
+
+      <!-- Locked / Unsupported state -->
+      <section id="rd-locked-panel" class="rd-locked-panel hidden" aria-live="polite">
+        <div class="rd-lock-card">
+          <div class="rd-lock-icon" aria-hidden="true">🔒</div>
+          <h4 id="rd-lock-title">PC is locked</h4>
+          <p id="rd-lock-reason" class="rd-lock-reason">Remote desktop and screenshot capture are only available while Windows 11 is unlocked.</p>
+          <p id="rd-lock-poll-hint" class="muted rd-lock-poll-hint">Checking every 2s — this view will unlock automatically when you sign back in.</p>
+          <div class="rd-lock-actions">
+            <button type="button" class="btn sm btn-primary" id="btn-rd-check-now">↻ Check now</button>
+          </div>
+        </div>
+
+        <div id="rd-unlock-card" class="rd-unlock-card">
+          <div class="rd-unlock-head">
+            <span aria-hidden="true">🔑</span>
+            <strong>Remote unlock on Windows 11</strong>
+            <span class="rd-tag rd-tag-warn">Password / PIN blocked by OS</span>
+          </div>
+          <p id="rd-unlock-reason" class="rd-unlock-copy">
+            Windows 11 isolates the lock screen on the Winlogon Secure Desktop (LogonUI.exe). A user-mode web app cannot capture the lock screen or type a password or PIN into it, and RiSriGPT never stores or transmits Windows passwords or PINs.
+          </p>
+          <div id="rd-rdp-meta" class="rd-rdp-meta"></div>
+          <div id="rd-rdp-addresses" class="rd-rdp-addresses hidden"></div>
+          <p id="rd-service-note" class="muted rd-pin-note"></p>
+          <p id="rd-pin-note" class="muted rd-pin-note"></p>
+        </div>
+      </section>
+
+      <!-- Live Remote Desktop pane -->
+      <section id="rd-pane-desktop" class="rd-pane">
+        <div class="rd-toolbar">
+          <div class="rd-tool-group">
+            <button type="button" class="btn sm btn-primary" id="btn-rd-stream-toggle">▶ Start live</button>
+            <button type="button" class="btn sm" id="btn-rd-control-toggle" aria-pressed="false" title="Toggle mouse and keyboard control on the live desktop">🖱️ Control: Off</button>
+            <button type="button" class="btn sm" id="btn-rd-touch-mode" aria-pressed="false" title="Switch between Touchpad (whole-screen trackpad) and Direct tap">✋ Touch: Direct</button>
+            <button type="button" class="btn sm" id="btn-rd-fullscreen" aria-pressed="false" title="Fullscreen remote desktop (keeps keyboard shortcuts)">⛶<span class="rd-mob-hide"> Fullscreen</span></button>
+          </div>
+          <div class="rd-tool-group rd-selects">
+            <label class="rd-ctrl-lbl"><span>Monitor</span>
+              <select id="rd-monitor">
+                <option value="primary">Primary</option>
+                <option value="all">All monitors</option>
+              </select>
+            </label>
+            <label class="rd-ctrl-lbl"><span>FPS</span>
+              <select id="rd-fps">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="5">5</option>
+                <option value="10">10</option>
+                <option value="15">15</option>
+                <option value="20" selected>20</option>
+                <option value="30">30</option>
+              </select>
+            </label>
+            <label class="rd-ctrl-lbl"><span>Quality</span>
+              <select id="rd-quality">
+                <option value="45">Low</option>
+                <option value="65" selected>Balanced</option>
+                <option value="85">Sharp</option>
+              </select>
+            </label>
+            <label class="rd-ctrl-lbl"><span>Width</span>
+              <select id="rd-max-width">
+                <option value="640">640px</option>
+                <option value="960">960px</option>
+                <option value="1280" selected>1280px</option>
+                <option value="1600">1600px</option>
+                <option value="0">Native</option>
+              </select>
+            </label>
+            <label class="rd-check-inline" title="Include the mouse cursor in captured frames">
+              <input type="checkbox" id="rd-cursor" checked />
+              <span>Cursor</span>
+            </label>
+          </div>
+          <span id="rd-stats" class="rd-stats muted">Idle</span>
+        </div>
+
+        <div id="rd-keys-bar" class="rd-keys-bar">
+          <div class="rd-key-chips" role="group" aria-label="Quick keyboard shortcuts">
+            <button type="button" class="btn sm rd-key-btn rd-mob-only" data-mouse="right" title="Right-click at cursor">R-Click</button>
+            <button type="button" class="btn sm rd-key-btn rd-mob-only" data-mouse="dblclick" title="Double-click at cursor">2×Click</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="esc">Esc</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="tab">Tab</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="enter">Enter</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="backspace">⌫</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="delete">Del</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="ctrl+c">Ctrl+C</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="ctrl+v">Ctrl+V</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="ctrl+a">Ctrl+A</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="ctrl+z">Ctrl+Z</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="alt+tab">Alt+Tab</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="win">Win</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="win+d">Win+D</button>
+            <button type="button" class="btn sm rd-key-btn" data-combo="ctrl+shift+esc">Task Mgr</button>
+            <button type="button" class="btn sm rd-key-btn rd-always-enabled hidden" id="btn-rd-sas" title="Send Ctrl+Alt+Del (requires Windows Service with -EnableSas)">Ctrl+Alt+Del</button>
+            <button type="button" class="btn sm rd-key-btn" data-key="ArrowLeft" aria-label="Left arrow" title="Left arrow">←</button>
+            <button type="button" class="btn sm rd-key-btn" data-key="ArrowUp" aria-label="Up arrow" title="Up arrow">↑</button>
+            <button type="button" class="btn sm rd-key-btn" data-key="ArrowDown" aria-label="Down arrow" title="Down arrow">↓</button>
+            <button type="button" class="btn sm rd-key-btn" data-key="ArrowRight" aria-label="Right arrow" title="Right arrow">→</button>
+            <div class="rd-zoom-group" role="group" aria-label="Zoom level">
+              <button type="button" class="btn sm rd-zoom-btn rd-always-enabled" data-zoom="1" aria-pressed="true">1x</button>
+              <button type="button" class="btn sm rd-zoom-btn rd-always-enabled" data-zoom="1.2" aria-pressed="false">1.2x</button>
+              <button type="button" class="btn sm rd-zoom-btn rd-always-enabled" data-zoom="1.5" aria-pressed="false">1.5x</button>
+              <button type="button" class="btn sm rd-zoom-btn rd-always-enabled" data-zoom="1.75" aria-pressed="false">1.75x</button>
+              <button type="button" class="btn sm rd-zoom-btn rd-always-enabled" data-zoom="2" aria-pressed="false">2x</button>
+            </div>
+            <select id="rd-window-select" class="rd-window-select rd-always-enabled" aria-label="Opened windows" title="Switch active window (updates when focus changes)">
+              <option value="">Windows…</option>
+            </select>
+          </div>
+          <div class="rd-keys-tools">
+            <button type="button" class="btn sm rd-always-enabled rd-mob-only" id="btn-rd-kb-toggle" aria-pressed="false" aria-label="Show keyboard" title="Show or hide keyboard">⌨<span class="rd-mob-hide"> Keyboard</span></button>
+            <button type="button" class="btn sm rd-always-enabled rd-fs-only" id="btn-rd-fs-control" aria-pressed="false" title="Toggle mouse and keyboard control">🖱️<span class="rd-mob-hide"> Control: Off</span></button>
+            <div class="rd-type-row">
+              <input id="rd-type-input" type="text" placeholder="Type text to send to unlocked PC…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="text" enterkeyhint="send" />
+              <button type="button" class="btn sm" id="btn-rd-type-send">Type</button>
+            </div>
+            <button type="button" class="btn sm rd-always-enabled rd-fs-only" id="btn-rd-exit-fs" aria-label="Exit fullscreen" title="Exit fullscreen">✕<span class="rd-mob-hide"> Exit</span></button>
+          </div>
+        </div>
+
+        <div id="rd-stage" class="rd-stage" tabindex="0" aria-label="Live remote desktop canvas">
+          <div id="rd-stage-placeholder" class="rd-stage-placeholder">
+            <div class="rd-empty-ico" aria-hidden="true">🖥️</div>
+            <p class="rd-empty-title">Live desktop is paused</p>
+            <p class="muted">Click <strong>▶ Start live</strong> to view the unlocked Windows desktop. Enable <strong>Control</strong> to send mouse and keyboard input.</p>
+          </div>
+          <img id="rd-screen-img" class="rd-screen-img hidden" alt="Live Windows desktop view" draggable="false" />
+          <div id="rd-cursor-dot" class="rd-cursor-dot hidden" aria-hidden="true"></div>
+          <div id="rd-pad-hint" class="rd-pad-hint hidden" aria-hidden="true">Touchpad · drag move · tap click · pinch zoom · 2-finger right/scroll</div>
+        </div>
+      </section>
+
+      <!-- Separate Screenshots pane -->
+      <section id="rd-pane-screenshots" class="rd-pane hidden">
+        <div class="rd-toolbar rd-shot-toolbar">
+          <div class="rd-tool-group rd-selects">
+            <label class="rd-ctrl-lbl"><span>Monitor</span>
+              <select id="rd-shot-monitor">
+                <option value="primary">Primary</option>
+                <option value="all">All monitors</option>
+              </select>
+            </label>
+            <label class="rd-ctrl-lbl"><span>Format</span>
+              <select id="rd-shot-format">
+                <option value="png" selected>PNG (lossless)</option>
+                <option value="jpeg">JPEG</option>
+              </select>
+            </label>
+            <label class="rd-ctrl-lbl"><span>Delay</span>
+              <select id="rd-shot-delay">
+                <option value="0" selected>Instant</option>
+                <option value="3">3 seconds</option>
+                <option value="5">5 seconds</option>
+              </select>
+            </label>
+            <label class="rd-check-inline" title="Include the mouse cursor in the screenshot">
+              <input type="checkbox" id="rd-shot-cursor" checked />
+              <span>Cursor</span>
+            </label>
+          </div>
+          <button type="button" class="btn sm btn-primary" id="btn-rd-capture-shot">📸 Capture Screenshot</button>
+        </div>
+
+        <div class="rd-shot-split">
+          <aside class="rd-shot-list-wrap">
+            <div class="rd-pane-head">
+              <span>Saved screenshots</span>
+              <span id="rd-shot-list-hint" class="muted"></span>
+            </div>
+            <div id="rd-shot-list" class="rd-shot-list"></div>
+          </aside>
+          <div class="rd-shot-preview-wrap">
+            <div id="rd-shot-preview-empty" class="rd-stage-placeholder">
+              <div class="rd-empty-ico" aria-hidden="true">📸</div>
+              <p class="rd-empty-title">No screenshot selected</p>
+              <p class="muted">Capture a screenshot while the PC is unlocked, then preview, download, or attach it to a chat.</p>
+            </div>
+            <div id="rd-shot-preview" class="rd-shot-preview hidden">
+              <div class="rd-shot-preview-head">
+                <div class="rd-shot-meta">
+                  <strong id="rd-shot-name">—</strong>
+                  <span id="rd-shot-info" class="muted"></span>
+                </div>
+                <div class="rd-shot-acts">
+                  <button type="button" class="btn sm" id="btn-rd-shot-attach" title="Attach this screenshot to the current chat">📎 Attach</button>
+                  <button type="button" class="btn sm" id="btn-rd-shot-download" title="Download this screenshot">⤓ Download</button>
+                  <button type="button" class="btn sm" id="btn-rd-shot-open" title="Open full image in a new tab">↗ Open</button>
+                  <button type="button" class="btn sm danger" id="btn-rd-shot-delete" title="Delete this screenshot">🗑 Delete</button>
+                </div>
+              </div>
+              <div class="rd-shot-img-box">
+                <img id="rd-shot-img" alt="Selected screenshot preview" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
   <!-- ───────── Command palette (Ctrl/Cmd+K) ───────── -->
   <dialog id="dlg-palette" class="palette" aria-label="Command palette">
     <div class="palette-box">
@@ -1399,5 +1631,6 @@
   <script src="markdown.js"></script>
   <script src="highlight.js"></script>
   <script src="app.js"></script>
+  <script src="remote.js"></script>
 </body>
 </html>

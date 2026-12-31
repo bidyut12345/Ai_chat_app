@@ -17,6 +17,7 @@ import { buildMemorySystemBlock } from './memory.js';
 import { runWithFileChanges } from './fileChanges.js';
 import { maybeCompress, trimMessagesInPlace, generateTitle, pruneToolCallPayload } from './context.js';
 import { MINIMAX_H3_PROMPT_RULES } from './builtin/videoServer.js';
+import { hasPendingLlmRestart, waitForPendingLlmRestart } from './builtin/gpuMedia.js';
 
 const MAX_TOOL_RESULT_CHARS = 12500;
 const PROJECT_INSTRUCTIONS_MAX_CHARS = 8000;
@@ -249,7 +250,7 @@ function extractToolAudioFiles(name, resultText) {
 /** Extract an image produced by screenshot tools so multimodal models can see it. */
 function extractToolImage(name, args, resultText) {
   let imgPath = null;
-  if (name && name.startsWith('qwen_image__') && typeof resultText === 'string') {
+  if (name && (name.startsWith('qwen_image__') || name.startsWith('ming_image__')) && typeof resultText === 'string') {
     // The image tools report "saved-image.png (123 KB)" lines; feed the first
     // saved PNG back to the multimodal model so it can see what it generated.
     const m = /^([^\n]+\.png) \(\d+ KB\)/m.exec(resultText);
@@ -922,6 +923,11 @@ async function runChatTurnInner({ emit, signal, toolControl, conversation, cfg, 
     // parameter aren't broken; any explicit level is forwarded upstream.
     if (cfg.reasoningEffort && cfg.reasoningEffort !== 'auto') body.reasoning_effort = cfg.reasoningEffort;
     if (cfg.maxTokens != null) body.max_tokens = cfg.maxTokens;
+
+    if (hasPendingLlmRestart()) {
+      emit('notice', { message: 'Waiting for LLM server to restart…' });
+      await waitForPendingLlmRestart(abortSignal);
+    }
 
     const upstream = await chatCompletion(cfg, body, {
       stream: true,

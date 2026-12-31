@@ -270,8 +270,25 @@ function imageCallExtra(a) {
   const parts = [];
   const size = (a.size || a.ratio || '').toString().trim();
   if (size) parts.push(`size ${size}`);
-  if (a.guidance !== undefined && a.guidance !== null) parts.push(`guidance ${a.guidance}`);
+  const g = a.guidance_scale ?? a.guidance;
+  if (g !== undefined && g !== null) parts.push(`guidance ${g}`);
   if (a.strength !== undefined && a.strength !== null && Number(a.strength) !== 1) parts.push(`strength ${a.strength}`);
+  if (a.enable_teacache === true) parts.push('TeaCache ON');
+  else if (a.enable_teacache === false) parts.push('TeaCache OFF');
+  const loras = formatLorasExtra(a.loras);
+  if (loras) parts.push(loras);
+  return parts.join(' · ');
+}
+
+/** One-line param summary for the ming_image approval prompt (size/steps/guidance/strength/background). */
+function mingImageCallExtra(a) {
+  const parts = [];
+  const size = (a.size || a.ratio || '').toString().trim();
+  if (size) parts.push(`size ${size}`);
+  if (a.steps !== undefined && a.steps !== null) parts.push(`${a.steps} steps`);
+  if (a.guidance_scale !== undefined && a.guidance_scale !== null) parts.push(`guidance ${a.guidance_scale}`);
+  if (a.strength !== undefined && a.strength !== null && Number(a.strength) !== 1) parts.push(`strength ${a.strength}`);
+  if (a.background && a.background !== 'auto') parts.push(`bg ${a.background}`);
   const loras = formatLorasExtra(a.loras);
   if (loras) parts.push(loras);
   return parts.join(' · ');
@@ -470,6 +487,8 @@ export function describeCall(qualifiedName, args) {
         extra: extraParts.join(' · ')
       };
     }
+    case 'qwen_image__list_loras':
+      return { kind: 'file', title: 'List Qwen-Image-2.1 LoRAs', detail: '' };
     case 'qwen_image__generate_image':
       return { kind: 'file', title: 'Generate an image (Qwen-Image-2.1)', detail: str(a.prompt).slice(0, 300), extra: imageCallExtra(a) };
     case 'qwen_image__edit_image': {
@@ -507,9 +526,35 @@ export function describeCall(qualifiedName, args) {
       };
     case 'qwen_image__generate_images_batch': {
       const count = Array.isArray(a.items) ? a.items.length : 0;
+      const tc = a.enable_teacache === true ? 'TeaCache ON' : (a.enable_teacache === false ? 'TeaCache OFF' : '');
       return {
         kind: 'file',
         title: `Generate batch of ${count} image${count === 1 ? '' : 's'} (Qwen-Image-2.1)`,
+        detail: count ? str(a.items[0]?.prompt).slice(0, 220) : '',
+        extra: [count ? `${count} item(s) in one GPU session` : '', tc].filter(Boolean).join(' · ')
+      };
+    }
+    case 'ming_image__list_loras':
+      return { kind: 'file', title: 'List Ming-Image-0.2-Design LoRAs', detail: '' };
+    case 'ming_image__load_lora':
+      return {
+        kind: 'file',
+        title: 'Validate & load Ming-Image-0.2-Design LoRA',
+        detail: str(a.lora || a.name || a.path),
+        extra: a.scale !== undefined && a.scale !== null ? `scale ${a.scale}` : ''
+      };
+    case 'ming_image__generate_image':
+      return {
+        kind: 'file',
+        title: 'Generate an image (Ming-Image-0.2-Design)',
+        detail: str(a.prompt).slice(0, 300),
+        extra: mingImageCallExtra(a)
+      };
+    case 'ming_image__generate_images_batch': {
+      const count = Array.isArray(a.items) ? a.items.length : 0;
+      return {
+        kind: 'file',
+        title: `Generate batch of ${count} image${count === 1 ? '' : 's'} (Ming-Image-0.2-Design)`,
         detail: count ? str(a.items[0]?.prompt).slice(0, 220) : '',
         extra: count ? `${count} item(s) in one GPU session` : ''
       };
